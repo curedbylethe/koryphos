@@ -313,7 +313,7 @@ func TestObjectiveStatusAfterBranchSwitch(t *testing.T) {
 	testGit(t, repo, "checkout", "-b", "other")
 	for _, reconciled := range []bool{false, true} {
 		if reconciled {
-			updateRun(t, r.ID, (*Run).Reconcile)
+			reconcileRun(t, r.ID)
 			testGit(t, repo, "checkout", task.Branch)
 		}
 		r, err := Load(r.ID)

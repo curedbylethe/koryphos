@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +18,7 @@ import (
 const ledgerName = "run.json"
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+var errUnchangedTask = errors.New("task unchanged")
 
 func checkName(name string) error {
 	if !validName.MatchString(name) {
@@ -109,6 +111,29 @@ func Update(id string, change func(*Run) error) (*Run, error) {
 	return update(id, change, os.Rename)
 }
 
+// UpdateTask applies a task change without rewriting the ledger for an
+// unchanged observation.
+func UpdateTask(runID, taskID string, change func(*Task) error) (*Task, error) {
+	run, err := Update(runID, func(run *Run) error {
+		task := run.Tasks[taskID]
+		if task == nil {
+			return fmt.Errorf("unknown task %q in run %q", taskID, runID)
+		}
+		before := snapshotTask(task)
+		if err := change(task); err != nil {
+			return err
+		}
+		if reflect.DeepEqual(before, *task) {
+			return errUnchangedTask
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return run.Tasks[taskID], nil
+}
+
 // UpdateWithStateLock serializes admission decisions that span multiple runs.
 func UpdateWithStateLock(id string, change func(*Run) error) (*Run, error) {
 	dir, err := Dir(id)
@@ -154,19 +179,12 @@ func updateDir(id, dir string, change func(*Run) error, rename func(string, stri
 	repo, created := r.Repo, r.CreatedAt
 	before := make(map[string]Task, len(r.Tasks))
 	for id, task := range r.Tasks {
-		snapshot := *task
-		snapshot.Deps = slices.Clone(task.Deps)
-		snapshot.ExtraRounds = slices.Clone(task.ExtraRounds)
-		snapshot.Config = slices.Clone(task.Config)
-		snapshot.Terminal = slices.Clone(task.Terminal)
-		if task.Handoff != nil {
-			handoff := *task.Handoff
-			handoff.Paths = slices.Clone(handoff.Paths)
-			snapshot.Handoff = &handoff
-		}
-		before[id] = snapshot
+		before[id] = snapshotTask(task)
 	}
 	if err := change(r); err != nil {
+		if err == errUnchangedTask {
+			return r, nil
+		}
 		return nil, err
 	}
 	if r.Repo != repo || r.CreatedAt != created {
@@ -186,6 +204,28 @@ func updateDir(id, dir string, change func(*Run) error, rename func(string, stri
 		return nil, err
 	}
 	return r, nil
+}
+
+func snapshotTask(task *Task) Task {
+	snapshot := *task
+	snapshot.Deps = slices.Clone(task.Deps)
+	snapshot.ExtraRounds = slices.Clone(task.ExtraRounds)
+	snapshot.Config = slices.Clone(task.Config)
+	snapshot.Terminal = slices.Clone(task.Terminal)
+	if task.Handoff != nil {
+		handoff := *task.Handoff
+		handoff.Paths = slices.Clone(handoff.Paths)
+		snapshot.Handoff = &handoff
+	}
+	snapshot.Attempts = maps.Clone(task.Attempts)
+	for id, attempt := range snapshot.Attempts {
+		if attempt.Response != nil {
+			response := *attempt.Response
+			attempt.Response = &response
+			snapshot.Attempts[id] = attempt
+		}
+	}
+	return snapshot
 }
 
 func validateRun(r *Run, id string) error {

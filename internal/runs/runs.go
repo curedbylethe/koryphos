@@ -65,12 +65,20 @@ type Reservation struct {
 
 // Reserve claims a worktree and publishes the task under the state lock.
 func Reserve(runID string, request Reservation) (*Run, error) {
+	var reconciliation *gitReconciliation
+	if request.Reviews != "" {
+		run, err := Load(runID)
+		if err != nil {
+			return nil, err
+		}
+		reconciliation = probeReconciliation(run)
+	}
 	return UpdateWithStateLock(runID, func(r *Run) error {
-		return r.reserve(request)
+		return r.reserve(request, reconciliation)
 	})
 }
 
-func (r *Run) reserve(request Reservation) error {
+func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) error {
 	id, tree, brief, deps, config, limit := request.ID, request.Tree, request.Brief, request.Deps, request.Config, request.Limit
 	if err := checkName(id); err != nil {
 		return err
@@ -93,9 +101,9 @@ func (r *Run) reserve(request Reservation) error {
 	if err := r.reserveReviewRound(task, request.OverBudget); err != nil {
 		return err
 	}
-	if task.Reviews != "" {
+	if reconciliation != nil {
 		// A refused review must leave the ledger as it was.
-		if err := r.Reconcile(); err != nil {
+		if err := reconciliation.apply(r); err != nil {
 			return err
 		}
 	}
@@ -241,45 +249,6 @@ func (r *Run) Review(id, revision string) error {
 	task.StaleFrom = ""
 	task.StaleReason = ""
 	task.UpdatedAt = time.Now().UTC()
-	return nil
-}
-
-// Reconcile marks tasks stale when their Git or dependency evidence no longer
-// holds. It preserves reports, references, and reviewed revisions. An
-// inconclusive Git probe aborts reconciliation before any tasks are changed.
-func (r *Run) Reconcile() error {
-	if err := validateRun(r, r.ID); err != nil {
-		return err
-	}
-	evidence := newEvidence(r)
-	stale := make(map[*Task]error)
-	for _, task := range r.Tasks {
-		if task.State == "stale" || task.State == "retired" {
-			continue
-		}
-		var err error
-		if task.State == "reviewed" {
-			err = evidence.reviewed(task.ID)
-		} else {
-			_, err = evidence.taskCheckout(task)
-			if err == nil {
-				err = evidence.dependencies(task)
-			}
-		}
-		if errors.Is(err, errCheckoutProbe) {
-			return fmt.Errorf("reconcile task %q: %w", task.ID, err)
-		}
-		if err != nil {
-			stale[task] = err
-		}
-	}
-	now := time.Now().UTC()
-	for task, err := range stale {
-		task.StaleFrom = task.State
-		task.State = "stale"
-		task.StaleReason = err.Error()
-		task.UpdatedAt = now
-	}
 	return nil
 }
 

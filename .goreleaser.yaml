@@ -43,23 +43,3 @@ release:
   mode: replace
   replace_existing_draft: true
   replace_existing_artifacts: true
-
-homebrew_casks:
-  - name: koryphos
-    ids:
-      - koryphos
-    repository:
-      owner: curedbylethe
-      name: homebrew-tap
-      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
-      pull_request:
-        enabled: true
-        base:
-          owner: curedbylethe
-          name: homebrew-tap
-          branch: main
-    commit_author:
-      name: github-actions[bot]
-      email: 4189824+github-actions[bot]@users.noreply.github.com
-    homepage: https://github.com/curedbylethe/koryphos
-    description: Supervise local coding agents in cmux terminals

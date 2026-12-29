@@ -4,14 +4,14 @@ This repository uses the centralized `curedbylethe/release-infra` pipeline with 
 
 - **`release-it`:** Explicit version selection, version-file updates, release commits, Git tags, and pushes. Version selection never derives from commit types or PR categories.
 - **`git-cliff`:** Renders user-facing `CHANGELOG.md` entries from merged PR metadata collected along first-parent history (`scripts/release_infra/pr_context.py`).
-- **GoReleaser:** Sole publisher of GitHub Releases, checksums (`SHA256SUMS`), and GoReleaser-managed cask artifacts. Do not call `gh release create` or `gh release edit` to publish releases.
-- **GitHub Actions:** Orchestrates validation, native language builds, smoke tests, GoReleaser publishing, and downstream distribution (Homebrew Formula/Cask tap PRs, npm OIDC publishing).
+- **GoReleaser:** Sole publisher of GitHub Releases, checksums (`SHA256SUMS`), and macOS archives. Do not call `gh release create` or `gh release edit` to publish releases.
+- **GitHub Actions:** Orchestrates validation, native language builds, smoke tests, GoReleaser publishing, and downstream distribution through a source formula PR in curedbylethe/homebrew-tap.
 
 ### Maintainer release commands
 
 - Preview unreleased changes without modifying repository state: `release-preview` (or `release-preview patch|minor|major|<version>`).
 - Execute an explicit release: `release patch`, `release minor`, `release major`, or `release <version>`.
-- On protected branches (`mode: "pr"`), `release` opens a `release/vX.Y.Z` pull request; merging it triggers tag creation and the GoReleaser publish pipeline.
+- This repository uses direct mode. Follow the [maintainer checklist](../docs/verification.md#publish-the-first-release) for the first release.
 
 ### Single source of truth
 

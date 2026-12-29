@@ -55,5 +55,18 @@ jobs:
       release_infra_ref: 3706a3f4c7e9c432612aa397995cc427269566e7
       goreleaser_config: .goreleaser.yaml
       go_version_file: go.mod
+
+  homebrew:
+    needs: publish
+    uses: curedbylethe/release-infra/.github/workflows/reusable-distribute-homebrew.yml@3706a3f4c7e9c432612aa397995cc427269566e7
+    permissions:
+      contents: read
+    with:
+      tag: ${{ needs.publish.outputs.tag }}
+      release_infra_ref: 3706a3f4c7e9c432612aa397995cc427269566e7
+      tap_repository: curedbylethe/homebrew-tap
+      kind: tarball-formula
+      package_name: koryphos
+      file_path: Formula/koryphos.rb
     secrets:
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

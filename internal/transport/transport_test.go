@@ -169,6 +169,52 @@ func TestStartReturnsIdentityWithoutWaiting(t *testing.T) {
 	}
 }
 
+func TestFindWorker(t *testing.T) {
+	dir := t.TempDir()
+	wrongDir := filepath.Join(dir, "nested")
+	if err := os.Mkdir(wrongDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	otherID := "term_second"
+	row := listRow("idle")
+	otherRow := strings.Replace(row, id, otherID, 1)
+	details := func(terminal, cwd string, live bool) fakeStep {
+		return fakeStep{
+			Args:   []string{"--json", "terminal", terminal, "show"},
+			Stdout: fmt.Sprintf(`{"id":%q,"tab_id":%q,"running":%t,"cwd":%q}`, terminal, tab, live, cwd),
+		}
+	}
+	for _, tc := range []struct {
+		name, reason string
+		steps        []fakeStep
+	}{
+		{"one exact match", "", []fakeStep{list(row), details(id, dir, true)}},
+		{"no agent rows", "no matching terminal", []fakeStep{list("")}},
+		{"wrong name and harness", "no matching terminal", []fakeStep{list(
+			strings.Replace(row, name, name+"-extra", 1) + "," + strings.Replace(row, "codex", "claude", 1))}},
+		{"wrong folder", "no matching terminal", []fakeStep{list(row), details(id, wrongDir, true)}},
+		{"same name in another folder", "", []fakeStep{list(otherRow + "," + row), details(otherID, wrongDir, true), details(id, dir, true)}},
+		{"multiple matches", "multiple matching terminals", []fakeStep{list(row + "," + otherRow), details(id, dir, true), details(otherID, dir, true)}},
+		{"missing folder evidence", "no absolute working directory", []fakeStep{list(row), details(id, "", true)}},
+		{"exited terminal", "no matching terminal", []fakeStep{list(row), details(id, dir, false)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useFake(t, tc.steps...)
+			got, err := FindWorker(name, dir, "codex")
+			if tc.reason != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.reason) || got.ID != "" {
+					t.Fatalf("FindWorker = %+v, %v, want %q", got, err, tc.reason)
+				}
+				return
+			}
+			want := Terminal{ID: id, Tab: tab, Pane: pane, Workspace: workspace, Name: name, Harness: "codex", Status: "starting"}
+			if err != nil || got != want {
+				t.Fatalf("FindWorker = %+v, %v, want %+v", got, err, want)
+			}
+		})
+	}
+}
+
 func TestStartProvisionalOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		state  string

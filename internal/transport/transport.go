@@ -235,6 +235,7 @@ type terminalRecord struct {
 	ID         string   `json:"id"`
 	Tab        string   `json:"tab_id"`
 	Tabs       []string `json:"tab_ids"`
+	Cwd        string   `json:"cwd"`
 	Running    *bool    `json:"running"`
 	Lifecycle  string   `json:"lifecycle"`
 	ExitStatus *int     `json:"exit_status"`
@@ -243,6 +244,62 @@ type terminalRecord struct {
 			Code *int `json:"code"`
 		} `json:"outcome"`
 	} `json:"exit"`
+}
+
+// FindWorker recovers a live worker's identity from the agent list and terminal details.
+func FindWorker(name, dir, harness string) (Terminal, error) {
+	c, err := nightly()
+	if err != nil {
+		return Terminal{}, err
+	}
+	var rows []agentRow
+	if err := c.readJSON(&rows, "terminal", "list", "--agents"); err != nil {
+		return Terminal{}, err
+	}
+	var match Terminal
+	for _, row := range rows {
+		if row.Name != name || row.Harness != harness || row.Status == "ended" {
+			continue
+		}
+		t := Terminal{
+			ID: row.Terminal, Tab: row.Tab, Pane: row.Pane, Workspace: row.Workspace,
+			Name: row.Name, Harness: row.Harness, Status: "starting",
+		}
+		if err := t.validate(); err != nil {
+			return Terminal{}, err
+		}
+		var details terminalRecord
+		if err := c.readJSON(&details, "terminal", t.ID, "show"); err != nil {
+			return Terminal{}, err
+		}
+		if !details.matches(t) || details.Running == nil {
+			return Terminal{}, fmt.Errorf("%w: incomplete cmux show record for %q", ErrIdentity, t.ID)
+		}
+		if !*details.Running || details.Lifecycle == "ended" || details.Lifecycle == "exited" {
+			continue
+		}
+		if !filepath.IsAbs(details.Cwd) {
+			return Terminal{}, fmt.Errorf("cmux show record has no absolute working directory for %q", t.ID)
+		}
+		if details.Cwd != dir {
+			cwd, err := filepath.EvalSymlinks(details.Cwd)
+			if err != nil || cwd != dir {
+				continue
+			}
+		}
+		if match.ID != "" {
+			return Terminal{}, fmt.Errorf("multiple matching terminals for worker %q", name)
+		}
+		match = t
+	}
+	if match.ID == "" {
+		return Terminal{}, fmt.Errorf("no matching terminal for worker %q", name)
+	}
+	return match, nil
+}
+
+func (r terminalRecord) matches(t Terminal) bool {
+	return r.ID == t.ID && (r.Tab == t.Tab || slices.Contains(r.Tabs, t.Tab))
 }
 
 // Inspect reconciles the stored identity with the current agent list and terminal record.
@@ -287,7 +344,7 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	if record.ID == t.ID && record.Tab == "" && record.Tabs != nil && len(record.Tabs) == 0 {
 		return t, fmt.Errorf("%w: %w: tab was closed for %q", ErrIdentity, ErrTerminalMissing, t.ID)
 	}
-	if record.ID != t.ID || (record.Tab != t.Tab && !slices.Contains(record.Tabs, t.Tab)) {
+	if !record.matches(t) {
 		return t, fmt.Errorf("%w: mismatched cmux show record for %q", ErrIdentity, t.ID)
 	}
 	harness := first(t.Harness, "codex")

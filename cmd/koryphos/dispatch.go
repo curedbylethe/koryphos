@@ -20,6 +20,7 @@ type terminalAPI struct {
 	processGone func(transport.ProcessIdentity) (bool, error)
 	doctor      func() (string, error)
 	start       func(string, string, string, string, string, []string) (transport.Terminal, error)
+	findWorker  func(string, string, string) (transport.Terminal, error)
 	inspect     func(transport.Terminal, bool) (transport.Terminal, error)
 	send        func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
 	now         func() time.Time
@@ -29,7 +30,7 @@ type terminalAPI struct {
 
 var systemTerminal = terminalAPI{
 	process: transport.TerminalProcess, processGone: transport.ProcessIdentity.Gone,
-	doctor: transport.Doctor, start: transport.Start, inspect: transport.Inspect,
+	doctor: transport.Doctor, start: transport.Start, findWorker: transport.FindWorker, inspect: transport.Inspect,
 	send: transport.Send, read: transport.Read, now: time.Now, sleep: time.Sleep,
 }
 
@@ -144,7 +145,7 @@ func (c cli) recordLaunch(runID, taskID string, terminal transport.Terminal, lau
 			}
 			switch {
 			case terminal.ID == "":
-				task.State, task.Blocker = "uncertain", "launch did not confirm a terminal"+cause+". Locate the worker or use a separate worktree for a replacement"
+				task.State, task.Blocker = "uncertain", "launch did not confirm a terminal"+cause+". Run resume to look for the worker"
 			case launchErr != nil:
 				task.State, task.Blocker = "uncertain", "launch returned an error with a terminal identity"+cause+". Run worker inspect or resume"
 			default:
@@ -251,6 +252,11 @@ func sameSnapshot(current, previous *runs.Task) bool {
 		current.Blocker == previous.Blocker && sameJSON(current.Terminal, previous.Terminal)
 }
 
+func sameObservationSnapshot(current, previous *runs.Task) bool {
+	return sameSnapshot(current, previous) &&
+		(current.Attempts[current.Attempt].Response == nil) == (previous.Attempts[previous.Attempt].Response == nil)
+}
+
 func sameJSON(a, b json.RawMessage) bool {
 	if bytes.Equal(a, b) {
 		return true
@@ -352,9 +358,12 @@ func recordObservation(runID string, previous *runs.Task, record terminalRecord,
 	if record.Status == "exited" {
 		observationErr = nil
 	}
-	record = withObservation(previous, record, observed, observationErr)
+	return saveObservation(runID, previous, withObservation(previous, record, observed, observationErr), observationErr, resultReason)
+}
+
+func saveObservation(runID string, previous *runs.Task, record terminalRecord, observationErr error, resultReason string) (*runs.Task, error) {
 	return updateTask(runID, previous.ID, func(task *runs.Task) error {
-		if !sameSnapshot(task, previous) {
+		if !sameObservationSnapshot(task, previous) {
 			return errObservationConflict
 		}
 		if task.State == "retired" {
@@ -428,6 +437,8 @@ func observationOutcome(record terminalRecord, observationErr error) (state, rea
 	}
 }
 
+// wait reports an observed extra turn that goes from working to idle as ended
+// (exit 3). The response from the completed brief remains available.
 func (c cli) wait(runID, taskID string, timeout time.Duration) (*runs.Task, error) {
 	task, err := loadTask(runID, taskID)
 	if err == nil {
@@ -477,13 +488,23 @@ func observedResult(task *runs.Task, err error) (*runs.Task, error) {
 	return task, nil
 }
 
+func reloadPollingRecord(current, previous *runs.Task, record terminalRecord) (terminalRecord, error) {
+	if current.Attempt != previous.Attempt {
+		return terminalRecord{}, fmt.Errorf("worker attempt changed from %d to %d while polling", previous.Attempt, current.Attempt)
+	}
+	next, err := recordedTerminal(current)
+	if err != nil || !sameTerminal(record.Terminal, next.Terminal) {
+		return terminalRecord{}, errors.New("worker terminal identity changed while polling")
+	}
+	return next, nil
+}
+
 func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, timeout time.Duration, brief *string) (*runs.Task, error) {
 	interval := time.Second
 	if brief != nil {
 		interval = 500 * time.Millisecond
 	}
 	deadline := c.terminal.now().Add(timeout)
-	latest := record.Terminal
 	failures := 0
 	for {
 		current, err := loadTask(runID, task.ID)
@@ -493,16 +514,14 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 		if err != nil {
 			return nil, err
 		}
-		if current.Attempt != task.Attempt {
-			return nil, fmt.Errorf("worker attempt changed from %d to %d while polling", task.Attempt, current.Attempt)
-		}
-		if !sameSnapshot(current, task) {
-			next, err := recordedTerminal(current)
-			if err != nil || !sameTerminal(record.Terminal, next.Terminal) {
-				return nil, errors.New("worker terminal identity changed while polling")
+		if !sameObservationSnapshot(current, task) {
+			record, err = reloadPollingRecord(current, task, record)
+			if err != nil {
+				return nil, err
 			}
-			task, record, latest = current, next, next.Terminal
+			failures = 0
 		}
+		task = current
 		if brief != nil && !mayDispatch(task, record) {
 			if record.Dispatch == stopped && record.Status == "exited" {
 				return observedResult(task, nil)
@@ -517,16 +536,45 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 			observed, inspectErr = c.observe(record)
 		}
 		if inspectErr == nil {
-			latest, failures = observed, 0
+			failures = 0
 		} else {
 			failures++
 		}
 
-		if inspectErr == nil || failures >= 3 || errors.Is(inspectErr, transport.ErrIdentity) {
+		identityFailed := errors.Is(inspectErr, transport.ErrIdentity)
+		if brief == nil && lastCheck && inspectErr != nil && !identityFailed {
+			// A temporary query failure cannot erase an outcome already saved by
+			// another command. Reload in case the update landed during this query.
+			saved, err := loadTask(runID, task.ID)
+			if err == nil {
+				err = rejectRetired(saved)
+			}
+			if err != nil {
+				return nil, err
+			}
+			known := record
+			changed := !sameObservationSnapshot(saved, task)
+			if changed {
+				known, err = reloadPollingRecord(saved, task, record)
+				if err != nil {
+					return nil, err
+				}
+			}
+			state, _ := observationOutcome(known, nil)
+			if needsAttention(saved.State, known) || needsAttention(state, known) ||
+				(known.Dispatch == submitted && known.Turn == finished) {
+				return observedResult(saved, nil)
+			}
+			if changed {
+				continue
+			}
+		}
+
+		if inspectErr == nil || failures >= 3 || identityFailed {
 			next := withObservation(task, record, observed, inspectErr)
 			state, reason := observationOutcome(next, inspectErr)
 			if needsAttention(state, next) || (brief == nil && next.Dispatch == submitted && next.Turn == finished) {
-				saved, err := recordObservation(runID, task, record, observed, inspectErr, reason)
+				saved, err := saveObservation(runID, task, next, inspectErr, reason)
 				if errors.Is(err, errObservationConflict) {
 					continue
 				}
@@ -551,6 +599,8 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 					}
 				}
 			}
+			// Keep intermediate turn transitions even when no ledger write is needed.
+			record = next
 		}
 		if lastCheck {
 			reason := "wait deadline passed. Run worker wait to keep checking the turn"
@@ -559,10 +609,10 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 				reason = "brief is pending after the readiness deadline. Run worker send to try again"
 			case record.Dispatch == pending:
 				reason = "wait deadline passed with the brief pending. Run worker send when ready"
-			case withObservation(task, record, latest, nil).Turn == notStarted:
+			case record.Turn == notStarted:
 				reason = "wait deadline passed with turn not_started. The brief may be in the input box. Run worker inspect and do not send it again"
 			}
-			saved, err := recordObservation(runID, task, record, latest, nil, reason)
+			saved, err := saveObservation(runID, task, record, nil, reason)
 			if errors.Is(err, errObservationConflict) {
 				continue
 			}
@@ -613,7 +663,7 @@ func (c cli) resume(runID string) (*runs.Run, error) {
 		}
 		record, err := recordedTerminal(task)
 		if err != nil {
-			if _, err := markUnrecorded(runID, task); err != nil {
+			if err := c.recoverLaunch(runID, task); err != nil {
 				return nil, err
 			}
 			continue
@@ -626,20 +676,44 @@ func (c cli) resume(runID string) (*runs.Run, error) {
 	return runs.Load(runID)
 }
 
-func markUnrecorded(runID string, previous *runs.Task) (*runs.Task, error) {
-	return updateTask(runID, previous.ID, func(task *runs.Task) error {
-		if sameSnapshot(task, previous) {
-			switch task.State {
-			case "uncertain":
-				if task.Blocker != "" {
-					return nil
-				}
-				fallthrough
-			case "reserved", "active", "blocked":
-				task.State = "uncertain"
-				task.Blocker = "launch has no verifiable terminal identity for " + workerName(runID, task.ID) + ". Locate the worker or use a separate worktree for a replacement"
-			}
-		}
+func (c cli) recoverLaunch(runID string, previous *runs.Task) error {
+	switch previous.State {
+	case "uncertain", "reserved", "active", "blocked":
+	default:
 		return nil
+	}
+	name := workerName(runID, previous.ID)
+	record := terminalRecord{Dispatch: pending, Turn: notStarted}
+	var recoveryErr error
+	harness := responseHarness(previous, record)
+	switch {
+	case len(previous.Terminal) != 0:
+		recoveryErr = errors.New("recorded terminal identity is incomplete")
+	case harness == "":
+		recoveryErr = errors.New("no recorded worker harness")
+	case c.terminal.findWorker == nil:
+		recoveryErr = errors.New("terminal lookup is unavailable")
+	default:
+		record.Terminal, recoveryErr = c.terminal.findWorker(name, previous.Tree, harness)
+		if recoveryErr == nil && c.terminal.process != nil {
+			record.ProcessIdentity = c.terminal.process(record.ID)
+		}
+	}
+	_, err := updateTask(runID, previous.ID, func(task *runs.Task) error {
+		if !sameSnapshot(task, previous) || task.Tree != previous.Tree || !sameJSON(task.Config, previous.Config) {
+			return errObservationConflict
+		}
+		if recoveryErr != nil {
+			cause := strings.Join(strings.Fields(recoveryErr.Error()), " ")
+			task.State = "uncertain"
+			task.Blocker = "launch has no verifiable terminal identity for " + name + ": " + cause + ". Locate the worker or use a separate worktree for a replacement"
+			return nil
+		}
+		applyObservation(task, &record, nil)
+		return storeTerminal(task, record)
 	})
+	if errors.Is(err, errObservationConflict) {
+		return nil
+	}
+	return err
 }

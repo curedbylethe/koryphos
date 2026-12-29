@@ -28,6 +28,7 @@ archives:
     files:
       - LICENSE
       - NOTICE
+      - docs/LICENSES-AND-ATTRIBUTION.md
       - README.md
 
 checksum:

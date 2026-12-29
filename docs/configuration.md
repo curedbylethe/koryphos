@@ -104,11 +104,8 @@ The worker harness enforces its own permissions.
 
 A project profile cannot change a user profile's explicit `read-only` or
 `plan` setting. For a Claude Code profile with `sandbox = "workspace-write"`
-in the project file, use `default` or `plan`. The first-release expectation is
-that the diagnostic lists only those two project values. Older builds can show
-the full user-level list for that project value. In the user file, the
-diagnostic should list all four Claude Code values. A valid CLI sandbox flag
-still overrides the project sandbox in this case.
+in the project file, use `default` or `plan`. The diagnostic lists only these
+two modes. A valid CLI sandbox flag overrides this project value.
 
 ## Check a profile
 

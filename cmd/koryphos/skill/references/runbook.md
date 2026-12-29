@@ -31,7 +31,7 @@ koryphos resume parser-run
 koryphos status parser-run
 ```
 
-Use the original state home and cmux instance. For each uncertain task, verify the terminal, worker and Git checkout against the ledger. Find a worker with no saved terminal ID by name and worktree. Keep reservations until you can account for the worker.
+Use the original state home and cmux instance. For each uncertain task, verify the terminal, worker and Git checkout against the ledger. If the terminal ID is missing, resume binds a single match by name, worktree and harness. Verify the recovered identity and pending state before sending the original brief. Keep reservations until you can account for the worker.
 
 For a lost terminal, check whether the recorded process is still alive. If a brief was submitted but has yet to start, retire refuses at the prompt. Check that the worker is not working, close the tab and wait for the process to exit. The first retire can fail because the process lives for several more seconds after tab closure. If the terminal is gone and process identity is absent, independently verify the worker stopped before using `-confirm-stopped` with retire.
 

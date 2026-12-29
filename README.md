@@ -32,8 +32,13 @@ koryphos doctor
 
 ### Homebrew
 
-The planned cask is `curedbylethe/tap/koryphos`. When the tap publishes it, the
-install command will be `brew install --cask curedbylethe/tap/koryphos`.
+Once the [Homebrew tap](https://github.com/curedbylethe/homebrew-tap) publishes the cask, run
+
+```sh
+brew install --cask curedbylethe/tap/koryphos
+koryphos version
+koryphos doctor
+```
 
 ## Start a read-only worker
 
@@ -79,7 +84,10 @@ are done with it.
 - [Check a local build](docs/verification.md).
 - Run `koryphos --help` for the command list or `koryphos worker start --help` for launch flags.
 
-## License
+## Credits and license
+
+Thanks to [@Phoenix0531-sudo](https://github.com/curedbylethe/koryphos/pull/23)
+for preserving cmux diagnostics when a launch returns no terminal identity.
 
 Koryphos uses the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and
 [dependency notices](docs/LICENSES-AND-ATTRIBUTION.md).

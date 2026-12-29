@@ -119,6 +119,30 @@ Review local settings, executable paths and requested skills before launching. T
 
 Koryphos uses the local cmux Nightly CLI. Secondary harness control requires cmux to recognize the harness and report its identity. If the socket is denied, use an authorized local terminal with automation access. If an account reaches its limit, preserve the work and wait for quota or get permission to switch accounts.
 
+### Run Antigravity research workers
+
+Install Antigravity CLI (`agy`) and sign in with an account that can use the model. Use a cmux Nightly build that reports `antigravity` terminal status. Add this profile to your configuration.
+
+```toml
+[profiles.neon]
+harness = "antigravity"
+model = "gemini-4-neon-xhigh"
+mode = "interactive"
+sandbox = "plan"
+placement = "tab"
+concurrency = 6
+```
+
+This ID selects Gemini Neon with Extra reasoning. Find other exact IDs with `agy models`. Choose the reasoning level in the model ID. Antigravity profiles accept interactive mode and the `plan` sandbox, which is also the default. Account aliases, native profiles, effort overrides, speed and exec mode are unavailable. [Antigravity model reference](https://antigravity.google/docs/models/#gemini-neon)
+
+Run `koryphos doctor -profile neon` to check the executable, sign-in status and current model catalog. Use the same Antigravity account and environment in the manager and cmux worker. A live start requires the exact model ID in the catalog before it reserves a slot. Dry-run checks settings and the executable without querying the account or launching.
+
+Create separate Git worktrees and use `koryphos run create RUN -limit 6`. For each worker, pass `-profile neon -tree TREE` to `worker start`. Koryphos reserves each worktree exclusively because Antigravity plan mode can transition to edits after approval. Keep the worker in plan mode for research and handle authentication, trust and permission prompts yourself. After a startup dialog clears, use `worker send` with the original brief only if delivery is still `pending`.
+
+Use `worker wait` to check completion through cmux and `resume RUN` to reconcile existing terminals without relaunching them. For a follow-up, use `worker send -next N` with a new brief. Leave each worker prompt to Koryphos between turns so that its status sequence belongs to the tracked brief.
+
+Read the answer in the Antigravity terminal or conversation, verify it and save it with `worker report RUN TASK -file FILE`. `worker inspect` shows the current screen and may cut off earlier text. Antigravity does not provide a stored response through `worker result`. If a terminal is lost, follow the lost-terminal procedure. Use Antigravity's native conversation history to recover the answer if available. Koryphos cannot attach a new terminal to the old task.
+
 ## Keep the run ledger private
 
 The ledger and briefs live in `$XDG_STATE_HOME/koryphos/RUN` or `~/.local/state/koryphos/RUN`. Keep them outside the checkout. The ledger records the Git repository, worktrees, task state, brief paths, terminal identity, report and reviewed commit. Keep old run directories while their objectives are open so review rounds remain visible. Leave the ledger files to Koryphos. Preserve orphan files after a crash until the run is reconciled.

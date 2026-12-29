@@ -234,9 +234,9 @@ func (c cli) command(args []string) (any, error) {
 		}
 		evidence, transportErr := c.terminal.doctor()
 		available := map[string]bool{}
-		for _, name := range []string{"git", "codex", "claude", "opencode"} {
-			path, lookupErr := exec.LookPath(name)
-			available[name] = lookupErr == nil && filepath.IsAbs(path)
+		for _, name := range []string{"git", "codex", "claude", "opencode", "antigravity"} {
+			_, lookupErr := profile.Executable(name)
+			available[name] = lookupErr == nil
 		}
 		result := struct {
 			Transport string          `json:"transport"`

@@ -400,6 +400,7 @@ func TestHarnessIdentityAndStatusApp(t *testing.T) {
 	}{
 		{"Claude Code", "claude", "claude-code", "idle", "idle", "1"},
 		{"OpenCode", "opencode", "opencode", "idle", "idle", "1"},
+		{"Antigravity", "antigravity", "antigravity", "idle", "idle", "1"},
 		{"Codex", "codex", "codex", "idle", "idle", "1"},
 		{"Codex inside Claude", "claude", "codex", "starting", "", ""},
 	} {

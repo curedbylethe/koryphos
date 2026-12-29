@@ -136,6 +136,82 @@ func TestStartReportReview(t *testing.T) {
 	}
 }
 
+func TestAntigravityWorkerLifecycle(t *testing.T) {
+	f := fixture(t, 6)
+	const model = "gemini-4-neon-xhigh"
+	write := func(path, text string, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agy := filepath.Join(strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0], "agy")
+	write(filepath.Join(f.repo, ".koryphos.toml"), "[profiles.neon]\nharness='antigravity'\nmodel='"+model+"'\nconcurrency=6\n", 0600)
+	worktree := filepath.Join(filepath.Dir(f.repo), "research")
+	f.git(t, "worktree", "add", "-b", "research", worktree)
+	start := []string{"worker", "start", "run", "task", "-brief", f.brief, "-profile", "neon", "-tree", worktree}
+
+	f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
+		t.Fatal("worker launched before its model was verified")
+		return transport.Terminal{}, nil
+	}
+	write(agy, "#!/bin/sh\nexit 1\n", 0700)
+	mustInvoke(t, f.terminal, append(start, "-dry-run")...)
+	if code, _, stderr := invoke(f.terminal, start...); code != 1 || !strings.Contains(stderr, "cannot verify Antigravity model") {
+		t.Fatalf("catalog refusal = %d, %q", code, stderr)
+	}
+	run, err := runs.Load("run")
+	if err != nil || len(run.Tasks) != 0 {
+		t.Fatalf("model preflight changed ledger: %+v, %v", run, err)
+	}
+
+	write(agy, `#!/bin/sh
+[ "$*" = '--no-server --output-format json models' ] || exit 99
+printf '%s\n' '{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"`+model+`"}]}}}'
+`, 0700)
+	f.terminal.start = func(name, pane, placement, dir, harness string, argv []string) (transport.Terminal, error) {
+		if pane != "pane_fixture" || placement != "tab" || dir != worktree || harness != "antigravity" ||
+			argv[0] != agy || argv[2] != "--model" || argv[3] != model || mustTask(t, "task").Access != "write" {
+			t.Fatalf("launch = %s %s %s %s %q", pane, placement, dir, harness, argv)
+		}
+		return transport.Terminal{ID: "terminal", Name: name, Harness: harness, Status: "blocked", Kind: "permission"}, nil
+	}
+	f.terminal.inspect = echoTerminal
+	sends := []string{}
+	f.terminal.send = func(observed transport.Terminal, brief string, _ time.Duration) (transport.Terminal, error) {
+		sends = append(sends, brief)
+		return observed, nil
+	}
+	checkWorkerResult(t, f.terminal, 3, "task", "permission", start...)
+	send := []string{"worker", "send", "run", "task", "-brief", f.brief}
+	checkWorkerResult(t, f.terminal, 3, "task", "permission", send...)
+	if len(sends) != 0 {
+		t.Fatal("sent a brief into a permission dialog")
+	}
+	f.terminal.inspect = sample{state: "idle", seq: "1"}.observe
+	mustInvoke(t, f.terminal, "resume", "run")
+	mustInvoke(t, f.terminal, send...)
+	if code, _, _ := invoke(f.terminal, send...); code == 0 {
+		t.Fatal("duplicate send accepted")
+	}
+	f.terminal.inspect = sample{state: "done", seq: "3"}.observe
+	mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+	assertMissingResult(t, "worker report -file FILE")
+
+	follow := filepath.Join(filepath.Dir(f.brief), "follow")
+	write(follow, "follow-up\n", 0600)
+	mustInvoke(t, f.terminal, "worker", "send", "run", "task", "-next", "2", "-brief", follow)
+	f.terminal.inspect = sample{state: "done", seq: "6"}.observe
+	mustInvoke(t, f.terminal, "resume", "run")
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", follow)
+	if len(sends) != 2 || sends[0] != "secret prompt\n" || sends[1] != "follow-up\n" {
+		t.Fatalf("sent briefs = %q", sends)
+	}
+	if task := mustTask(t, "task"); task.State != "reported" || task.Attempt != 2 {
+		t.Fatalf("final task = %+v", task)
+	}
+}
+
 func TestPendingAndConcurrentSend(t *testing.T) {
 	t.Run("success", func(t *testing.T) { checkConcurrentSend(t, false) })
 	t.Run("timeout", func(t *testing.T) { checkConcurrentSend(t, true) })

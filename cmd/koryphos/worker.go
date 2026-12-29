@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -386,7 +387,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		return nil, errors.New("exec mode is unavailable in v0.1.0")
 	}
 	var receiver []string
-	if !*dryRun && settings.Harness != "opencode" {
+	if !*dryRun && (settings.Harness == "codex" || settings.Harness == "claude") {
 		receiver, err = turnReceiver(runID, taskID)
 		if err != nil {
 			return nil, err
@@ -406,6 +407,12 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	targetPane, err := resolvePane(*pane)
 	if err != nil {
 		return nil, err
+	}
+	if settings.Harness == "antigravity" {
+		check := profile.CheckAntigravityModel(context.Background(), worktree, argv[0], settings.Model)
+		if check.Status != "ok" {
+			return nil, errors.New(check.Detail)
+		}
 	}
 	brief = prepareBrief(settings, brief)
 	config, err := json.Marshal(settings)

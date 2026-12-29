@@ -13,6 +13,7 @@ const (
 	codexReader  = `{"harness":"codex","sandbox":"read-only"}`
 	claudeReader = `{"harness":"claude","sandbox":"plan"}`
 	writerConfig = `{"harness":"codex","sandbox":"workspace-write"}`
+	agyPlanner   = `{"harness":"antigravity","sandbox":"plan"}`
 )
 
 func anotherRun(t *testing.T, id, repo string, limit int) *Run {
@@ -43,6 +44,9 @@ func TestWorktreeAccess(t *testing.T) {
 		{name: "reader after writer", first: writerConfig, next: codexReader},
 		{name: "writer after reader", first: claudeReader, next: writerConfig},
 		{name: "Codex and Claude readers", first: codexReader, next: claudeReader, share: true},
+		{name: "Antigravity planners in one run", first: agyPlanner, next: agyPlanner, sameRun: true},
+		{name: "Antigravity cannot share with readers", first: claudeReader, next: agyPlanner},
+		{name: "reader after Antigravity", first: agyPlanner, next: codexReader},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			first := testRun(t, repo, 3)
@@ -55,7 +59,7 @@ func TestWorktreeAccess(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantAccess := readAccess
-			if tc.first == writerConfig {
+			if tc.first == writerConfig || tc.first == agyPlanner {
 				wantAccess = writeAccess
 			}
 			if access := started.Tasks["holder"].Access; access != wantAccess {

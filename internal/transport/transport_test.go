@@ -208,6 +208,19 @@ func TestStartRejectsWrongPaneForTabPlacement(t *testing.T) {
 	}
 }
 
+func TestStartReturnsSocketDiagnostic(t *testing.T) {
+	dir := t.TempDir()
+	argv := []string{filepath.Join(dir, "codex")}
+	step := startStep(dir, "tab", "", 1, argv)
+	step.Stdout = `{"code":"socket.unavailable","message":"connection refused"}`
+	useFake(t, step)
+
+	_, err := Start(name, pane, "tab", dir, "codex", argv)
+	if err == nil || !strings.Contains(err.Error(), "socket.unavailable") || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("Start error = %v, want cmux socket code and message", err)
+	}
+}
+
 func TestStartRejectsIncompleteIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -233,8 +246,8 @@ func TestStartRejectsIncompleteIdentity(t *testing.T) {
 			step.Stdout = tc.stdout
 			useFake(t, step)
 			got, err := Start(name, pane, "tab", dir, "codex", argv)
-			if err == nil || got != (Terminal{Name: name, Status: "starting"}) {
-				t.Fatalf("Start = %+v, %v; want a provisional result without terminal identity and an error", got, err)
+			if err == nil || !strings.Contains(err.Error(), "identity") || got != (Terminal{Name: name, Status: "starting"}) {
+				t.Fatalf("Start = %+v, %v; want a provisional result without terminal identity and an identity error", got, err)
 			}
 		})
 	}

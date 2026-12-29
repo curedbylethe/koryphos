@@ -126,6 +126,9 @@ func Start(name, pane, placement, dir, harness string, argv []string) (Terminal,
 	}
 	t, err = launch.terminal(name)
 	if err != nil {
+		if runErr != nil {
+			return t, fmt.Errorf("cmux start has no confirmed terminal identity: %w", runErr)
+		}
 		return t, err
 	}
 	t.Harness = harness

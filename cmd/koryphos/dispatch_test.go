@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +14,39 @@ import (
 	"github.com/curedbylethe/koryphos/internal/runs"
 	"github.com/curedbylethe/koryphos/internal/transport"
 )
+
+func TestRecordLaunchPreservesSocketDiagnostic(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	dir, err := runs.Dir("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := json.Marshal(runs.Run{
+		ID: "run", Repo: root, Limit: 1,
+		Tasks: map[string]*runs.Task{"task": {ID: "task", State: "reserved"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "run.json"), ledger, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	launchErr := errors.New("exit status 1: socket.unavailable: connection refused")
+	terminal := transport.Terminal{Name: "worker", Status: "starting"}
+	if _, err := (cli{}).recordLaunch("run", "task", terminal, launchErr); err != nil {
+		t.Fatal(err)
+	}
+	task := mustTask(t, "task")
+	if task.State != "uncertain" || !strings.Contains(task.Blocker, "socket.unavailable") ||
+		!strings.Contains(task.Blocker, "connection refused") {
+		t.Fatalf("saved task = %+v, want uncertain with cmux socket code and message", task)
+	}
+}
 
 func TestDispatchReadinessAndRefusals(t *testing.T) {
 	for _, tc := range []struct {

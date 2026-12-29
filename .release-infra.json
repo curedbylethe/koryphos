@@ -1,0 +1,18 @@
+{
+  "default_branch": "main",
+  "mode": "direct",
+  "changelog": "CHANGELOG.md",
+  "tag_prefix": "v",
+  "unreleased_policy": "absorb",
+  "version_files": [
+    {
+      "path": "VERSION",
+      "type": "plain"
+    },
+    {
+      "path": "cmd/koryphos/assets.go",
+      "type": "regex",
+      "pattern": "(?m)^var version = \"([^\"]+)\"$"
+    }
+  ]
+}

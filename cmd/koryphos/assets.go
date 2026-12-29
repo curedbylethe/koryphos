@@ -7,7 +7,8 @@ import (
 	"path/filepath"
 )
 
-const version = "0.1.0"
+// GoReleaser sets version at link time. Source builds use the release version here.
+var version = "0.1.0"
 
 //go:embed skill
 var assets embed.FS

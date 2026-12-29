@@ -1,0 +1,64 @@
+version: 2
+project_name: koryphos
+
+builds:
+  - id: koryphos
+    main: ./cmd/koryphos
+    binary: koryphos
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos:
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: koryphos
+    ids:
+      - koryphos
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+
+checksum:
+  name_template: SHA256SUMS
+  algorithm: sha256
+
+changelog:
+  disable: false
+
+release:
+  draft: false
+  mode: replace
+  replace_existing_draft: true
+  replace_existing_artifacts: true
+
+homebrew_casks:
+  - name: koryphos
+    ids:
+      - koryphos
+    repository:
+      owner: curedbylethe
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+      pull_request:
+        enabled: true
+        base:
+          owner: curedbylethe
+          name: homebrew-tap
+          branch: main
+    commit_author:
+      name: github-actions[bot]
+      email: 4189824+github-actions[bot]@users.noreply.github.com
+    homepage: https://github.com/curedbylethe/koryphos
+    description: Supervise local coding agents in cmux terminals

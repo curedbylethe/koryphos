@@ -227,6 +227,28 @@ func TestWaitUsesLedgerWhenFinalQueryFails(t *testing.T) {
 	}
 }
 
+func TestWaitKeepsRunningAfterDialogAndFailedFinalQuery(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.inspect = sample{status: "blocked", state: "working", seq: "11", kind: "permission"}.observe
+	checkWorkerResult(t, f.terminal, 3, "task", "permission", "worker", "wait", "run", "task")
+
+	checks := 0
+	f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+		checks++
+		if checks == 1 {
+			return (sample{state: "working", seq: "12"}).observe(terminal, pending)
+		}
+		return terminal, errors.New("socket busy")
+	}
+	checkWorkerResult(t, f.terminal, 124, "task", "deadline passed",
+		"worker", "wait", "run", "task", "-timeout", "500ms")
+	task := mustTask(t, "task")
+	if task.State != "active" || strings.Contains(task.Blocker, "permission") || checks != 2 {
+		t.Fatalf("wait saved state %q and blocker %q after %d queries", task.State, task.Blocker, checks)
+	}
+	assertStoredTurn(t, running)
+}
+
 func TestWaitReportsInterruptedExtraTurnWithStoredAnswer(t *testing.T) {
 	for _, mode := range []string{"continuous wait", "resume then wait"} {
 		t.Run(mode, func(t *testing.T) {

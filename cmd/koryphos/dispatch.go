@@ -506,6 +506,7 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 	}
 	deadline := c.terminal.now().Add(timeout)
 	failures := 0
+	observedLocally := false
 	for {
 		current, err := loadTask(runID, task.ID)
 		if err == nil {
@@ -520,6 +521,7 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 				return nil, err
 			}
 			failures = 0
+			observedLocally = false
 		}
 		task = current
 		if brief != nil && !mayDispatch(task, record) {
@@ -561,7 +563,13 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 				}
 			}
 			state, _ := observationOutcome(known, nil)
-			if needsAttention(saved.State, known) || needsAttention(state, known) ||
+			savedState := saved.State
+			if !changed && observedLocally {
+				local := *saved
+				applyObservation(&local, &known, nil)
+				savedState = local.State
+			}
+			if needsAttention(savedState, known) || needsAttention(state, known) ||
 				(known.Dispatch == submitted && known.Turn == finished) {
 				return observedResult(saved, nil)
 			}
@@ -601,6 +609,7 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 			}
 			// Keep intermediate turn transitions even when no ledger write is needed.
 			record = next
+			observedLocally = inspectErr == nil
 		}
 		if lastCheck {
 			reason := "wait deadline passed. Run worker wait to keep checking the turn"

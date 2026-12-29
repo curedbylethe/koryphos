@@ -1,3 +1,6 @@
+# Save as .koryphos.toml at the Git checkout root to share these profiles.
+# For personal settings, use $XDG_CONFIG_HOME/koryphos/config.toml instead
+# (normally ~/.config/koryphos/config.toml).
 concurrency = 2
 placement = "tab"
 
@@ -13,12 +16,21 @@ sandbox = "plan"
 effort = "high"
 
 [profiles.researcher]
-harness = "opencode"
+harness = "opencode" # Uses OpenCode's native model and permissions.
 
 [profiles.neon]
 harness = "antigravity"
-model = "gemini-4-neon-xhigh"
+model = "gemini-4-neon-xhigh" # Check the exact ID with agy models.
 mode = "interactive"
 sandbox = "plan"
 placement = "tab"
+# Set the run limit explicitly to admit more than two workers.
 concurrency = 6
+
+# Accounts and native profiles are user-config-only. Example user settings:
+# [accounts]
+# team = "/absolute/path/to/codex-home"
+#
+# [profiles.engineer]
+# account = "team"
+# native_profile = "work"

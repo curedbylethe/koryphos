@@ -6,3 +6,5 @@ Version 2.0 (see LICENSE).
 
 Koryphos uses github.com/BurntSushi/toml under the MIT License.
 Copyright (c) 2013 TOML authors
+
+See docs/LICENSES-AND-ATTRIBUTION.md for the full dependency license text.

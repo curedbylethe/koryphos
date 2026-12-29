@@ -36,7 +36,43 @@ koryphos resume RUN
 koryphos status RUN
 ```
 
-Resume checks Git and cmux without launching workers or sending briefs. For each uncertain task, compare the ledger to its terminal, harness and checkout. Check workspace, pane, tab, terminal, worker name and worktree. If the run saved no terminal ID, locate the worker by name and checkout. Keep its reservation until you can account for the worker. Use the state table after reconciliation.
+Resume checks Git and cmux without launching workers or sending briefs.
+For each uncertain task, compare the ledger to its terminal, harness and
+checkout. Check workspace, pane, tab, terminal, worker name and worktree.
+Use the state table after reconciliation. If a launch has no saved terminal
+ID, keep its reservation until you can account for the worker.
+
+## First-release recovery expectations
+
+These behaviors are expected for the first release. Preparatory builds can
+still show the older behavior described below.
+
+- **Wait at the deadline.** If the final terminal query fails transiently, wait
+  uses the latest saved outcome. It returns 3 if that outcome needs attention,
+  0 if the turn finished, and 124 if the brief or turn is still waiting to
+  finish. If an older build returns 124 with `turn: finished`,
+  check the saved state or run wait again.
+- **An extra turn after a saved answer.** If the manager observes a manually
+  started turn working and then sees it return to idle without completion,
+  wait reports `ended` and exits 3. This applies both within one wait and when
+  resume observes the turn working before a later wait. The original stored
+  response remains available. Viewing an idle worker after its finished turn
+  preserves `finished`. On older builds, a continuous wait can report
+  `finished` for the interrupted extra turn. Inspect the worktree before
+  reporting after manual activity.
+- **Concurrent run updates.** Git reconciliation probes run outside the run
+  lock. Koryphos checks that the task still matches the snapshot before applying
+  the probe result, so an outdated Git result cannot overwrite a change made
+  while Git was running. Ledger updates still serialize. On older builds,
+  concurrent writes can wait while reconciliation checks Git.
+- **Launch without a recorded terminal.** Resume looks for the exact generated
+  worker name, worktree and harness. With one match, it saves the terminal
+  identity and leaves the original brief `pending`. Check the saved state
+  before using send with the original brief. With zero or multiple matches,
+  the task stays `uncertain` and the diagnostic identifies the case. Resume
+  keeps an existing terminal binding and skips retired tasks. If an older
+  build asks you to locate the worker, verify it in cmux and follow the
+  lost-terminal procedure if the identity remains unrecorded.
 
 ## Replace a worker with uncommitted work
 
@@ -54,9 +90,9 @@ Wait for retirement before starting the replacement. A reported task is already 
 1. Run resume and check for moved tabs, a changed repository identity or denied cmux access. A missing terminal alone gives no proof of exit.
 2. If the worker has a submitted brief that has yet to start, retirement at the prompt is refused. Close its tab first. If submission is unconfirmed, inspect the terminal and the checkout first, because the worker may already be changing files. Let a working turn finish and save its result. Close the tab only when the worker is not working or a person decided to interrupt it. Verify that you have the right tab before closing it.
 3. Try retire. After closing a cmux tab, the harness process can live for several more seconds. If retire says the recorded process is still alive, wait and try retire again.
-4. If there is no recorded terminal or the terminal is gone and the ledger has no process identity, verify the worker stopped yourself. Then record that confirmation with `koryphos worker retire RUN TASK -reason "verified worker stopped" -confirm-stopped`. If you cannot verify that it stopped, keep its reservation and use a separate worktree for any replacement.
+4. If there is no recorded terminal or the terminal is gone and the ledger has no process identity, verify the worker stopped yourself. Then record that confirmation with `koryphos worker retire RUN TASK -reason "verified worker stopped" -confirm-stopped`. If you cannot verify that it stopped, keep its reservation. For urgent work, use a separate worktree and a new task if the run has capacity.
 
-Retire also accepts a verified exit, a recorded process that is gone, or a verified idle prompt or startup dialog with a pending brief or a turn that is over. Retire leaves the terminal and process alone. Koryphos tracks only the harness process. A command that the worker started in the background can outlive it and keep writing, so check for such processes before a new writer uses the worktree. After retiring a live worker, leave its prompt unused.
+Retire also accepts a verified exit, a recorded process that is gone, or a verified idle prompt or startup dialog with a pending brief or a turn that is over. Retire leaves the terminal and process alone. Koryphos tracks only the harness process. A command that the worker started in the background can outlive it and keep writing, so check for such processes before a new writer uses the worktree. After retiring a live worker, leave its prompt unused. For a retired or reported predecessor, use the [replacement procedure](#replace-a-worker-with-uncommitted-work).
 
 ## Handle a queued question in Codex
 
@@ -83,7 +119,7 @@ Result reads the stored final response as JSON. Use `-attempt N` to read an earl
 
 After terminal closure, a plain report requires a finished turn. After a verified exit, check the work yourself and use `koryphos worker report RUN TASK -file FILE -confirm-stopped` even if the turn did not finish. Use the lost-terminal procedure if the terminal is missing and exit could not be verified.
 
-Codex response capture replaces the worker's `notify` setting and is subject to the operating system's argument size limit. Claude Code runs the receiver alongside its Stop hooks. For OpenCode, use inspect to read the screen. Screen text can be cut. Keep it and the stored responses private.
+Codex response capture replaces the worker's `notify` setting and is subject to the operating system's argument size limit. Claude Code runs the receiver alongside its Stop hooks. For OpenCode and Antigravity, use inspect to read the current screen or read the answer in the terminal. Screen text can be cut. For a lost Antigravity terminal, check the native conversation history if available. Save a checked response with `worker report RUN TASK -file FILE`. Keep screen text and stored responses private.
 
 ## Run bounded reviews
 
@@ -106,42 +142,6 @@ Using the budget never approves work. Verify the report, Git state and full comm
 ### Review in a read-only sandbox
 
 Give the reviewer the manager's gate results for the exact commit. Ask it to inspect the diff and source and return its report as its final message. Tests that write caches and commands that write reports can fail in a read-only sandbox. Reads through external tools that need network access or a cache may ask for permission. Leave all permission dialogs to a person.
-
-## Profiles and permissions
-
-Use `koryphos init` in a Git checkout to create `.koryphos.toml`. See [example.toml](../example.toml). Use `koryphos profiles list` for profile names and `koryphos doctor -profile NAME` to check a profile. User settings live in `$XDG_CONFIG_HOME/koryphos/config.toml`, normally `~/.config/koryphos/config.toml`. Settings merge by field. Highest priority first, use worker flags such as `-worker-effort`, invocation flags such as `-effort`, project settings, user settings and defaults. Flags follow positionals. A profile overrides top-level placement and concurrency in the same file.
-
-The default profile starts interactive Codex in a tab. Use `-placement right` or `-placement down` for a split and `-pane pane_ID` for a specific local pane. Use the full ID from the cmux Nightly CLI. Use an explicit pane outside cmux. Commands preserve focus. A run defaults to four slots. Use `koryphos run create RUN -limit N` to set the ceiling. Lower profile concurrency can further restrict admission.
-
-In the user file, map Codex account aliases to absolute Codex home directories under `[accounts]`. Select an alias with the profile's `account` setting or the `-account` flag. Use `native_profile` to select a Codex profile. Keep credentials out of profiles, command arguments, briefs and reports. Check the resolved settings with `-dry-run` before launch. The installed model catalog and subscription determine availability.
-
-Review local settings, executable paths and requested skills before launching. The harness enforces its own sandbox. For Codex set `sandbox = "read-only"` for read-only work. The default `workspace-write` uses `--approve-for-me`. Claude Code uses its own permission modes. Put native skill invocations at the start of the brief.
-
-Koryphos uses the local cmux Nightly CLI. Secondary harness control requires cmux to recognize the harness and report its identity. If the socket is denied, use an authorized local terminal with automation access. If an account reaches its limit, preserve the work and wait for quota or get permission to switch accounts.
-
-### Run Antigravity research workers
-
-Install Antigravity CLI (`agy`) and sign in with an account that can use the model. Use a cmux Nightly build that reports `antigravity` terminal status. Add this profile to your configuration.
-
-```toml
-[profiles.neon]
-harness = "antigravity"
-model = "gemini-4-neon-xhigh"
-mode = "interactive"
-sandbox = "plan"
-placement = "tab"
-concurrency = 6
-```
-
-This ID selects Gemini Neon with Extra reasoning. Find other exact IDs with `agy models`. Choose the reasoning level in the model ID. Antigravity profiles accept interactive mode and the `plan` sandbox, which is also the default. Account aliases, native profiles, effort overrides, speed and exec mode are unavailable. [Antigravity model reference](https://antigravity.google/docs/models/#gemini-neon)
-
-Run `koryphos doctor -profile neon` to check the executable, sign-in status and current model catalog. Use the same Antigravity account and environment in the manager and cmux worker. A live start requires the exact model ID in the catalog before it reserves a slot. Dry-run checks settings and the executable without querying the account or launching.
-
-Create separate Git worktrees and use `koryphos run create RUN -limit 6`. For each worker, pass `-profile neon -tree TREE` to `worker start`. Koryphos reserves each worktree exclusively because Antigravity plan mode can transition to edits after approval. Keep the worker in plan mode for research and handle authentication, trust and permission prompts yourself. After a startup dialog clears, use `worker send` with the original brief only if delivery is still `pending`.
-
-Use `worker wait` to check completion through cmux and `resume RUN` to reconcile existing terminals without relaunching them. For a follow-up, use `worker send -next N` with a new brief. Leave each worker prompt to Koryphos between turns so that its status sequence belongs to the tracked brief.
-
-Read the answer in the Antigravity terminal or conversation, verify it and save it with `worker report RUN TASK -file FILE`. `worker inspect` shows the current screen and may cut off earlier text. Antigravity does not provide a stored response through `worker result`. If a terminal is lost, follow the lost-terminal procedure. Use Antigravity's native conversation history to recover the answer if available. Koryphos cannot attach a new terminal to the old task.
 
 ## Keep the run ledger private
 

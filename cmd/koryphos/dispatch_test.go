@@ -183,6 +183,88 @@ func TestWaitPolling(t *testing.T) {
 	}
 }
 
+func TestWaitUsesLedgerWhenFinalQueryFails(t *testing.T) {
+	working := sample{state: "working", seq: "11"}
+	for _, tc := range []struct {
+		name, turn, reason string
+		observation        sample
+		code               int
+	}{
+		{"finished", finished, "", sample{state: "done", seq: "12"}, 0},
+		{"ended", ended, "without completion", sample{state: "idle", seq: "12"}, 3},
+		{"blocked", running, "permission", sample{status: "blocked", state: "working", seq: "12", kind: "permission"}, 3},
+		{"running", running, "deadline passed", working, 124},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := submittedFixture(t)
+			parallel := f.terminal
+			parallel.inspect = tc.observation.observe
+			checks := 0
+			f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+				checks++
+				if checks == 1 {
+					return working.observe(terminal, pending)
+				}
+				if checks == 2 {
+					mustInvoke(t, parallel, "resume", "run")
+				}
+				return terminal, errors.New("socket busy")
+			}
+			args := []string{"worker", "wait", "run", "task", "-timeout", "500ms"}
+			if tc.code == 0 {
+				mustInvoke(t, f.terminal, args...)
+				if task := mustTask(t, "task"); task.Blocker != "" {
+					t.Fatalf("finished task blocker = %q", task.Blocker)
+				}
+			} else {
+				checkWorkerResult(t, f.terminal, tc.code, "task", tc.reason, args...)
+			}
+			assertStoredTurn(t, tc.turn)
+			if tc.code != 124 && checks != 2 {
+				t.Fatalf("wait queried %d times after a saved outcome", checks)
+			}
+		})
+	}
+}
+
+func TestWaitReportsInterruptedExtraTurnWithStoredAnswer(t *testing.T) {
+	for _, mode := range []string{"continuous wait", "resume then wait"} {
+		t.Run(mode, func(t *testing.T) {
+			f := submittedFixture(t)
+			f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+			mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+			deliverTurn(t, codexPayload(t, "session", "brief-turn", "original answer", "secret prompt"))
+			f.terminal.inspect = sample{state: "idle", seq: "12"}.observe
+			mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+			assertStoredTurn(t, finished)
+
+			working := sample{state: "working", seq: "13"}
+			interrupted := sample{state: "idle", seq: "14"}
+			if mode == "resume then wait" {
+				f.terminal.inspect = working.observe
+				mustInvoke(t, f.terminal, "resume", "run")
+				assertStoredTurn(t, running)
+				f.terminal.inspect = interrupted.observe
+			} else {
+				checks := 0
+				f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+					checks++
+					if checks == 1 {
+						return working.observe(terminal, pending)
+					}
+					return interrupted.observe(terminal, pending)
+				}
+			}
+			checkWorkerResult(t, f.terminal, 3, "task", "without completion",
+				"worker", "wait", "run", "task", "-timeout", "1s")
+			assertStoredTurn(t, ended)
+			if result := readResult(t); result.Text != "original answer" || result.Turn != "brief-turn" {
+				t.Fatalf("stored answer = %+v", result)
+			}
+		})
+	}
+}
+
 type sample struct {
 	status, state, seq, kind string
 	err                      error
@@ -317,6 +399,119 @@ func TestResumeInterruptedDispatch(t *testing.T) {
 	record, err := recordedTerminal(mustTask(t, "task"))
 	if err != nil || record.Dispatch != "sending" || record.BaselineSequence != "10" {
 		t.Fatalf("resume discarded intent: %+v, %v", record, err)
+	}
+}
+
+func TestResumeRecoversUnconfirmedLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name, lookupFailure string
+		reserved, competing bool
+	}{
+		{name: "one match after timeout"},
+		{name: "interrupted before recording launch", reserved: true},
+		{name: "no match", lookupFailure: "no matching terminal"},
+		{name: "ambiguous match", lookupFailure: "multiple matching terminals"},
+		{name: "launch recorded during lookup", reserved: true, competing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixture(t, 1)
+			want := transport.Terminal{
+				ID: "term_recovered", Tab: "tab_recovered", Pane: "pane_recovered", Workspace: "ws_recovered",
+				Name: workerName("run", "task"), Harness: "codex", Status: "starting",
+			}
+			if tc.reserved {
+				_, err := runs.Reserve("run", runs.Reservation{
+					ID: "task", Tree: f.repo, Brief: "secret prompt\n", Config: json.RawMessage(`{"harness":"codex"}`),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
+					return transport.Terminal{}, errors.New("launch timed out")
+				}
+				checkWorkerResult(t, f.terminal, 3, "task", "launch timed out", "worker", "start", "run", "task", "-brief", f.brief)
+			}
+
+			lookups := 0
+			f.terminal.findWorker = func(name, tree, harness string) (transport.Terminal, error) {
+				lookups++
+				if name != want.Name || tree != f.repo || harness != want.Harness {
+					t.Fatalf("unexpected lookup of %q, %q, %q", name, tree, harness)
+				}
+				if tc.competing {
+					recorded := want
+					recorded.ID = "term_already_recorded"
+					if _, err := (cli{}).recordLaunch("run", "task", recorded, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.lookupFailure != "" {
+					return transport.Terminal{}, errors.New(tc.lookupFailure)
+				}
+				return want, nil
+			}
+			process := transport.ProcessIdentity{PID: 123, StartTime: "start"}
+			f.terminal.process = func(string) transport.ProcessIdentity { return process }
+			f.terminal.send = func(transport.Terminal, string, time.Duration) (transport.Terminal, error) {
+				t.Fatal("resume submitted a brief")
+				return transport.Terminal{}, nil
+			}
+			mustInvoke(t, f.terminal, "resume", "run")
+			task := mustTask(t, "task")
+			if lookups != 1 {
+				t.Fatalf("resume looked up the worker %d times", lookups)
+			}
+			if tc.lookupFailure != "" {
+				if task.State != "uncertain" || len(task.Terminal) != 0 || !strings.Contains(task.Blocker, tc.lookupFailure) {
+					t.Fatalf("unrecovered task = %+v", task)
+				}
+				return
+			}
+			if tc.competing {
+				want.ID = "term_already_recorded"
+				process = transport.ProcessIdentity{}
+			}
+			record, err := recordedTerminal(task)
+			if err != nil || record.Terminal != want || record.ProcessIdentity != process ||
+				record.Dispatch != pending || record.Turn != notStarted || task.State != "active" {
+				t.Fatalf("recovered terminal = %+v, task = %+v, error = %v", record, task, err)
+			}
+			f.terminal.inspect = echoTerminal
+			mustInvoke(t, f.terminal, "resume", "run")
+			if lookups != 1 {
+				t.Fatal("resume looked up a task that already has a terminal")
+			}
+			if tc.name == "one match after timeout" {
+				f.terminal.inspect = sample{state: "idle", seq: "1"}.observe
+				f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+					return terminal, nil
+				}
+				mustInvoke(t, f.terminal, "worker", "send", "run", "task", "-brief", f.brief)
+				sent, err := recordedTerminal(mustTask(t, "task"))
+				if err != nil || sent.Dispatch != submitted {
+					t.Fatalf("explicit send = %+v, %v", sent, err)
+				}
+			}
+		})
+	}
+}
+
+func TestResumeSkipsRetiredUnconfirmedLaunch(t *testing.T) {
+	f := fixture(t, 1)
+	f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
+		return transport.Terminal{}, errors.New("launch timed out")
+	}
+	checkWorkerResult(t, f.terminal, 3, "task", "launch timed out", "worker", "start", "run", "task", "-brief", f.brief)
+	mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "worker stopped", "-confirm-stopped")
+	before := mustTask(t, "task")
+	f.terminal.findWorker = func(string, string, string) (transport.Terminal, error) {
+		t.Fatal("resume looked up a retired worker")
+		return transport.Terminal{}, nil
+	}
+	mustInvoke(t, f.terminal, "resume", "run")
+	if after := mustTask(t, "task"); !sameSnapshot(after, before) {
+		t.Fatalf("resume changed a retired worker: %+v", after)
 	}
 }
 

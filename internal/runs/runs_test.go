@@ -189,7 +189,7 @@ func TestReconcileTransitiveStaleness(t *testing.T) {
 	if _, err := Reserve(r.ID, Reservation{ID: "fourth", Tree: parent, Deps: []string{second.ID}}); err == nil {
 		t.Fatal("accepted dependency with a stale ancestor")
 	}
-	r = updateRun(t, r.ID, (*Run).Reconcile)
+	r = reconcileRun(t, r.ID)
 	for _, prior := range []*Task{first, second, third} {
 		task := r.Tasks[prior.ID]
 		if task.State != "stale" || task.StaleReason == "" || task.Attempt != 1 || task.Brief != prior.Brief {
@@ -206,7 +206,7 @@ func TestReconcileTransitiveStaleness(t *testing.T) {
 	if _, err := Reserve(r.ID, Reservation{ID: "fourth", Tree: parent, Limit: 1}); err == nil || !strings.Contains(err.Error(), "concurrency limit of 1") {
 		t.Fatalf("stale active terminal capacity check: %v", err)
 	}
-	r = updateRun(t, r.ID, (*Run).Reconcile)
+	r = reconcileRun(t, r.ID)
 	if len(r.Tasks) != 3 || r.Tasks[third.ID].State != "stale" {
 		t.Fatal("reconciliation retried or reset a task")
 	}
@@ -234,7 +234,7 @@ func TestReconcileWithInconclusiveGitProbe(t *testing.T) {
 				}
 			}
 			t.Setenv("PATH", path)
-			if _, err := Update(r.ID, (*Run).Reconcile); err == nil {
+			if _, err := Reconcile(r.ID); err == nil {
 				t.Error("reconciliation succeeded without checkout evidence")
 			}
 			after, err := os.ReadFile(ledger)
@@ -244,7 +244,7 @@ func TestReconcileWithInconclusiveGitProbe(t *testing.T) {
 		})
 	}
 
-	r = updateRun(t, r.ID, (*Run).Reconcile)
+	r = reconcileRun(t, r.ID)
 	if task := r.Tasks[task.ID]; task.State != "reserved" || !task.holdsSlot() {
 		t.Fatalf("reconciliation after restoring Git lost the reservation: %+v", task)
 	}
@@ -283,7 +283,7 @@ func TestCheckoutIdentityAndBranch(t *testing.T) {
 	if _, err := Update(r.ID, func(r *Run) error { return r.Review(first.ID, first.Start) }); err == nil {
 		t.Fatal("accepted a review after a branch change at the same HEAD")
 	}
-	r = updateRun(t, r.ID, (*Run).Reconcile)
+	r = reconcileRun(t, r.ID)
 	for _, id := range []string{first.ID, second.ID, third.ID} {
 		if r.Tasks[id].State != "stale" {
 			t.Fatalf("invalid worktree not marked stale: %+v", r.Tasks[id])
@@ -353,7 +353,7 @@ func TestReconcileInvalidCheckout(t *testing.T) {
 			other := reserveTask(t, r.ID, "other", otherTree)
 
 			tc.change(t, repo, tree)
-			updateRun(t, r.ID, (*Run).Reconcile)
+			reconcileRun(t, r.ID)
 			snapshot, err := Load(r.ID)
 			if err != nil {
 				t.Fatal(err)

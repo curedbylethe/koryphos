@@ -118,7 +118,7 @@ func TestReconcileLeavesRetiredTaskAlone(t *testing.T) {
 		return r.Retire(task.ID, "worker exited")
 	}).Tasks[task.ID]
 	t.Setenv("PATH", t.TempDir())
-	after := updateRun(t, r.ID, (*Run).Reconcile).Tasks[task.ID]
+	after := reconcileRun(t, r.ID).Tasks[task.ID]
 	if !reflect.DeepEqual(after, before) {
 		t.Fatalf("reconcile changed a retired task: %+v", after)
 	}

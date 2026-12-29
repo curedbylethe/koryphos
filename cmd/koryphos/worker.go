@@ -485,7 +485,7 @@ func readInput(flagName, file string) (string, error) {
 }
 
 func refreshGit(runID string) (*runs.Run, error) {
-	return runs.Update(runID, (*runs.Run).Reconcile)
+	return runs.Reconcile(runID)
 }
 
 func loadTask(runID, taskID string) (*runs.Task, error) {
@@ -501,15 +501,15 @@ func loadTask(runID, taskID string) (*runs.Task, error) {
 }
 
 func updateTask(runID, taskID string, change func(*runs.Task) error) (*runs.Task, error) {
-	run, err := runs.Update(runID, func(run *runs.Run) error {
-		task := run.Tasks[taskID]
-		if task == nil {
-			return fmt.Errorf("unknown task %q in run %q", taskID, runID)
+	return runs.UpdateTask(runID, taskID, func(task *runs.Task) error {
+		previous := task.Terminal
+		if err := change(task); err != nil {
+			return err
 		}
-		return change(task)
+		// Ledger indentation and storeTerminal use different JSON formatting.
+		if sameJSON(task.Terminal, previous) {
+			task.Terminal = previous
+		}
+		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return run.Tasks[taskID], nil
 }

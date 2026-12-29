@@ -26,22 +26,49 @@ For an older saved run, preserve its state directory and keep the matching CLI
 available for recovery. Tasks saved before the CLI recorded a start sequence
 can have less reliable completion evidence. [Read the state](operations.md#read-the-state).
 
+## Install with Go
+
+To install only the CLI, run this command with Go 1.24 or newer on macOS.
+
+```sh
+go install github.com/curedbylethe/koryphos/cmd/koryphos@v0.1.0
+```
+
+To install a local revision instead, run `go install ./cmd/koryphos` from the
+Koryphos repository root. If your shell cannot find `koryphos`, add the Go
+binary directory to your `PATH` for this session.
+
+```sh
+gobin=$(go env GOBIN)
+export PATH="${gobin:-$(go env GOPATH)/bin}:$PATH"
+koryphos version
+koryphos doctor
+```
+
+If Gatekeeper blocks a downloaded macOS archive, install with Go or
+[Homebrew](../README.md#install).
+
 ## Install the manager skill
 
-Use the line for the coding agent that will supervise workers. Pass a new
-destination directory. Restart a running manager session to discover the skill.
+The [README install blocks](../README.md#install) install one shared skill and
+link it into Claude Code. If you installed only the CLI, run both steps.
+If you already have the shared skill, skip to step 2.
 
-**Codex and OpenCode** ([OpenCode skill discovery](https://opencode.ai/docs/skills/#discovery))
+**1. Install the shared skill for Codex and [OpenCode](https://opencode.ai/docs/skills/#discovery)**
 
 ```sh
 koryphos skill install "$HOME/.agents/skills/koryphos"
 ```
 
-**Claude Code**
+**2. Link the shared skill into Claude Code**
 
 ```sh
-koryphos skill install "$HOME/.claude/skills/koryphos"
+mkdir -p "$HOME/.claude/skills" &&
+  ln -s "$HOME/.agents/skills/koryphos" "$HOME/.claude/skills/"
 ```
+
+If `~/.claude/skills/koryphos` already exists, the link command leaves it
+untouched. Restart the manager session to discover the skill.
 
 The [manager skill runbook](../cmd/koryphos/skill/references/runbook.md) gives
 the manager a supervision procedure and links to the brief and handoff templates.

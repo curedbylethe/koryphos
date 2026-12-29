@@ -1,11 +1,52 @@
-# Supervise a change and review it
+# CLI examples
+
+## Start a read-only worker
+
+Run `koryphos --help` for the command list or `koryphos worker start --help`
+for launch flags.
+
+Open a local cmux terminal in a trusted Git checkout on a branch with a commit and a
+`README.md`. This example assumes the built-in Codex profile. Use
+[koryphos doctor](configuration.md#check-a-profile) if profile settings or
+login need checking. A run groups worker tasks in one repository. Choose a new
+run ID if `demo` is already in use. The brief file contains the instruction
+that Koryphos sends to the worker. Keep the file until the brief is delivered.
+
+```sh
+brief=$(mktemp)
+printf '%s\n' 'Read README.md and summarize the setup. Leave all files unchanged.' > "$brief"
+koryphos run create demo -limit 1
+koryphos worker start demo reader -brief "$brief" -sandbox read-only -dry-run
+```
+
+Check that the preview reports `codex` and `read-only`, then launch.
+
+```sh
+koryphos worker start demo reader -brief "$brief" -sandbox read-only
+```
+
+A successful start submits the brief. If start needs attention or times out,
+check [the saved state](operations.md#read-the-state) before continuing. If
+start succeeds, wait for the turn to finish and read its response.
+
+```sh
+koryphos worker wait demo reader &&
+koryphos worker result demo reader
+```
+
+If wait needs attention or times out, use the same state guide. After checking
+the response, run `koryphos worker report demo reader` to save it as the report
+and free the slot and worktree reservation. Close the idle worker tab when you
+are done with it.
+
+## Supervise a change and review it
 
 This example gives a Codex worker a separate worktree for a documentation change,
 then asks a read-only worker to review the exact commit. Run the commands from a
 trusted project checkout in cmux. Use the built-in Codex profile and choose
 unused run, branch and worktree names.
 
-## Give the writer a worktree
+### Give the writer a worktree
 
 ```sh
 git worktree add -b docs/setup-notes ../setup-notes HEAD
@@ -47,7 +88,7 @@ checkout. If the worker left changes uncommitted, inspect them separately
 before accepting a revision. When you have verified the work, run
 `koryphos worker report setup-notes writer`.
 
-## Review and accept the exact commit
+### Review and accept the exact commit
 
 Read the writer's submitted commit and compare it to the worktree HEAD before
 sending the reviewer the SHA.

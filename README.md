@@ -1,97 +1,100 @@
 # Koryphos
 
-Koryphos lets you or a coding agent supervise local workers in visible cmux
-terminals on macOS. It saves briefs, delivery state, reports and review decisions
-so another manager can take over a run.
+Koryphos lets your coding agent delegate tasks to other agents in visible cmux
+terminals. You can watch each worker, check its answer, and pick up the run
+later with a different agent.
 
 ## Install
 
-You need macOS, Git with `git show-ref --exists`, and cmux Nightly running with
-local automation access. Install and sign in to a worker CLI on your `PATH`.
-The quickstart uses Codex. See [Compatibility](docs/configuration.md#compatibility)
-for other harnesses and the cmux Nightly CLI path.
+### macOS (Apple silicon and Intel)
 
-### Go
+Start cmux Nightly with local automation enabled. You need Git with
+`git show-ref --exists` support. This example uses Codex CLI as both the
+manager and the worker. Install `codex` on your `PATH` and sign in.
 
-With Go 1.24 or newer, install the first release once the `v0.1.0` tag is public.
+Run one block in a cmux terminal to install Koryphos and the manager skill
+for Codex, OpenCode, and Claude Code. Claude Code uses a symlink to the
+shared skill. If you already installed the skill, [add just the Claude Code link](docs/configuration.md#install-the-manager-skill).
 
-```sh
-go install github.com/curedbylethe/koryphos/cmd/koryphos@v0.1.0
-```
-
-From an existing checkout, run `go install ./cmd/koryphos` at the repository root
-to install that revision. If the shell cannot find the command, add the Go
-binary directory to your `PATH` for this session.
+**Homebrew**
 
 ```sh
-gobin=$(go env GOBIN)
-export PATH="${gobin:-$(go env GOPATH)/bin}:$PATH"
-koryphos version
-koryphos doctor
+brew install curedbylethe/tap/koryphos &&
+  "$(brew --prefix curedbylethe/tap/koryphos)/bin/koryphos" skill install "$HOME/.agents/skills/koryphos" &&
+  mkdir -p "$HOME/.claude/skills" &&
+    ln -s "$HOME/.agents/skills/koryphos" "$HOME/.claude/skills/"
 ```
 
-### Homebrew
-
-Once the [Homebrew tap](https://github.com/curedbylethe/homebrew-tap) publishes the formula for v0.1.0, run
+**Go 1.24 or newer**
 
 ```sh
-brew install curedbylethe/tap/koryphos
-koryphos version
-koryphos doctor
+go install github.com/curedbylethe/koryphos/cmd/koryphos@v0.1.0 &&
+  gobin=$(go env GOBIN) &&
+  "${gobin:-$(go env GOPATH)/bin}/koryphos" skill install "$HOME/.agents/skills/koryphos" &&
+  mkdir -p "$HOME/.claude/skills" &&
+    ln -s "$HOME/.agents/skills/koryphos" "$HOME/.claude/skills/"
 ```
 
-The formula builds from source with Go when no bottle is available.
-The macOS archives on GitHub are not notarized. If Gatekeeper blocks a
-downloaded binary, use Homebrew or Go.
+If your shell cannot find `koryphos`, [add Go’s binary directory to your PATH](docs/configuration.md#install-with-go).
 
-## Start a read-only worker
+### Linux and Windows
 
-Open a local cmux terminal in a trusted Git checkout with a commit and a
-`README.md`. This example assumes the built-in Codex profile. Use
-[koryphos doctor](docs/configuration.md#check-a-profile) if profile settings or
-login need checking. A run groups worker tasks in one repository. Choose a new
-run ID if `demo` is already in use. The brief file contains the instruction
-that Koryphos sends to the worker. Keep the file until the brief is delivered.
+Koryphos requires cmux Nightly on macOS. It does not support Linux or Windows.
+
+## Configure your workers
+
+Open a trusted Git project on a branch with at least one commit and a
+`README.md`. Create or edit `.koryphos.toml` at the project root.
+
+```toml
+[profiles.reader]
+harness = "codex"
+sandbox = "read-only"
+placement = "right"
+```
+
+The `reader` profile opens a read-only Codex worker in a pane on the right.
+If you also use Claude Code, you can add a second profile to the same file.
+
+```toml
+[profiles.reviewer]
+harness = "claude"
+sandbox = "plan"
+placement = "tab"
+```
+
+From the project root, check the `reader` profile.
 
 ```sh
-brief=$(mktemp)
-printf '%s\n' 'Read README.md and summarize the setup. Leave all files unchanged.' > "$brief"
-koryphos run create demo -limit 1
-koryphos worker start demo reader -brief "$brief" -sandbox read-only -dry-run
+koryphos doctor -profile reader
 ```
 
-Check that the preview reports `codex` and `read-only`, then launch.
+Look for `ok` on the executable and login checks. The model, effort, and speed
+can show `unverified` when Codex supplies the defaults.
+See [profile checks](docs/configuration.md#check-a-profile) for details.
 
-```sh
-koryphos worker start demo reader -brief "$brief" -sandbox read-only
+## Try the skill in Codex
+
+Start a new Codex session in the same project. Paste this into Codex.
+
+```text
+$koryphos Start one worker with the reader profile. Ask it to list the
+setup steps in README.md. Compare those steps with the project files
+and flag any missing prerequisites. Leave all project files unchanged.
 ```
 
-A successful start submits the brief. If start needs attention or times out,
-check [the saved state](docs/operations.md#read-the-state) before continuing. If
-start succeeds, wait for the turn to finish and read its response.
+Watch the worker in the right pane. Answer any trust or permission prompts
+there. The manager should return the setup steps and flag any gaps.
 
-```sh
-koryphos worker wait demo reader &&
-koryphos worker result demo reader
-```
+## Learn more
 
-If wait needs attention or times out, use the same state guide. After checking
-the response, run `koryphos worker report demo reader` to save it as the report
-and free the slot and worktree reservation. Close the idle worker tab when you
-are done with it.
+- [Configure profiles, permissions, and other agents](docs/configuration.md)
+- [Run a worker from the CLI](docs/examples.md#start-a-read-only-worker)
+- [Supervise a change and review it](docs/examples.md#supervise-a-change-and-review-it)
+- [Resume a run or recover a worker](docs/operations.md)
+- [Check a local build](docs/verification.md)
 
-## Next steps
-
-- [Install the manager skill and configure worker profiles](docs/configuration.md).
-- [Supervise a change and review it in a separate worker](docs/examples.md).
-- [Read run state, take over a run, and recover a worker](docs/operations.md).
-- [Check a local build](docs/verification.md).
-- Run `koryphos --help` for the command list or `koryphos worker start --help` for launch flags.
-
-## Credits and license
-
-Thanks to [@Phoenix0531-sudo](https://github.com/curedbylethe/koryphos/pull/23)
-for preserving cmux diagnostics when a launch returns no terminal identity.
+## License
 
 Koryphos uses the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and
 [dependency notices](docs/LICENSES-AND-ATTRIBUTION.md).

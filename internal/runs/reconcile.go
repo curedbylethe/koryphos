@@ -9,6 +9,17 @@ import (
 // Reconcile checks Git against a snapshot, then marks tasks stale using only
 // evidence whose task and dependencies still match the ledger.
 func Reconcile(runID string) (*Run, error) {
+	return reconcile(runID, "")
+}
+
+// ReconcileForDispatch refuses submission when a failed Git check for the
+// target was discarded because the task or one of its dependencies changed.
+func ReconcileForDispatch(runID, taskID string) error {
+	_, err := reconcile(runID, taskID)
+	return err
+}
+
+func reconcile(runID, dispatchTask string) (*Run, error) {
 	snapshot, err := Load(runID)
 	if err != nil {
 		return nil, err
@@ -17,7 +28,14 @@ func Reconcile(runID string) (*Run, error) {
 	if len(probe.failures) == 0 {
 		return Load(runID)
 	}
-	return Update(runID, probe.apply)
+	run, err := Update(runID, probe.apply)
+	if err == nil && probe.failures[dispatchTask] != nil {
+		// An applied failure already prevents submission through the stale state.
+		if task := run.Tasks[dispatchTask]; task == nil || task.State != "stale" {
+			return nil, fmt.Errorf("Git verification for task %q became outdated during a run update; try worker send again", dispatchTask)
+		}
+	}
+	return run, err
 }
 
 type gitReconciliation struct {

@@ -581,7 +581,7 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 				return observedResult(saved, err)
 			}
 			if brief != nil && next.Status == "idle" && c.terminal.now().Before(deadline) {
-				if _, err := refreshGit(runID); err != nil {
+				if err := runs.ReconcileForDispatch(runID, task.ID); err != nil {
 					return nil, err
 				}
 				if c.terminal.now().Before(deadline) {

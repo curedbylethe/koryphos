@@ -42,37 +42,30 @@ checkout. Check workspace, pane, tab, terminal, worker name and worktree.
 Use the state table after reconciliation. If a launch has no saved terminal
 ID, keep its reservation until you can account for the worker.
 
-## First-release recovery expectations
+## Recover an unconfirmed launch
 
-These behaviors are expected for the first release. Preparatory builds can
-still show the older behavior described below.
+If cmux created a worker but the launch timed out, run `koryphos resume RUN`.
+It looks for the exact generated worker name, worktree and harness. With one
+match it saves the terminal identity and leaves the original brief pending.
+After confirming the terminal is ready and delivery is still `pending`, run
+`koryphos worker send RUN TASK -brief FILE` with the original file.
 
-- **Wait at the deadline.** If the final terminal query fails transiently, wait
-  uses the latest saved outcome. It returns 3 if that outcome needs attention,
-  0 if the turn finished, and 124 if the brief or turn is still waiting to
-  finish. If an older build returns 124 with `turn: finished`,
-  check the saved state or run wait again.
-- **An extra turn after a saved answer.** If the manager observes a manually
-  started turn working and then sees it return to idle without completion,
-  wait reports `ended` and exits 3. This applies both within one wait and when
-  resume observes the turn working before a later wait. The original stored
-  response remains available. Viewing an idle worker after its finished turn
-  preserves `finished`. On older builds, a continuous wait can report
-  `finished` for the interrupted extra turn. Inspect the worktree before
-  reporting after manual activity.
-- **Concurrent run updates.** Git reconciliation probes run outside the run
-  lock. Koryphos checks that the task still matches the snapshot before applying
-  the probe result, so an outdated Git result cannot overwrite a change made
-  while Git was running. Ledger updates still serialize. On older builds,
-  concurrent writes can wait while reconciliation checks Git.
-- **Launch without a recorded terminal.** Resume looks for the exact generated
-  worker name, worktree and harness. With one match, it saves the terminal
-  identity and leaves the original brief `pending`. Check the saved state
-  before using send with the original brief. With zero or multiple matches,
-  the task stays `uncertain` and the diagnostic identifies the case. Resume
-  keeps an existing terminal binding and skips retired tasks. If an older
-  build asks you to locate the worker, verify it in cmux and follow the
-  lost-terminal procedure if the identity remains unrecorded.
+With zero or multiple matches the task stays `uncertain`. Read the diagnostic
+and check cmux before taking further action. Resume keeps existing terminal
+bindings and skips retired tasks. Git checks run outside the run lock.
+Koryphos discards stale evidence if the task changes during a check.
+
+## Interpret a wait result
+
+When the final terminal query fails transiently, wait uses the last known
+outcome. It returns 3 for a task that needs attention, 0 for a finished turn
+and 124 for a pending brief or a turn still waiting to finish.
+
+If you start another turn manually after a stored answer and interrupt it,
+wait reports `ended` and exits 3 when it observes work followed by idle without
+completion. The same applies if resume observed the work before wait saw idle.
+The stored answer remains available. Viewing an idle worker alone preserves
+`finished`. Check the worktree before reporting after manual activity.
 
 ## Replace a worker with uncommitted work
 

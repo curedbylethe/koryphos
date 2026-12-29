@@ -32,13 +32,17 @@ koryphos doctor
 
 ### Homebrew
 
-Once the [Homebrew tap](https://github.com/curedbylethe/homebrew-tap) publishes the cask, run
+Once the [Homebrew tap](https://github.com/curedbylethe/homebrew-tap) publishes the formula for v0.1.0, run
 
 ```sh
-brew install --cask curedbylethe/tap/koryphos
+brew install curedbylethe/tap/koryphos
 koryphos version
 koryphos doctor
 ```
+
+The formula builds from source with Go when no bottle is available.
+The macOS archives on GitHub are not notarized. If Gatekeeper blocks a
+downloaded binary, use Homebrew or Go.
 
 ## Start a read-only worker
 

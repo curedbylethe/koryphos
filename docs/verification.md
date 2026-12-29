@@ -25,7 +25,9 @@ The maintainer runs these steps after merging the reviewed candidate and
 checking [macOS CI](../.github/workflows/check.yml) on clean, current `main`.
 Use Git push access and an authenticated GitHub CLI. Set the repository
 Actions secret `HOMEBREW_TAP_TOKEN` to a fine-grained token with Contents and
-Pull requests write access only to `curedbylethe/homebrew-tap`.
+Pull requests write access only to `curedbylethe/homebrew-tap`. Merge the initial
+`Formula/koryphos.rb` in the tap first. The reusable workflow updates an existing
+formula and skips the update without credentials.
 
 Install the [release-infra prerequisites](https://github.com/curedbylethe/release-infra/tree/3706a3f4c7e9c432612aa397995cc427269566e7#prerequisites).
 From the Koryphos root, use the same tooling revision as the release workflow.
@@ -57,7 +59,7 @@ gh release download v0.1.0 --dir "$assets"
 (cd "$assets" && shasum -a 256 -c SHA256SUMS)
 ```
 
-Review and merge the generated cask PR in the tap. Verify both
+Review and merge the generated formula PR in the tap. Verify both
 [installation methods](../README.md#install) outside the checkout, using a
 fresh Go module cache and checking each installed binary separately.
 

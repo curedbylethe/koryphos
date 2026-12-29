@@ -93,6 +93,11 @@ func resolve(name string, user, project config, invocation, worker Settings) (Se
 	}
 	s = s.withHarnessDefaults()
 	if err := s.validate(); err != nil {
+		if projectSettings.Sandbox != "" && invocation.Sandbox == "" && worker.Sandbox == "" {
+			if sandboxErr := s.projectSandboxError(); sandboxErr != nil {
+				err = sandboxErr
+			}
+		}
 		return Settings{}, fmt.Errorf("profile %q: %w", name, err)
 	}
 	if _, err := user.accountHome(s.Account); err != nil {
@@ -224,6 +229,19 @@ func readConfig(path string, project bool) (config, error) {
 	return cfg, nil
 }
 
+var projectSandboxes = []string{"workspace-write", "read-only", "default", "plan"}
+
+func (s Settings) projectSandboxError() error {
+	allowed := slices.Clone(projectSandboxes)
+	allowed = slices.DeleteFunc(allowed, func(value string) bool {
+		return s.harnessValueError("sandbox", value) != nil
+	})
+	if len(allowed) == 0 {
+		return s.harnessValueError("sandbox", s.Sandbox)
+	}
+	return allowedValue("project sandbox", s.Sandbox, allowed...)
+}
+
 func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 	if keys := meta.Undecoded(); len(keys) != 0 {
 		key := keys[0]
@@ -267,15 +285,8 @@ func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 						}
 						return fmt.Errorf("%s %q is Codex-only and belongs in user config. Omit it from project config", key[2], value)
 					case "sandbox":
-						allowed := []string{"workspace-write", "read-only", "default", "plan"}
-						if !oneOf(s.Sandbox, allowed...) {
-							allowed = slices.DeleteFunc(allowed, func(value string) bool {
-								return s.harnessValueError("sandbox", value) != nil
-							})
-							if len(allowed) == 0 {
-								return fmt.Errorf("profile %q: %w", key[1], s.harnessValueError("sandbox", s.Sandbox))
-							}
-							return fmt.Errorf("profile %q: %w", key[1], allowedValue("project sandbox", s.Sandbox, allowed...))
+						if !oneOf(s.Sandbox, projectSandboxes...) {
+							return fmt.Errorf("profile %q: %w", key[1], s.projectSandboxError())
 						}
 					}
 				}

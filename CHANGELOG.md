@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-29
+
+### Added
+
+- support Antigravity CLI workers ([#25](https://github.com/curedbylethe/koryphos/pull/25)) by @curedbylethe
+
+### Other Changes
+
+- Initialize the local Go module for cmux orchestration (`5521194`) by Parsa
+- License Koryphos under Apache 2.0 (`3fd442a`) by Parsa
+- Koryphos lets a manager coordinate coding agents in visible local cmux Nightly terminals on macOS. This PR adds the Go CLI, named TOML profiles, a durable run ledger, an embedded manager skill, operational documentation and CI. ([#1](https://github.com/curedbylethe/koryphos/pull/1)) by @curedbylethe
+- Show exact worker settings and check them without inference ([#10](https://github.com/curedbylethe/koryphos/pull/10)) by @curedbylethe
+- Read harness states, track turns and honor wait deadlines ([#11](https://github.com/curedbylethe/koryphos/pull/11)) by @curedbylethe
+- Give each worktree one writer and retire lost workers ([#12](https://github.com/curedbylethe/koryphos/pull/12)) by @curedbylethe
+- Count review rounds for each objective ([#13](https://github.com/curedbylethe/koryphos/pull/13)) by @curedbylethe
+- Store the complete final answer of each worker turn ([#14](https://github.com/curedbylethe/koryphos/pull/14)) by @curedbylethe
+- Add command help and guidance for supervision, recovery and reviews ([#15](https://github.com/curedbylethe/koryphos/pull/15)) by @curedbylethe
+- Show the cmux error when a launch returns no terminal identity ([#23](https://github.com/curedbylethe/koryphos/pull/23)) by @Phoenix0531-sudo
+- Install and supervise local workers on macOS with a guided quickstart, examples and recovery instructions. The release workflow builds Apple Silicon and Intel archives, publishes checksums and proposes a Homebrew source formula update. ([#26](https://github.com/curedbylethe/koryphos/pull/26)) by @curedbylethe
+
+### Notes
+
 - Launch and supervise local cmux workers with named Codex, Claude Code, OpenCode and Antigravity CLI profiles.
 - Check command flags and defaults with `-h` or `--help`. Check profiles before launch with doctor and dry runs.
 - Resume saved runs, inspect delivery and turn state, and replace workers while keeping their worktrees.

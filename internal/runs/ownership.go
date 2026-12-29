@@ -15,9 +15,11 @@ const (
 
 func configuredAccess(config json.RawMessage) string {
 	var settings struct {
+		Harness string `json:"harness"`
 		Sandbox string `json:"sandbox"`
 	}
-	if json.Unmarshal(config, &settings) == nil {
+	// Antigravity plan mode can transition into edits after approval.
+	if json.Unmarshal(config, &settings) == nil && settings.Harness != "antigravity" {
 		switch settings.Sandbox {
 		case "read-only", "plan":
 			return readAccess

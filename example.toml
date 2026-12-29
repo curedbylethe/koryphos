@@ -14,3 +14,11 @@ effort = "high"
 
 [profiles.researcher]
 harness = "opencode"
+
+[profiles.neon]
+harness = "antigravity"
+model = "gemini-4-neon-xhigh"
+mode = "interactive"
+sandbox = "plan"
+placement = "tab"
+concurrency = 6

@@ -98,7 +98,7 @@ func Start(name, pane, placement, dir, harness string, argv []string) (Terminal,
 	if !workerName.MatchString(name) || !paneID.MatchString(pane) {
 		return t, errors.New("start requires a valid worker name and an explicit local pane ID")
 	}
-	if (harness != "codex" && harness != "claude" && harness != "opencode") || len(argv) == 0 || !filepath.IsAbs(argv[0]) || !filepath.IsAbs(dir) {
+	if !slices.Contains([]string{"codex", "claude", "opencode", "antigravity"}, harness) || len(argv) == 0 || !filepath.IsAbs(argv[0]) || !filepath.IsAbs(dir) {
 		return t, errors.New("start requires a supported harness and absolute executable and working directory paths")
 	}
 	args := []string{"agent", "start", name, "--pane", pane}

@@ -99,9 +99,12 @@ func responseHarness(task *runs.Task, record terminalRecord) string {
 func missingResponse(task *runs.Task, attempt int) error {
 	message := fmt.Sprintf("no stored response for task %q attempt %d. worker inspect shows only the screen, which may be cut", task.ID, attempt)
 	record, _ := recordedTerminal(task)
-	if responseHarness(task, record) == "opencode" {
+	switch harness := responseHarness(task, record); {
+	case harness == "opencode":
 		message += ". OpenCode has no completion interface"
-	} else if attempt == task.Attempt && expectsResponse(task, record) {
+	case harness == "antigravity":
+		message += ". For Antigravity, capture the verified answer from its terminal or conversation, then use worker report -file FILE"
+	case attempt == task.Attempt && expectsResponse(task, record):
 		message += ". The turn is finished, so the response can still arrive. Try again in a moment"
 	}
 	return errors.New(message)

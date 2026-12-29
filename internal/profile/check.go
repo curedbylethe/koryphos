@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
-	"path/filepath"
 	"time"
 )
 
@@ -42,8 +42,8 @@ func CheckProfile(ctx context.Context, root, name string) (CheckResult, error) {
 		return CheckResult{}, err
 	}
 	result := CheckResult{Profile: name, Settings: settings, Inherited: settings.Inherited()}
-	binary, err := exec.LookPath(settings.Harness)
-	found := err == nil && filepath.IsAbs(binary)
+	binary, err := Executable(settings.Harness)
+	found := err == nil
 	executable := Check{"executable", failed, "executable not found on PATH"}
 	login := Check{"login", unverified, "login check unavailable"}
 	if found {
@@ -54,13 +54,20 @@ func CheckProfile(ctx context.Context, root, name string) (CheckResult, error) {
 			login = codexLogin(ctx, root, binary, home)
 		case "claude":
 			login = claudeLogin(ctx, root, binary)
+		case "antigravity":
+			login = antigravityLogin(ctx, root, binary)
 		}
+	} else if settings.Harness == "antigravity" {
+		executable.Detail = "install the Antigravity CLI and put agy on PATH"
 	}
 	model := Check{"model", unverified, "model check unavailable"}
 	effort := Check{"effort", unverified, "effort check unavailable"}
 	speed := Check{"speed", unverified, "speed check unavailable"}
 	if found && settings.Harness == "codex" && settings.Model != "" {
 		model, effort, speed = codexModelChecks(ctx, root, binary, user.Accounts[settings.Account], settings)
+	}
+	if found && settings.Harness == "antigravity" {
+		model = CheckAntigravityModel(ctx, root, binary, settings.Model)
 	}
 	result.Checks = []Check{executable, login, model, effort, speed}
 	for i := range result.Checks {
@@ -112,6 +119,47 @@ func claudeLogin(parent context.Context, dir, binary string) Check {
 		return Check{"login", ok, "signed in"}
 	}
 	return Check{"login", failed, "not signed in"}
+}
+
+func antigravityLogin(parent context.Context, dir, binary string) Check {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	err := checkCommand(ctx, dir, binary, "", "login", "--status").Run()
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return Check{"login", ok, "signed in"}
+	case ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() > 0:
+		return Check{"login", failed, "Antigravity login status failed. Run agy login --status"}
+	default:
+		return Check{"login", unverified, "could not check Antigravity login. Run agy login --status"}
+	}
+}
+
+// CheckAntigravityModel verifies the requested ID before the TUI can fall back.
+func CheckAntigravityModel(parent context.Context, dir, binary, id string) Check {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	data, err := checkCommand(ctx, dir, binary, "", "--no-server", "--output-format", "json", "models").Output()
+	var catalog struct {
+		Status  string
+		Command struct {
+			Name string
+			Data struct {
+				Models []struct{ ID string }
+			}
+		}
+	}
+	if err != nil || ctx.Err() != nil || json.Unmarshal(data, &catalog) != nil ||
+		catalog.Status != "SUCCESS" || catalog.Command.Name != "models" || catalog.Command.Data.Models == nil {
+		return Check{"model", failed, fmt.Sprintf("cannot verify Antigravity model %q. Run agy --output-format json models to check CLI and account availability", id)}
+	}
+	for _, entry := range catalog.Command.Data.Models {
+		if entry.ID == id {
+			return Check{"model", ok, "exact model ID found in the Antigravity catalog"}
+		}
+	}
+	return Check{"model", failed, fmt.Sprintf("Antigravity model %q is unavailable. Select an exact ID from agy models", id)}
 }
 
 type codexModel struct {

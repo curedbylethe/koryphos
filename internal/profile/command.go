@@ -20,6 +20,9 @@ func (s Settings) withHarnessDefaults() Settings {
 	if s.Harness == "codex" && s.Sandbox == "" {
 		s.Sandbox = "workspace-write"
 	}
+	if s.Harness == "antigravity" && s.Sandbox == "" {
+		s.Sandbox = "plan"
+	}
 	return s
 }
 
@@ -60,7 +63,7 @@ func (s Settings) validateValues() error {
 		name, value string
 		allowed     []string
 	}{
-		{"harness", s.Harness, []string{"codex", "claude", "opencode"}},
+		{"harness", s.Harness, []string{"codex", "claude", "opencode", "antigravity"}},
 		{"mode", s.Mode, []string{"interactive", "exec"}},
 		{"speed", s.Speed, []string{"normal", "fast"}},
 		{"effort", s.Effort, codexEfforts},
@@ -81,7 +84,7 @@ func (s Settings) validateValues() error {
 }
 
 func (s Settings) harnessValueError(name, value string) error {
-	if oneOf(s.Harness, "claude", "opencode") {
+	if oneOf(s.Harness, "claude", "opencode", "antigravity") {
 		switch name {
 		case "account", "native_profile", "speed":
 			return fmt.Errorf("%s %q is Codex-only. Omit %s for %s", name, value, name, s.Harness)
@@ -105,6 +108,13 @@ func (s Settings) harnessValueError(name, value string) error {
 		if oneOf(name, "effort", "sandbox", "model") {
 			return fmt.Errorf("opencode does not support %s %q. Omit %s for opencode", name, value, name)
 		}
+	case "antigravity":
+		switch name {
+		case "sandbox":
+			return allowedValue("Antigravity sandbox (execution mode)", value, "plan")
+		case "effort":
+			return fmt.Errorf("Antigravity does not support separate effort %q in Koryphos. Select a model ID with the desired effort from agy models", value)
+		}
 	}
 	return nil
 }
@@ -125,7 +135,13 @@ func (s Settings) validate() error {
 			}
 		}
 	}
-	return s.validateValues()
+	if err := s.validateValues(); err != nil {
+		return err
+	}
+	if s.Harness == "antigravity" && s.Model == "" {
+		return fmt.Errorf("Antigravity requires an explicit model ID. Select one from agy models")
+	}
+	return nil
 }
 
 func oneOf(value string, allowed ...string) bool {
@@ -137,8 +153,23 @@ func oneOf(value string, allowed ...string) bool {
 	return false
 }
 
-// Command returns a complete argument vector without a prompt. Claude uses
-// the working directory supplied by the launcher.
+// Executable resolves the absolute launcher path for a harness or local tool.
+func Executable(harness string) (string, error) {
+	name := harness
+	if harness == "antigravity" {
+		name = "agy"
+	}
+	binary, err := exec.LookPath(name)
+	if err != nil {
+		return "", fmt.Errorf("locate %s: %w", name, err)
+	}
+	if !filepath.IsAbs(binary) {
+		return "", fmt.Errorf("%s executable must resolve to an absolute path", name)
+	}
+	return binary, nil
+}
+
+// Command returns a complete argument vector without a prompt.
 func Command(s Settings, dir, report string, receiver ...string) ([]string, error) {
 	s = s.withHarnessDefaults()
 	if err := s.validate(); err != nil {
@@ -165,12 +196,9 @@ func Command(s Settings, dir, report string, receiver ...string) ([]string, erro
 			return nil, err
 		}
 	}
-	binary, err := exec.LookPath(s.Harness)
+	binary, err := Executable(s.Harness)
 	if err != nil {
-		return nil, fmt.Errorf("locate %s: %w", s.Harness, err)
-	}
-	if !filepath.IsAbs(binary) {
-		return nil, fmt.Errorf("%s executable must resolve to an absolute path", s.Harness)
+		return nil, err
 	}
 	argv := []string{binary}
 	if home != "" {
@@ -196,6 +224,9 @@ func Command(s Settings, dir, report string, receiver ...string) ([]string, erro
 		}
 	case "opencode":
 		argv = append(argv, dir)
+	case "antigravity":
+		argv = append(argv, "--no-server", "--model", s.Model, "--mode", s.Sandbox,
+			"--settings", `{"agentViewOnStart":false,"toolPermission":"request-review","artifactReviewPolicy":"asks-for-review"}`)
 	}
 	return argv, nil
 }

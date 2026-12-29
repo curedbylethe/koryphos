@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,6 +25,82 @@ func wrapReconcileGit(t *testing.T, script string) {
 	}
 	t.Setenv("KORY_LOCK_TEST_GIT", git)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestSendRefusesDiscardedDependencyFailure(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief)
+	mustInvoke(t, f.terminal, "worker", "review", "run", "task", "-revision", f.revision)
+	tree := filepath.Join(t.TempDir(), "dependent")
+	f.git(t, "worktree", "add", "-b", "dependent", tree)
+	f.terminal.start = blockedTestWorker
+	checkWorkerResult(t, f.terminal, 3, "dependent", "dialog",
+		"worker", "start", "run", "dependent", "-brief", f.brief, "-after", "task", "-tree", tree)
+	f.git(t, "commit", "--allow-empty", "-m", "New revision")
+
+	dir := t.TempDir()
+	entered, release := filepath.Join(dir, "entered"), filepath.Join(dir, "release")
+	t.Setenv("KORY_LOCK_TEST_ENTERED", entered)
+	t.Setenv("KORY_LOCK_TEST_RELEASE", release)
+	wrapReconcileGit(t, `
+if [ "$*" = "rev-parse --show-toplevel" ] && [ ! -e "$KORY_LOCK_TEST_ENTERED" ]; then
+    touch "$KORY_LOCK_TEST_ENTERED"
+    i=0
+    while [ ! -e "$KORY_LOCK_TEST_RELEASE" ]; do
+        [ "$i" -lt 250 ] || exit 1
+        i=$((i + 1))
+        sleep 0.02
+    done
+fi
+exec "$KORY_LOCK_TEST_GIT" "$@"
+`)
+
+	f.terminal.inspect = sample{state: "idle", seq: "12"}.observe
+	f.terminal.read = func(transport.Terminal) (string, error) { return "", nil }
+	sends := 0
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		sends++
+		return terminal, nil
+	}
+	var code int
+	var stderr string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		code, _, stderr = invoke(f.terminal, "worker", "send", "run", "dependent", "-brief", f.brief)
+	}()
+	defer func() {
+		_ = os.WriteFile(release, nil, 0600)
+		<-done
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("send did not enter the Git probe")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mustInvoke(t, f.terminal, "worker", "inspect", "run", "task")
+	reviewed := mustTask(t, "task")
+	record, err := recordedTerminal(reviewed)
+	if err != nil || reviewed.State != "reviewed" || record.State != "idle" || record.Sequence != "12" {
+		t.Fatalf("inspect did not update the reviewed task: %+v, %v", record, err)
+	}
+	if err := os.WriteFile(release, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if sends != 0 || code != 1 || !strings.Contains(stderr, "try worker send again") {
+		t.Fatalf("send made %d transport sends, exit %d, stderr %q; want zero sends and a retryable error", sends, code, stderr)
+	}
+	record, err = recordedTerminal(mustTask(t, "dependent"))
+	if err != nil || record.Dispatch != pending {
+		t.Fatalf("dispatch = %q, %v; want pending", record.Dispatch, err)
+	}
 }
 
 func TestResumeGitProbeAllowsReportAndAnswer(t *testing.T) {

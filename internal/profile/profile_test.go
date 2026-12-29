@@ -444,3 +444,22 @@ func TestCodexEffortsAndOldConfig(t *testing.T) {
 		t.Errorf("Resolve Claude effort = %v", err)
 	}
 }
+
+func TestClaudeSandboxSuggestions(t *testing.T) {
+	root, user, project := testConfig(t)
+	const config = "[profiles.review]\nharness = 'claude'\nsandbox = 'workspace-write'"
+	writeFile(t, user, config, 0600)
+	_, err := Resolve(root, "review", Settings{}, Settings{})
+	if err == nil || !strings.HasSuffix(err.Error(), "Accepted values are default, acceptEdits, plan, dontAsk") {
+		t.Fatalf("user error = %v", err)
+	}
+	writeFile(t, project, config, 0600)
+	_, err = Resolve(root, "review", Settings{}, Settings{})
+	if err == nil || !strings.HasSuffix(err.Error(), "Accepted values are default, plan") {
+		t.Fatalf("project error = %v", err)
+	}
+	got, err := Resolve(root, "review", Settings{Sandbox: "acceptEdits"}, Settings{})
+	if err != nil || got.Sandbox != "acceptEdits" {
+		t.Fatalf("override = %+v, %v", got, err)
+	}
+}

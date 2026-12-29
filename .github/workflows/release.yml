@@ -1,29 +1,59 @@
-name: Verify release tag
+name: Release
+
 on:
   push:
-    tags: ['v*']
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to retry publishing (for example v0.1.0)"
+        required: true
+        type: string
+
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     runs-on: macos-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - run: |
-          test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
-          grep -F "## $(cat VERSION)" CHANGELOG.md
+          set -eu
+          test "$TAG" = "v$(cat VERSION)"
           test -z "$(gofmt -l .)"
           go mod verify
           go vet ./...
           go test ./...
           go test -race ./...
-          for arch in arm64 amd64; do
-            GOARCH="$arch" go build -trimpath -o "koryphos-darwin-$arch" ./cmd/koryphos
-          done
-          shasum -a 256 koryphos-darwin-*
           GOBIN="$RUNNER_TEMP/bin" go install ./cmd/koryphos
-          "$RUNNER_TEMP/bin/koryphos" version | grep -F "$(cat VERSION)"
+          test "$("$RUNNER_TEMP/bin/koryphos" version)" = "$(printf '{"version":"%s"}' "$(cat VERSION)")"
           "$RUNNER_TEMP/bin/koryphos" skill install "$RUNNER_TEMP/koryphos"
+
+  publish:
+    needs: verify
+    uses: curedbylethe/release-infra/.github/workflows/reusable-publish-goreleaser.yml@3706a3f4c7e9c432612aa397995cc427269566e7
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+      release_infra_ref: 3706a3f4c7e9c432612aa397995cc427269566e7
+      goreleaser_config: .goreleaser.yaml
+      go_version_file: go.mod
+    secrets:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

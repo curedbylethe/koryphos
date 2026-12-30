@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -151,8 +152,8 @@ func newEngineeringHarness(launcher, target string) engineeringHarness {
 func checkEngineeringHarness(launcher, target, instructions, override string, mcp engineeringConfig, mcpKey string, hooks engineeringConfig, agent string) engineeringHarness {
 	result := newEngineeringHarness(launcher, target)
 	result.checkInstructions(instructions, override)
-	result.checkMCP(mcp, engineeringObject(mcp.data[mcpKey]))
-	result.Capabilities["rtk"] = hooks.check(engineeringRTKHook(hooks.data, agent), "RTK pre-tool hook entry found")
+	result.checkMCP(mcp, mcp.data[mcpKey], agent)
+	result.Capabilities["rtk"] = engineeringRTKHook(hooks, agent)
 	result.Capabilities["headroom"] = engineeringCheck{engineeringUnverified, "effective proxy routing requires separate verification"}
 	return result
 }
@@ -179,20 +180,20 @@ func checkEngineeringOpenCode(dir string, v2 bool) engineeringHarness {
 			}
 		}
 	}
-	servers := engineeringObject(config.data["mcp"])
-	if nested := engineeringObject(servers["servers"]); nested != nil && v2 {
+	servers := config.data["mcp"]
+	if nested, present := engineeringObject(servers)["servers"]; present && v2 {
 		servers = nested
 	}
-	result.checkMCP(config, servers)
-	contextMode := engineeringMCPEntry(servers, "context-mode")
+	result.checkMCP(config, servers, "opencode")
 	for _, key := range []string{"plugin", "plugins"} {
 		plugins, _ := config.data[key].([]any)
 		for _, value := range plugins {
 			name, _ := value.(string)
-			contextMode = contextMode || name == "context-mode" || strings.HasPrefix(name, "context-mode@")
+			if name == "context-mode" || strings.HasPrefix(name, "context-mode@") {
+				result.Capabilities["context-mode"] = config.check(true, "Context-Mode plugin entry found")
+			}
 		}
 	}
-	result.Capabilities["context-mode"] = config.check(contextMode, "Context-Mode plugin or MCP entry found")
 	body, err := readEngineeringFile(filepath.Join(dir, "plugins", plugin))
 	result.Capabilities["rtk"] = engineeringEvidence(err, strings.Contains(body, "rtk-rewrite") && strings.Contains(body, "TOKLESS_BIN"), "RTK plugin markers found")
 	result.Capabilities["headroom"] = engineeringCheck{engineeringUnverified, "effective proxy routing requires separate verification"}
@@ -209,15 +210,45 @@ func (h engineeringHarness) checkInstructions(path, override string) {
 	}
 	h.Capabilities["engentic"] = engineeringRules(body, err)
 	for tool, heading := range map[string]string{
-		"ponytail": "## Build Discipline (ponytail)", "principles": "## Principles", "caveman": "## Response Style (caveman)",
+		"ponytail": "## Build Discipline (ponytail)", "caveman": "## Response Style (caveman)",
 	} {
 		h.Capabilities[tool] = engineeringEvidence(err, engineeringLine(body, heading), "instruction heading found")
 	}
+	h.Capabilities["principles"] = engineeringPrinciples(body, err)
 }
 
+var engineeringRulesMarkers = regexp.MustCompile(`(?m)^<!-- engentic:managed-rules:(start|end) -->\r?$`)
+
 func engineeringRules(body string, err error) engineeringCheck {
-	return engineeringEvidence(err, engineeringLine(body, "<!-- engentic:managed-rules:start -->") &&
-		engineeringLine(body, "<!-- engentic:managed-rules:end -->"), "Engentic managed instruction markers found")
+	markers := engineeringRulesMarkers.FindAllStringIndex(body, 3)
+	if len(markers) == 0 || err != nil {
+		return engineeringEvidence(err, false, "")
+	}
+	if len(markers) != 2 || !strings.Contains(body[markers[0][0]:markers[0][1]], ":start") ||
+		!strings.Contains(body[markers[1][0]:markers[1][1]], ":end") ||
+		strings.TrimSpace(body[markers[0][1]:markers[1][0]]) == "" {
+		return engineeringCheck{engineeringUnverified, "Engentic managed instruction markers do not enclose one nonempty block"}
+	}
+	return engineeringCheck{engineeringDetected, "Engentic managed instruction block found"}
+}
+
+func engineeringPrinciples(body string, err error) engineeringCheck {
+	var seen, inSection bool
+	for line := range strings.SplitSeq(body, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		switch {
+		case line == "## Principles":
+			seen, inSection = true, true
+		case strings.HasPrefix(line, "# ") || strings.HasPrefix(line, "## "):
+			inSection = false
+		case inSection && line == "### 1. Think Before Coding":
+			return engineeringEvidence(err, true, "Tokless Principles instruction headings found")
+		}
+	}
+	if seen && err == nil {
+		return engineeringCheck{engineeringUnverified, "Principles heading lacks the Tokless instruction marker"}
+	}
+	return engineeringEvidence(err, false, "")
 }
 
 func engineeringLine(body, want string) bool {
@@ -229,26 +260,95 @@ func engineeringLine(body, want string) bool {
 	return false
 }
 
-func (h engineeringHarness) checkMCP(config engineeringConfig, servers map[string]any) {
+func (h engineeringHarness) checkMCP(config engineeringConfig, value any, agent string) {
+	servers := engineeringObject(value)
 	for _, tool := range []string{"projectmem", "codegraph", "context-mode"} {
-		found := engineeringMCPEntry(servers, tool)
-		if tool == "context-mode" {
-			found = found || engineeringMCPEntry(servers, "context_mode")
+		check := config.check(false, "")
+		if config.err == nil {
+			check = engineeringMCPEntry(servers, tool, agent)
+			if tool == "context-mode" && check.Status != engineeringDetected {
+				alias := engineeringMCPEntry(servers, "context_mode", agent)
+				if alias.Status != engineeringMissing {
+					check = alias
+				}
+			}
+			if value != nil && servers == nil {
+				check = engineeringCheck{engineeringUnverified, "MCP server table is not an object"}
+			}
 		}
-		h.Capabilities[tool] = config.check(found, "enabled MCP entry found")
+		h.Capabilities[tool] = check
 	}
 }
 
-func engineeringMCPEntry(servers map[string]any, name string) bool {
-	entry := engineeringObject(servers[name])
-	return len(entry) > 0 && entry["enabled"] != false && entry["disabled"] != true
+func engineeringMCPEntry(servers map[string]any, name, agent string) engineeringCheck {
+	value, present := servers[name]
+	entry := engineeringObject(value)
+	if !present || entry["enabled"] == false || entry["disabled"] == true {
+		return engineeringEvidence(nil, false, "")
+	}
+	for _, key := range []string{"enabled", "disabled"} {
+		if flag, exists := entry[key]; exists {
+			if _, ok := flag.(bool); !ok {
+				return engineeringCheck{engineeringUnverified, "MCP entry has an invalid enablement flag"}
+			}
+		}
+	}
+	if !engineeringMCPTransport(entry, agent) {
+		return engineeringCheck{engineeringUnverified, "MCP entry has no recognized transport"}
+	}
+	return engineeringCheck{engineeringDetected, "enabled MCP entry found"}
 }
 
-func engineeringRTKHook(config map[string]any, agent string) bool {
+func engineeringMCPTransport(entry map[string]any, agent string) bool {
+	command, _ := entry["command"].(string)
+	_, hasCommand := entry["command"]
+	_, hasURL := entry["url"]
+	transport, typed := entry["type"]
+	local := !hasURL && strings.TrimSpace(command) != "" && !strings.ContainsRune(command, 0)
+	remote := !hasCommand && engineeringMCPURL(entry["url"])
+	switch agent {
+	case "codex":
+		return !typed && (local || remote)
+	case "claude":
+		return (local && (!typed || transport == "stdio")) || (remote && (transport == "http" || transport == "sse"))
+	case "agy":
+		return !typed && local
+	case "opencode":
+		if transport == "remote" {
+			return remote
+		}
+		args, _ := entry["command"].([]any)
+		if transport != "local" || hasURL || len(args) == 0 {
+			return false
+		}
+		for i, arg := range args {
+			word, ok := arg.(string)
+			if !ok || strings.ContainsRune(word, 0) || (i == 0 && strings.TrimSpace(word) == "") {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func engineeringMCPURL(value any) bool {
+	address, _ := value.(string)
+	endpoint, err := url.Parse(address)
+	return err == nil && (endpoint.Scheme == "https" || endpoint.Scheme == "http") && endpoint.Hostname() != ""
+}
+
+func engineeringRTKHook(file engineeringConfig, agent string) engineeringCheck {
+	if file.err != nil {
+		return file.check(false, "")
+	}
+	config := file.data
 	if hooks := engineeringObject(config["hooks"]); hooks != nil {
 		config = hooks
 	}
 	groups, _ := config["PreToolUse"].([]any)
+	var unverified bool
 	for _, group := range groups {
 		entries, _ := engineeringObject(group)["hooks"].([]any)
 		for _, entry := range entries {
@@ -256,12 +356,18 @@ func engineeringRTKHook(config map[string]any, agent string) bool {
 			command = strings.TrimSpace(command)
 			binary, ok := strings.CutSuffix(command, " rtk-hook "+agent)
 			if (ok && engineeringToklessCommand(binary)) || (agent == "claude" && command == "rtk hook") {
-				return true
+				return engineeringCheck{engineeringDetected, "RTK pre-tool hook entry found"}
 			}
+			unverified = unverified || strings.Contains(command, "rtk-hook") || strings.Contains(command, "rtk hook")
 		}
 	}
-	return false
+	if unverified {
+		return engineeringCheck{engineeringUnverified, "RTK pre-tool hook has an unrecognized command"}
+	}
+	return file.check(false, "")
 }
+
+var engineeringToklessPath = regexp.MustCompile(`^[a-zA-Z0-9_./ -]+$`)
 
 func engineeringToklessCommand(word string) bool {
 	if len(word) >= 2 && (word[0] == '\'' || word[0] == '"') && word[0] == word[len(word)-1] {
@@ -269,7 +375,7 @@ func engineeringToklessCommand(word string) bool {
 	} else if strings.ContainsAny(word, " \t\r\n") {
 		return false
 	}
-	return filepath.Base(word) == "tokless"
+	return engineeringToklessPath.MatchString(word) && (word == "tokless" || strings.HasSuffix(word, "/tokless"))
 }
 
 type engineeringConfig struct {
@@ -314,12 +420,19 @@ func engineeringJSONC(body string) string {
 		}
 		return token
 	})
-	return engineeringJSONCCommas.ReplaceAllStringFunc(body, func(token string) string {
-		if token[0] == ',' {
-			return token[1:]
+	cleaned := []byte(body)
+	for _, token := range engineeringJSONCCommas.FindAllStringIndex(body, -1) {
+		start := token[0]
+		if body[start] != ',' {
+			continue
 		}
-		return token
-	})
+		// Leave commas after an opener or another comma for json.Unmarshal to reject.
+		before := strings.TrimRight(body[:start], " \t\r\n")
+		if len(before) > 0 && strings.ContainsRune(`"}]0123456789el`, rune(before[len(before)-1])) {
+			cleaned[start] = ' '
+		}
+	}
+	return string(cleaned)
 }
 
 func (c engineeringConfig) check(found bool, detail string) engineeringCheck {

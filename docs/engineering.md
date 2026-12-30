@@ -1,6 +1,10 @@
 # Set up the engineering tools
 
 Use this procedure on macOS after [installing Koryphos](../README.md#install).
+The engineering check requires Koryphos v0.2.0 or a build that includes
+`doctor -engineering`. Run `koryphos doctor -h` and look for `-engineering`
+before continuing.
+
 Keep cmux Nightly and the stable manager available while testing an upgrade.
 Finish active runs with the binary that created them. Older binaries can
 discard newer fields when they rewrite a ledger.

@@ -86,7 +86,7 @@ command = "codegraph"
 command = "context-mode"
 `,
 		"selected-codex/hooks.json":     `{"hooks":{"PreToolUse":[{"hooks":[{"command":"'/a bin/tokless' rtk-hook codex"}]}]}}`,
-		"selected-codex/AGENTS.md":      "<!-- engentic:managed-rules:start -->\ninternal fixture\n<!-- engentic:managed-rules:end -->\n## Principles\n## Build Discipline (ponytail)\n## Response Style (caveman)\n",
+		"selected-codex/AGENTS.md":      "<!-- engentic:managed-rules:start -->\ninternal fixture\n<!-- engentic:managed-rules:end -->\n## Principles\n\nBehavioral guidelines.\n\n### 1. Think Before Coding\n\n## Build Discipline (ponytail)\n## Response Style (caveman)\n",
 		"selected-codex/auth.json":      `{"secret":"private-fixture-value"}`,
 		"selected-claude/settings.json": `{"hooks":{"PreToolUse":[{"hooks":[{"command":"rtk hook"}]}]}}`,
 		"selected-claude/.claude.json":  `{"mcpServers":{"projectmem":{"command":"pjm"},"codegraph":{"command":"codegraph","enabled":false}}}`,
@@ -94,7 +94,7 @@ command = "context-mode"
 			// The URL is quoted data, and the final commas are JSONC syntax.
 			"$schema":"https://example.invalid/config.json",
 			"plugins":["context-mode@1.2",],
-			"mcp":{"servers":{"codegraph":{"command":["codegraph"]}}},
+			"mcp":{"servers":{"codegraph":{"type":"local","command":["codegraph"]}}},
 		}`,
 		"selected-v2/plugins/tokless-rtk-v2.ts": "TOKLESS_BIN; rtk-rewrite",
 		".gemini/config/mcp_config.json":        `{"mcpServers":{"context-mode":{"command":"context-mode"}}}`,
@@ -102,7 +102,7 @@ command = "context-mode"
 		".config/koryphos/config.toml": `[accounts]
 other = "private-fixture-value"
 `,
-		".config/opencode/opencode.json":     `{"mcp":{"codegraph":{"command":["codegraph"]}}}`,
+		".config/opencode/opencode.json":     `{"mcp":{"codegraph":{"type":"remote","url":"https://example.invalid/mcp"}}}`,
 		"Library/LaunchAgents/tokless.plist": "login fixture",
 	}
 	for name, content := range files {
@@ -130,6 +130,7 @@ other = "private-fixture-value"
 		requireEngineeringStatus(t, v2.Capabilities[tool], engineeringDetected)
 	}
 	requireEngineeringStatus(t, report.Harnesses["opencode"].Capabilities["rtk"], engineeringMissing)
+	requireEngineeringStatus(t, report.Harnesses["opencode"].Capabilities["codegraph"], engineeringDetected)
 	native := report.Harnesses["opencode-native"]
 	requireEngineeringStatus(t, native.Launcher, engineeringDetected)
 	requireEngineeringStatus(t, native.Capabilities["codegraph"], engineeringUnverified)
@@ -138,6 +139,33 @@ other = "private-fixture-value"
 	requireEngineeringStatus(t, agy.Capabilities["rtk"], engineeringDetected)
 	if agy.EngenticWithToolsTarget != "" || v2.EngenticWithToolsTarget != "opencode" {
 		t.Fatalf("Engentic targets: agy=%q opencode2=%q", agy.EngenticWithToolsTarget, v2.EngenticWithToolsTarget)
+	}
+}
+
+func TestDoctorEngineeringUnverifiedEvidence(t *testing.T) {
+	tests := []struct {
+		name, path, body, harness, tool string
+	}{
+		{"missing transport", ".codex/config.toml", "[mcp_servers.codegraph]\nenabled = true\n", "codex", "codegraph"},
+		{"wrong transport", ".claude.json", `{"mcpServers":{"projectmem":{"type":"http","command":"pjm"}}}`, "claude", "projectmem"},
+		{"unknown transport", ".config/opencode/opencode.jsonc", `{"mcp":{"context_mode":{"type":"local","command":"context-mode"}}}`, "opencode", "context-mode"},
+		{"unrelated principles", ".codex/AGENTS.md", "## Principles\nPersonal guidance\n## Other\n### 1. Think Before Coding\n", "codex", "principles"},
+		{"reversed markers", ".codex/AGENTS.md", "<!-- engentic:managed-rules:end -->\n<!-- engentic:managed-rules:start -->\n", "codex", "engentic"},
+		{"empty markers", ".codex/AGENTS.md", "<!-- engentic:managed-rules:start -->\n \n<!-- engentic:managed-rules:end -->\n", "codex", "engentic"},
+		{"duplicate markers", ".codex/AGENTS.md", "<!-- engentic:managed-rules:start -->\n<!-- engentic:managed-rules:start -->\nrules\n<!-- engentic:managed-rules:end -->\n", "codex", "engentic"},
+		{"quoted echo", ".codex/hooks.json", `{"hooks":{"PreToolUse":[{"hooks":[{"command":"\"echo\" \"/usr/local/bin/tokless\" rtk-hook codex"}]}]}}`, "codex", "rtk"},
+		{"shell separator", ".codex/hooks.json", `{"hooks":{"PreToolUse":[{"hooks":[{"command":"exit;/usr/local/bin/tokless rtk-hook codex"}]}]}}`, "codex", "rtk"},
+		{"malformed object", ".config/opencode/opencode.jsonc", `{"plugins":["context-mode"],"mcp":{,}}`, "opencode", "context-mode"},
+		{"malformed array", ".config/opencode/opencode.jsonc", `{"plugins":["context-mode"],"other":[ /* empty */ ,]}`, "opencode", "context-mode"},
+		{"repeated comma", ".config/opencode/opencode.jsonc", `{"plugins":["context-mode",,]}`, "opencode", "context-mode"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			home, _ := engineeringFixture(t)
+			writeEngineeringFixture(t, filepath.Join(home, tt.path), tt.body, 0600)
+			report := invokeEngineering(t)
+			requireEngineeringStatus(t, report.Harnesses[tt.harness].Capabilities[tt.tool], engineeringUnverified)
+		})
 	}
 }
 

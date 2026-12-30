@@ -32,7 +32,7 @@ can have less reliable completion evidence. [Read the state](operations.md#read-
 To install only the CLI, run this command with Go 1.24 or newer on macOS.
 
 ```sh
-go install github.com/curedbylethe/koryphos/cmd/koryphos@v0.1.0
+go install github.com/curedbylethe/koryphos/cmd/koryphos@latest
 ```
 
 To install a local revision instead, run `go install ./cmd/koryphos` from the

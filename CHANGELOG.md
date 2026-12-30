@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-30
+
+### Other Changes
+
+- The README walks new users through macOS installation, shared manager skill setup, and a first read-only task. Both install examples link Claude Code to the same skill used by Codex and OpenCode. Detailed CLI examples and troubleshooting now live under `docs/`. ([#27](https://github.com/curedbylethe/koryphos/pull/27)) by @curedbylethe
+- OpenCode and OpenCode Native are now first-class harnesses. Profiles for both can set `model`, `effort`, and `sandbox` per worker, so an engineer and an independent reviewer can run on different models with different permissions. Release preparation also moves to PR mode: the Release Prep workflow opens a reviewed pull request with the version and changelog changes, and merging it creates the tag for the existing Release workflow. ([#29](https://github.com/curedbylethe/koryphos/pull/29)) by @curedbylethe
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

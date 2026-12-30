@@ -8,7 +8,7 @@ import (
 )
 
 // GoReleaser sets version at link time. Source builds use the release version here.
-var version = "0.1.0"
+var version = "0.1.1"
 
 //go:embed skill
 var assets embed.FS

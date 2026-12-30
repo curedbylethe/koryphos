@@ -2,16 +2,15 @@
 
 This repository uses the centralized `curedbylethe/release-infra` pipeline with strict separation of responsibilities:
 
-- **`release-it`:** Explicit version selection, version-file updates, release commits, Git tags, and pushes. Version selection never derives from commit types or PR categories.
-- **`git-cliff`:** Renders user-facing `CHANGELOG.md` entries from merged PR metadata collected along first-parent history (`scripts/release_infra/pr_context.py`).
-- **GoReleaser:** Sole publisher of GitHub Releases, checksums (`SHA256SUMS`), and macOS archives. Do not call `gh release create` or `gh release edit` to publish releases.
-- **GitHub Actions:** Orchestrates validation, native language builds, smoke tests, GoReleaser publishing, and downstream distribution through a source formula PR in curedbylethe/homebrew-tap.
+- **Release Prep (PR mode):** The centralized `curedbylethe/release-infra` reusable workflows prepare a release pull request with the version-file updates (`VERSION`, `cmd/koryphos/assets.go`) and the rendered `CHANGELOG.md` section. Version selection is always explicit (`patch`, `minor`, `major`, or an exact version) and never derives from commit types or PR categories. Merging the generated `release/v*` pull request creates the tag automatically; the tag job uses the `RELEASE_TOKEN` secret, so the tag push triggers the Release workflow.
+- **GoReleaser:** Sole publisher of GitHub Releases, checksums (`SHA256SUMS`), and macOS archives. Do not call `gh release create` or `gh release edit` to publish releases, and do not create tags by hand.
+- **GitHub Actions:** The existing Release workflow verifies on macOS, publishes through GoReleaser, and distributes through a source formula PR in curedbylethe/homebrew-tap.
 
-### Maintainer release commands
+### Maintainer release procedure
 
-- Preview unreleased changes without modifying repository state: `release-preview` (or `release-preview patch|minor|major|<version>`).
-- Execute an explicit release: `release patch`, `release minor`, `release major`, or `release <version>`.
-- This repository uses direct mode. Follow the [maintainer checklist](../docs/verification.md#publish-the-first-release) for the first release.
+- This repository uses PR mode (`.release-infra.json`: `"mode": "pr"`). Follow the [maintainer checklist](../docs/verification.md#publish-a-release): dispatch the Release Prep workflow with an explicit bump, review and merge the generated release pull request, and let the automatic tag start the Release workflow.
+- Generated version and changelog changes belong to release-infra. Do not hand-edit them outside the generated pull request.
+- The `RELEASE_TOKEN` repository secret (fine-grained token with Contents and Pull requests write access only to this repository) must exist before a release pull request merges; without it the automatic tag step cannot run. `HOMEBREW_TAP_TOKEN` already exists.
 
 ### Single source of truth
 
@@ -21,7 +20,8 @@ This repository uses the centralized `curedbylethe/release-infra` pipeline with 
 
 Agents must not:
 
-- Initiate releases, run `release` (except non-mutating `release-preview` or `--dry-run` when requested), run `release-it`, or run `goreleaser release`.
+- Initiate releases or dispatch Release Prep, except a non-mutating dry run when requested. An explicit maintainer instruction may authorize dispatching Release Prep and merging its generated pull request for a named release.
+- Run `goreleaser release` locally.
 - Bump versions in manifests (`VERSION`, `package.json`, `Cargo.toml`, `Info.plist`, or equivalent).
 - Create or push release tags (`v*`).
 - Manually edit generated version sections in `CHANGELOG.md` unless explicitly instructed by the maintainer.

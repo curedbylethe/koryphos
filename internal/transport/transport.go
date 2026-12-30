@@ -81,6 +81,19 @@ var (
 	terminalID = regexp.MustCompile(`^term_[[:alnum:]_-]+$`)
 )
 
+// cmuxHarness maps a Koryphos harness to the name cmux knows. OpenCode
+// Native reports as OpenCode there; the true harness stays in run records.
+func cmuxHarness(harness string) string {
+	if harness == "opencode-native" {
+		return "opencode"
+	}
+	return harness
+}
+
+func harnessMatches(reported, want string) bool {
+	return reported == cmuxHarness(want)
+}
+
 // Start launches a worker and returns its identity before it is ready.
 func Start(name, pane, placement, dir, harness string, argv []string) (Terminal, error) {
 	t := Terminal{Name: name, Status: "starting"}
@@ -98,7 +111,7 @@ func Start(name, pane, placement, dir, harness string, argv []string) (Terminal,
 	if !workerName.MatchString(name) || !paneID.MatchString(pane) {
 		return t, errors.New("start requires a valid worker name and an explicit local pane ID")
 	}
-	if !slices.Contains([]string{"codex", "claude", "opencode", "antigravity"}, harness) || len(argv) == 0 || !filepath.IsAbs(argv[0]) || !filepath.IsAbs(dir) {
+	if !slices.Contains([]string{"codex", "claude", "opencode", "opencode-native", "antigravity"}, harness) || len(argv) == 0 || !filepath.IsAbs(argv[0]) || !filepath.IsAbs(dir) {
 		return t, errors.New("start requires a supported harness and absolute executable and working directory paths")
 	}
 	args := []string{"agent", "start", name, "--pane", pane}
@@ -110,7 +123,7 @@ func Start(name, pane, placement, dir, harness string, argv []string) (Terminal,
 		return t, fmt.Errorf("unsupported cmux placement %q", placement)
 	}
 	args = append(args, "--cwd", dir, "--no-focus", "--cmd", argv[0],
-		"--harness", harness, "--no-wait", "--")
+		"--harness", cmuxHarness(harness), "--no-wait", "--")
 	args = append(args, argv[1:]...)
 	c, err := nightly()
 	if err != nil {
@@ -258,12 +271,12 @@ func FindWorker(name, dir, harness string) (Terminal, error) {
 	}
 	var match Terminal
 	for _, row := range rows {
-		if row.Name != name || row.Harness != harness || row.Status == "ended" {
+		if row.Name != name || !harnessMatches(row.Harness, harness) || row.Status == "ended" {
 			continue
 		}
 		t := Terminal{
 			ID: row.Terminal, Tab: row.Tab, Pane: row.Pane, Workspace: row.Workspace,
-			Name: row.Name, Harness: row.Harness, Status: "starting",
+			Name: row.Name, Harness: harness, Status: "starting",
 		}
 		if err := t.validate(); err != nil {
 			return Terminal{}, err
@@ -363,7 +376,7 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 		row = &rows[i]
 	}
 	if row != nil && (row.Terminal != t.ID || row.Tab != t.Tab || row.Pane != t.Pane ||
-		row.Workspace != t.Workspace || row.Harness != harness || row.Name != t.Name && !(pending && row.Name == "")) {
+		row.Workspace != t.Workspace || !harnessMatches(row.Harness, harness) || row.Name != t.Name && !(pending && row.Name == "")) {
 		return t, fmt.Errorf("%w: no exact agent identity for cmux terminal %q", ErrIdentity, t.ID)
 	}
 	if row != nil {
@@ -396,7 +409,7 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	if err := c.readJSON(&records, "terminal", t.ID, "status"); err != nil {
 		return t, err
 	}
-	app := harness
+	app := cmuxHarness(harness)
 	if harness == "claude" {
 		app = "claude-code"
 	}

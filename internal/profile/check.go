@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 	"time"
 )
 
@@ -56,9 +57,13 @@ func CheckProfile(ctx context.Context, root, name string) (CheckResult, error) {
 			login = claudeLogin(ctx, root, binary)
 		case "antigravity":
 			login = antigravityLogin(ctx, root, binary)
+		case "opencode", "opencode-native":
+			login = opencodeLogin(ctx, root, binary, settings.Harness)
 		}
 	} else if settings.Harness == "antigravity" {
 		executable.Detail = "install the Antigravity CLI and put agy on PATH"
+	} else if settings.Harness == "opencode-native" {
+		executable.Detail = "install OpenCode Native and put opencode-native on PATH"
 	}
 	model := Check{"model", unverified, "model check unavailable"}
 	effort := Check{"effort", unverified, "effort check unavailable"}
@@ -68,6 +73,9 @@ func CheckProfile(ctx context.Context, root, name string) (CheckResult, error) {
 	}
 	if found && settings.Harness == "antigravity" {
 		model = CheckAntigravityModel(ctx, root, binary, settings.Model)
+	}
+	if found && oneOf(settings.Harness, "opencode", "opencode-native") && settings.Model != "" {
+		model, effort = opencodeModelChecks(ctx, root, binary, settings)
 	}
 	result.Checks = []Check{executable, login, model, effort, speed}
 	for i := range result.Checks {
@@ -119,6 +127,58 @@ func claudeLogin(parent context.Context, dir, binary string) Check {
 		return Check{"login", ok, "signed in"}
 	}
 	return Check{"login", failed, "not signed in"}
+}
+
+// opencodeLogin only proves stored credentials exist. Environment-provided
+// credentials are indistinguishable here and stay unverified, never failed.
+func opencodeLogin(parent context.Context, dir, binary, harness string) Check {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	data, err := checkCommand(ctx, dir, binary, "", "auth", "list").Output()
+	if ctx.Err() == nil && err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.Contains(line, "stored") {
+				return Check{"login", ok, "credentials stored"}
+			}
+		}
+	}
+	return Check{"login", unverified, fmt.Sprintf("could not verify %s login. Run %s auth list", harness, harness)}
+}
+
+// opencodeModelChecks matches the provider/model base against the harness
+// catalog. Effort is a model variant the harness itself validates at launch:
+// an unavailable variant fails the launch explicitly, so doctor reports the
+// variant as launch-checked instead of guessing from a partial local catalog.
+func opencodeModelChecks(parent context.Context, dir, binary string, settings Settings) (Check, Check) {
+	model := Check{"model", unverified, "could not check the model catalog"}
+	effort := Check{"effort", unverified, "effort check unavailable"}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	data, err := checkCommand(ctx, dir, binary, "", "models").Output()
+	if err != nil || ctx.Err() != nil {
+		return model, effort
+	}
+	base, _, _ := settings.opencodeModelRef()
+	found := false
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == base {
+			found = true
+			break
+		}
+	}
+	if !found {
+		model = Check{"model", failed, fmt.Sprintf("model %q is not in the %s catalog. Run %s models to list models", base, settings.Harness, settings.Harness)}
+		return model, effort
+	}
+	model = Check{"model", ok, "model found in the harness catalog"}
+	variant := settings.Effort
+	if variant == "" {
+		variant = modelVariant(settings.Model)
+	}
+	if variant != "" {
+		effort = Check{"effort", unverified, fmt.Sprintf("%s validates variant %q for %s at launch", settings.Harness, variant, base)}
+	}
+	return model, effort
 }
 
 func antigravityLogin(parent context.Context, dir, binary string) Check {

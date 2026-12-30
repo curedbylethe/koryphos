@@ -18,6 +18,7 @@ installed harness and account determine model availability.
 | Codex | `codex` | `codex` | Stored by Koryphos through Codex's `notify` setting. |
 | Claude Code | `claude` | `claude` | Stored by Koryphos through a Claude Code Stop hook. |
 | OpenCode | `opencode` | `opencode` | Read the terminal and save a report from a file. |
+| OpenCode Native | `opencode-native` | `opencode-native` | Read the terminal and save a report from a file. |
 | Antigravity | `antigravity` | `agy` | Read the terminal or conversation and save a report from a file. |
 
 Exec mode is unavailable in v0.1.0. See
@@ -98,8 +99,8 @@ inherit it. Put flags after the run and task IDs.
 | --- | --- |
 | `harness` | Defaults to `codex`. Use the profile values in the compatibility table. |
 | `mode` | `interactive` for all workers. |
-| `model` | Optional for Codex and Claude Code. Required for Antigravity. OpenCode uses its native configuration. |
-| `effort` | Codex accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Claude Code accepts `low`, `medium`, `high`, `xhigh`, `max`. The chosen model can restrict these values. |
+| `model` | Optional for Codex, Claude Code and the OpenCode harnesses. Required for Antigravity. For OpenCode and OpenCode Native, use a `provider/model` reference, optionally with a `#variant` suffix. |
+| `effort` | Codex accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Claude Code accepts `low`, `medium`, `high`, `xhigh`, `max`. The chosen model can restrict these values. For the OpenCode harnesses, `effort` names the model variant, requires `model`, and must match any `#variant` in `model`; the harness rejects an unavailable variant at launch. |
 | `speed` | Codex only. Omit to use the Codex tier setting. `normal` selects the default tier, and `fast` requires support from the model and account. |
 | `sandbox` | Use the values in the permissions table. |
 | `placement` | `tab` by default, or `right` or `down` for a split. |
@@ -126,8 +127,24 @@ The worker harness enforces its own permissions.
 | --- | --- | --- | --- |
 | Codex | `workspace-write`, `read-only` | `workspace-write`, `read-only` | `workspace-write`, which uses `--approve-for-me` |
 | Claude Code | `default`, `plan` | `default`, `acceptEdits`, `plan`, `dontAsk` | Native permission mode |
-| OpenCode | Omit | Omit | Native permissions |
+| OpenCode and OpenCode Native | `workspace-write`, `read-only`, `default` | `workspace-write`, `read-only`, `default` | Native permissions |
 | Antigravity | `plan` | `plan` | `plan` |
+
+When an OpenCode profile sets `model`, `effort`, `read-only`, or
+`workspace-write`, Koryphos launches that worker standalone with a per-worker
+agent configuration and state directory instead of through the shared
+background service. Your global OpenCode configuration still loads underneath,
+but this worker's agent, model, and permission rules take precedence for the
+worker. `read-only` denies every tool except reading, searching, and web fetch
+and search. `workspace-write` allows editing and shell use inside the workspace
+and denies the file tools outside it. OpenCode executes shell commands with
+your own permissions, so the sandbox does not confine shell commands to the
+workspace. A profile that sets none of these keeps the native launch and
+permissions. These rules were verified against OpenCode 2.7.0 and OpenCode
+Native 0.1.0-preview.10: instructed to create a file with any tool, including
+code execution, a read-only worker could not write; a workspace-write worker
+wrote inside the workspace and was denied file writes outside it; a model
+variant the harness does not offer failed at launch.
 
 A project profile cannot change a user profile's explicit `read-only` or
 `plan` setting. For a Claude Code profile with `sandbox = "workspace-write"`

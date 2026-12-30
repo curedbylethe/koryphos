@@ -234,7 +234,7 @@ func (c cli) command(args []string) (any, error) {
 		}
 		evidence, transportErr := c.terminal.doctor()
 		available := map[string]bool{}
-		for _, name := range []string{"git", "codex", "claude", "opencode", "antigravity"} {
+		for _, name := range []string{"git", "codex", "claude", "opencode", "opencode-native", "antigravity"} {
 			_, lookupErr := profile.Executable(name)
 			available[name] = lookupErr == nil
 		}

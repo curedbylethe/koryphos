@@ -15,6 +15,17 @@ func (s Settings) Inherited() []string {
 	if harness == "claude" && s.Sandbox == "" {
 		fields = append(fields, "sandbox")
 	}
+	if oneOf(harness, "opencode", "opencode-native") {
+		if s.Model == "" {
+			fields = append(fields, "model")
+		}
+		if s.Effort == "" && modelVariant(s.Model) == "" {
+			fields = append(fields, "effort")
+		}
+		if s.Sandbox == "" {
+			fields = append(fields, "sandbox")
+		}
+	}
 	if harness == "codex" {
 		if s.Speed == "" {
 			fields = append(fields, "speed")

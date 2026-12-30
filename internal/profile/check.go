@@ -135,8 +135,12 @@ func opencodeLogin(parent context.Context, dir, binary, harness string) Check {
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	data, err := checkCommand(ctx, dir, binary, "", "auth", "list").Output()
-	if ctx.Err() == nil && err == nil && strings.TrimSpace(string(data)) != "" {
-		return Check{"login", ok, "credentials stored"}
+	if ctx.Err() == nil && err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.Contains(line, "stored") {
+				return Check{"login", ok, "credentials stored"}
+			}
+		}
 	}
 	return Check{"login", unverified, fmt.Sprintf("could not verify %s login. Run %s auth list", harness, harness)}
 }
@@ -167,8 +171,12 @@ func opencodeModelChecks(parent context.Context, dir, binary string, settings Se
 		return model, effort
 	}
 	model = Check{"model", ok, "model found in the harness catalog"}
-	if settings.Effort != "" {
-		effort = Check{"effort", unverified, fmt.Sprintf("%s validates variant %q for %s at launch", settings.Harness, settings.Effort, base)}
+	variant := settings.Effort
+	if variant == "" {
+		variant = modelVariant(settings.Model)
+	}
+	if variant != "" {
+		effort = Check{"effort", unverified, fmt.Sprintf("%s validates variant %q for %s at launch", settings.Harness, variant, base)}
 	}
 	return model, effort
 }

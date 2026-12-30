@@ -151,6 +151,11 @@ func (s Settings) validate() error {
 	return nil
 }
 
+func modelVariant(model string) string {
+	_, variant, _ := strings.Cut(model, "#")
+	return variant
+}
+
 // opencodeModelRef splits an OpenCode model reference into its provider/model
 // base and the full reference including any #variant. Effort and an embedded
 // variant must agree; effort without a model cannot be expressed.
@@ -338,7 +343,7 @@ func (s Settings) opencodeArgs(argv []string, dir string) ([]string, error) {
 	if s.Model == "" && s.Effort == "" && !managedSandbox {
 		return append(argv, dir), nil
 	}
-	_, ref, err := s.opencodeModelRef()
+	base, ref, err := s.opencodeModelRef()
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +368,7 @@ func (s Settings) opencodeArgs(argv []string, dir string) ([]string, error) {
 		return nil, err
 	}
 	data, err := json.Marshal(ocConfig{
-		Model:        ref,
+		Model:        base,
 		DefaultAgent: "koryphos-worker",
 		Agents: map[string]agent{"koryphos-worker": {
 			Description: "Koryphos worker with the profile's model, effort and sandbox from config, not from instructions",

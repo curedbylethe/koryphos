@@ -134,7 +134,7 @@ func TestOpenCodeProfileChecks(t *testing.T) {
 	t.Setenv("PATH", bin)
 	writeFile(t, filepath.Join(bin, "opencode-native"), `#!/bin/sh
 case "$1" in
-auth) printf 'OpenCode Default  api-key\n' ;;
+auth) printf 'OpenCode Default  api-key  stored\n' ;;
 models) printf 'provider/model\nother/model\n' ;;
 *) exit 99 ;;
 esac

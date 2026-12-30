@@ -19,7 +19,7 @@ func (s Settings) Inherited() []string {
 		if s.Model == "" {
 			fields = append(fields, "model")
 		}
-		if s.Effort == "" {
+		if s.Effort == "" && modelVariant(s.Model) == "" {
 			fields = append(fields, "effort")
 		}
 		if s.Sandbox == "" {

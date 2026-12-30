@@ -91,11 +91,7 @@ func cmuxHarness(harness string) string {
 }
 
 func harnessMatches(reported, want string) bool {
-	if reported == want {
-		return true
-	}
-	family := func(h string) bool { return h == "opencode" || h == "opencode-native" }
-	return family(reported) && family(want)
+	return reported == cmuxHarness(want)
 }
 
 // Start launches a worker and returns its identity before it is ready.

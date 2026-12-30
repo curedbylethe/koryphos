@@ -132,13 +132,19 @@ The worker harness enforces its own permissions.
 
 When an OpenCode profile sets `model`, `effort`, `read-only`, or
 `workspace-write`, Koryphos launches that worker standalone with a per-worker
-agent configuration and state directory, instead of the shared background
-service and your global OpenCode settings. `read-only` denies every tool
-except reading, searching, and web fetch and search. `workspace-write`
-allows editing and shell use inside the workspace and denies the file tools
-outside it. OpenCode executes shell commands with your own permissions, so
-the sandbox does not confine shell commands to the workspace. A profile
-that sets none of these keeps the native launch and permissions.
+agent configuration and state directory instead of through the shared
+background service. Your global OpenCode configuration still loads underneath,
+but this worker's agent, model, and permission rules take precedence for the
+worker. `read-only` denies every tool except reading, searching, and web fetch
+and search. `workspace-write` allows editing and shell use inside the workspace
+and denies the file tools outside it. OpenCode executes shell commands with
+your own permissions, so the sandbox does not confine shell commands to the
+workspace. A profile that sets none of these keeps the native launch and
+permissions. These rules were verified against OpenCode 2.7.0 and OpenCode
+Native 0.1.0-preview.10: instructed to create a file with any tool, including
+code execution, a read-only worker could not write; a workspace-write worker
+wrote inside the workspace and was denied file writes outside it; a model
+variant the harness does not offer failed at launch.
 
 A project profile cannot change a user profile's explicit `read-only` or
 `plan` setting. For a Claude Code profile with `sandbox = "workspace-write"`

@@ -371,7 +371,7 @@ func TestCommandOpenCodeManaged(t *testing.T) {
 		if got[3] != binary || got[5] != dir {
 			t.Fatalf("%s managed argv = %q", harness, got)
 		}
-		if config["model"] != "provider/model#max" || config["default_agent"] != "koryphos-worker" {
+		if config["model"] != "provider/model" || config["default_agent"] != "koryphos-worker" {
 			t.Fatalf("%s config root = %v", harness, config)
 		}
 		agent := config["agents"].(map[string]any)["koryphos-worker"].(map[string]any)
@@ -403,6 +403,21 @@ func TestCommandOpenCodeManaged(t *testing.T) {
 	agent := opencodeConfigArg(t, got)["agents"].(map[string]any)["koryphos-worker"].(map[string]any)
 	if agent["model"] != "provider/model#high" || agent["permissions"] != nil {
 		t.Fatalf("#variant agent = %v", agent)
+	}
+}
+
+func TestOpenCodeInheritedEffort(t *testing.T) {
+	for _, tt := range []struct {
+		settings Settings
+		want     []string
+	}{
+		{Settings{Harness: "opencode"}, []string{"model", "effort", "sandbox"}},
+		{Settings{Harness: "opencode-native", Model: "provider/model#max"}, []string{"sandbox"}},
+		{Settings{Harness: "opencode", Model: "provider/model", Effort: "max", Sandbox: "read-only"}, []string{}},
+	} {
+		if got := tt.settings.Inherited(); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("Inherited(%+v) = %v; want %v", tt.settings, got, tt.want)
+		}
 	}
 }
 

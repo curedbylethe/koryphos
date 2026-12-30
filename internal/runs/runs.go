@@ -154,8 +154,9 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 	task.Config, task.Access, task.Replaces, task.Handoff = slices.Clone(config), access, replaces, handoff
 	task.CreatedAt, task.UpdatedAt = now, now
 	task.SaveAttempt(task.Attempt, AttemptRecord{Evidence: AttemptEvidence{
-		Producer: request.Producer,
-		Timing:   AttemptTiming{ReservedAt: now},
+		Producer:         request.Producer,
+		Timing:           AttemptTiming{ReservedAt: now},
+		ReservedRevision: actual.head,
 	}})
 	r.Tasks[id] = task
 	return nil
@@ -306,6 +307,20 @@ func (e *gitEvidence) taskCheckout(task *Task) (checkout, error) {
 		return checkout{}, fmt.Errorf("task %q worktree or branch changed (found %q on %q)", task.ID, actual.root, actual.branch)
 	}
 	return actual, err
+}
+
+// ProbeTaskRevision returns the observed HEAD of the recorded checkout, or an
+// empty revision when the checkout cannot be verified. Call before locking.
+func ProbeTaskRevision(runID string, task *Task) string {
+	run, err := Load(runID)
+	if err != nil {
+		return ""
+	}
+	actual, err := newEvidence(run).taskCheckout(task)
+	if err != nil {
+		return ""
+	}
+	return actual.head
 }
 
 func (e *gitEvidence) dependencies(task *Task) error {

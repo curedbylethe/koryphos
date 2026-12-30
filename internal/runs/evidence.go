@@ -9,12 +9,13 @@ import (
 // AttemptEvidence lives in the same snapshot as the attempt's brief and response.
 // Its zero value is also valid for attempts written by older versions.
 type AttemptEvidence struct {
-	Producer     AttemptProducer     `json:"producer,omitzero"`
-	Timing       AttemptTiming       `json:"timing,omitzero"`
-	Outcome      AttemptOutcome      `json:"outcome,omitzero"`
-	Blockers     AttemptBlockers     `json:"blockers,omitzero"`
-	ReportSource string              `json:"report_source,omitempty"`
-	Artifacts    []ArtifactReference `json:"artifacts,omitempty"`
+	Producer         AttemptProducer     `json:"producer,omitzero"`
+	ReservedRevision string              `json:"reserved_revision,omitempty"`
+	Timing           AttemptTiming       `json:"timing,omitzero"`
+	Outcome          AttemptOutcome      `json:"outcome,omitzero"`
+	Blockers         AttemptBlockers     `json:"blockers,omitzero"`
+	ReportSource     string              `json:"report_source,omitempty"`
+	Artifacts        []ArtifactReference `json:"artifacts,omitempty"`
 }
 
 type AttemptProducer struct {
@@ -35,7 +36,7 @@ type AttemptTiming struct {
 }
 
 type Observation struct {
-	At     time.Time `json:"at"`
+	At     time.Time `json:"at,omitzero"`
 	Source string    `json:"source"`
 }
 

@@ -105,7 +105,14 @@ func storeTerminal(task *runs.Task, record terminalRecord) error {
 // Record only new turn transitions observed by this command. In particular,
 // loading a finished terminal from an old ledger does not date its completion.
 func observeWorkerCompletion(task *runs.Task, record terminalRecord) {
-	if record.Dispatch != submitted || !turnOver(record.Turn) {
+	if record.Dispatch != submitted || record.Status != "idle" || !turnOver(record.Turn) {
+		return
+	}
+	// Legacy terminal display can infer a turn without a submission baseline.
+	// Completion timing requires a transition beyond a verified baseline.
+	baseline, baselineErr := strconv.ParseUint(record.BaselineSequence, 10, 64)
+	sequence, seqErr := strconv.ParseUint(record.Sequence, 10, 64)
+	if baselineErr != nil || seqErr != nil || sequence <= baseline {
 		return
 	}
 	previous, _ := recordedTerminal(task)

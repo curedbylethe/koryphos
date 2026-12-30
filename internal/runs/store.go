@@ -220,6 +220,7 @@ func snapshotTask(task *Task) Task {
 	snapshot.Attempts = maps.Clone(task.Attempts)
 	for id, attempt := range snapshot.Attempts {
 		attempt.Evidence.Artifacts = slices.Clone(attempt.Evidence.Artifacts)
+		attempt.PriorTurns = slices.Clone(attempt.PriorTurns)
 		if attempt.Response != nil {
 			response := *attempt.Response
 			attempt.Response = &response

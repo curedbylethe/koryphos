@@ -90,43 +90,48 @@ func receiveTurn(args []string, stdin io.Reader) error {
 			return errors.New("completion payload is from a different harness")
 		}
 		attempt := submittedAttempt(task, record.Dispatch)
-		matched := 0
-		if harness == "codex" {
-			matched, err = matchCodexBriefs(task, attempt, input)
-			if err != nil {
-				return err
-			}
-		}
-
-		knownSession := false
+		knownSession, foreignSession := false, false
 		knownAttempt := 0
+		identity := runs.ResponseTurn{Terminal: record.ID, Session: session, Turn: turn}
 		for number, entry := range task.Attempts {
+			if entry.HasTurn(identity) && (knownAttempt == 0 || number < knownAttempt) {
+				knownAttempt = number
+			}
 			previous := entry.Response
 			if previous == nil || previous.Terminal != record.ID {
 				continue
 			}
 			if previous.Session != session {
-				if harness == "codex" && matched == 0 {
-					return ignored
-				}
-				return errors.New("completion payload is from a different session")
-			}
-			knownSession = true
-			if turn != "" && previous.Turn == turn && (knownAttempt == 0 || number < knownAttempt) {
-				knownAttempt = number
+				foreignSession = true
+			} else {
+				knownSession = true
 			}
 		}
-		if harness == "codex" {
+		matched := 0
+		if harness == "codex" && knownAttempt == 0 {
+			matched, err = matchCodexBriefs(task, attempt, input)
+			if err != nil {
+				return err
+			}
+		}
+		if foreignSession {
+			if harness == "codex" && matched == 0 {
+				return ignored
+			}
+			return errors.New("completion payload is from a different session")
+		}
+		// Once observed, a turn stays with its original attempt across replays.
+		if knownAttempt != 0 {
+			if knownAttempt > attempt {
+				return errors.New("no submitted brief for completion payload")
+			}
+			attempt = knownAttempt
+		} else if harness == "codex" {
 			if matched != 0 {
 				attempt = matched
 			} else if !knownSession {
 				return ignored
 			}
-		}
-		// A repeated receipt can identify an earlier submitted attempt even
-		// when the payload no longer carries its brief.
-		if matched == 0 && knownAttempt > 0 && knownAttempt <= attempt {
-			attempt = knownAttempt
 		}
 		if attempt < 1 {
 			return errors.New("no submitted brief for completion payload")

@@ -184,10 +184,14 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 	}
 	entry := task.Attempts[*attempt]
 	evidence := entry.Evidence
+	reserved := evidence.ReservedRevision
+	if *attempt == 1 && reserved == "" {
+		reserved = task.Start
+	}
 	result := resultEvidence{
 		SchemaVersion: 1, Run: run.ID, Task: taskID, Attempt: *attempt,
 		Producer: evidence.Producer, Outcome: evidence.Outcome, Blockers: evidence.Blockers,
-		Timing: observedTiming(evidence.Timing), Revision: resultRevision{Reserved: task.Start},
+		Timing: observedTiming(evidence.Timing), Revision: resultRevision{Reserved: reserved},
 		Artifacts: []runs.ArtifactReference{},
 		Usage:     resultUsage{Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable"},
 	}

@@ -114,6 +114,81 @@ func TestResultKeepsAttemptBoundariesAcrossLateAndRepeatedResponses(t *testing.T
 	}
 }
 
+func TestResultReplayAfterTwoTurnsDoesNotConfirmDelivery(t *testing.T) {
+	f := submittedFixture(t)
+	deliverTurn(t, codexPayload(t, "session", "first", "first answer", "secret prompt"))
+	deliverTurn(t, codexPayload(t, "session", "second", "second answer"))
+	first := exportResult(t)
+
+	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
+	task, err := (cli{terminal: f.terminal}).followUp("run", mustTask(t, "task"), 2, "second brief", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		deliverTurn(t, codexPayload(t, "session", "first", "replayed answer"))
+		return terminal, errors.New("interrupted send")
+	}
+	_, err = (cli{terminal: f.terminal}).dispatch("run", task, "second brief")
+	var attention resultError
+	if !errors.As(err, &attention) || attention.code != attentionExit {
+		t.Fatalf("interrupted dispatch = %v", err)
+	}
+	newer := exportResult(t)
+	if newer.Outcome.Dispatch != sending || newer.Outcome.Turn != notStarted ||
+		newer.Response != nil || !newer.Timing.Delivered.At.IsZero() {
+		t.Fatalf("replayed turn changed the new attempt: %+v", newer)
+	}
+	if old := exportResult(t, "-attempt", "1"); old.Response == nil || old.Response.Turn != "first" ||
+		old.Timing.ResponseAt != first.Timing.ResponseAt || readResult(t, "-attempt", "1").Text != "replayed answer" {
+		t.Fatalf("replay did not stay with attempt 1: %+v", old)
+	}
+}
+
+func TestResultUsesReservationRevisionForEachAttempt(t *testing.T) {
+	f := submittedFixture(t)
+	f.git(t, "commit", "--allow-empty", "-m", "Worker changes")
+	head := f.git(t, "rev-parse", "HEAD")
+	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
+	task, err := (cli{terminal: f.terminal}).followUp("run", mustTask(t, "task"), 2, "second brief", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, second := exportResult(t, "-attempt", "1"), exportResult(t); task.Start != f.revision ||
+		first.Revision.Reserved != f.revision || second.Revision.Reserved != head {
+		t.Fatalf("reservation revisions = %q, %q, task start = %q", first.Revision.Reserved, second.Revision.Reserved, task.Start)
+	}
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		task.SaveAttempt(2, runs.AttemptRecord{}) // A legacy follow-up had no reservation revision.
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if result := exportResult(t); result.Revision.Reserved != "" {
+		t.Fatalf("legacy follow-up acquired a reservation revision: %+v", result.Revision)
+	}
+}
+
+func TestResultLegacyTerminalDisplayDoesNotDateCompletion(t *testing.T) {
+	f := submittedFixture(t)
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		record, err := recordedTerminal(task)
+		if err != nil {
+			return err
+		}
+		record.BaselineSequence = ""
+		return storeTerminal(task, record)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.terminal.inspect = sample{state: "done", seq: "10"}.observe
+	f.terminal.read = func(transport.Terminal) (string, error) { return "", nil }
+	mustInvoke(t, f.terminal, "worker", "inspect", "run", "task")
+	if result := exportResult(t); result.Outcome.Turn != finished || !result.Timing.Completion.At.IsZero() {
+		t.Fatalf("legacy terminal observation = %+v", result)
+	}
+}
+
 func TestResultOldAndPartialSnapshots(t *testing.T) {
 	f := submittedFixture(t)
 	deliverTurn(t, codexPayload(t, "session", "old", "old answer", "secret prompt"))
@@ -172,6 +247,35 @@ func TestResultTimingClockGaps(t *testing.T) {
 	encoded, err := json.Marshal(timing)
 	if err != nil || strings.Contains(string(encoded), "reported_at") || strings.Contains(string(encoded), "0001-01-01") {
 		t.Fatalf("missing timestamp serialized: %s (%v)", encoded, err)
+	}
+}
+
+func TestResultOmitsMissingNestedObservationTimes(t *testing.T) {
+	submittedFixture(t)
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		entry := task.Attempts[1]
+		entry.Evidence.Timing.Delivered = runs.Observation{Source: "transport"}
+		entry.Evidence.Timing.Completion = runs.TurnObservation{Turn: finished}
+		task.SaveAttempt(1, entry)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := invoke(terminalAPI{}, "result", "run", "task")
+	var result struct {
+		Timing struct {
+			Delivered  map[string]string
+			Completion map[string]string
+		}
+	}
+	if err := json.Unmarshal([]byte(stdout), &result); code != 0 || stderr != "" || err != nil {
+		t.Fatalf("result = (%d, %q, %q), decode: %v", code, stdout, stderr, err)
+	}
+	delivered, completion := result.Timing.Delivered, result.Timing.Completion
+	_, hasDeliveryTime := delivered["at"]
+	_, hasCompletionTime := completion["at"]
+	if hasDeliveryTime || hasCompletionTime || delivered["source"] != "transport" || completion["turn"] != finished {
+		t.Fatalf("partial observations = %v, %v", delivered, completion)
 	}
 }
 

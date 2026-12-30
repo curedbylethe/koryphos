@@ -183,9 +183,10 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 		}
 		return nil, errors.New("a follow-up requires an idle worker whose previous turn is over")
 	}
+	revision := runs.ProbeTaskRevision(runID, task)
 	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
 		current := run.Tasks[task.ID]
-		if current == nil || !sameSnapshot(current, task) {
+		if current == nil || !sameSnapshot(current, task) || current.Tree != task.Tree || current.Branch != task.Branch {
 			return errors.New("worker changed while verifying follow-up eligibility")
 		}
 		observeWorkerCompletion(current, currentRecord)
@@ -195,6 +196,9 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 		if err := run.FollowUp(current, brief, overBudget); err != nil {
 			return err
 		}
+		entry := current.Attempts[current.Attempt]
+		entry.Evidence.ReservedRevision = revision
+		current.SaveAttempt(current.Attempt, entry)
 		currentRecord.Dispatch, currentRecord.Turn = pending, notStarted
 		currentRecord.BaselineState, currentRecord.BaselineSequence = "", ""
 		applyObservation(current, &currentRecord, nil)

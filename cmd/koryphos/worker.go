@@ -188,13 +188,13 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 		if current == nil || !sameSnapshot(current, task) {
 			return errors.New("worker changed while verifying follow-up eligibility")
 		}
-		attempt, previousBrief := current.Attempt, current.Brief
+		observeWorkerCompletion(current, currentRecord)
+		history := current.Attempts[current.Attempt]
+		history.Evidence.Outcome, history.Evidence.Blockers = workerOutcome(current, currentRecord)
+		current.SaveAttempt(current.Attempt, history)
 		if err := run.FollowUp(current, brief, overBudget); err != nil {
 			return err
 		}
-		history := current.Attempts[attempt]
-		history.Brief = previousBrief
-		current.SaveAttempt(attempt, history)
 		currentRecord.Dispatch, currentRecord.Turn = pending, notStarted
 		currentRecord.BaselineState, currentRecord.BaselineSequence = "", ""
 		applyObservation(current, &currentRecord, nil)
@@ -247,7 +247,9 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		if task == nil || !sameSnapshot(task, previous) {
 			return errors.New("worker changed while verifying report eligibility")
 		}
+		claimSource := "report_file"
 		if report == "" {
+			claimSource = "stored_response"
 			response := task.Attempts[task.Attempt].Response
 			if response == nil {
 				return missingResponse(task, task.Attempt)
@@ -261,9 +263,16 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 			}
 			report = text
 		}
+		observeWorkerCompletion(task, record)
 		if err := storeTerminal(task, record); err != nil {
 			return err
 		}
+		entry := task.Attempts[task.Attempt]
+		if entry.Evidence.Timing.ReportedAt.IsZero() && task.Report == "" {
+			entry.Evidence.Timing.ReportedAt = time.Now().UTC()
+		}
+		entry.Evidence.ReportSource = claimSource
+		task.SaveAttempt(task.Attempt, entry)
 		if confirmStopped && task.State == "stale" {
 			applyObservation(task, &record, nil)
 			task.Report = report
@@ -427,6 +436,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if _, err := runs.Reserve(runID, runs.Reservation{
 		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Config: config, Limit: settings.Concurrency,
 		Replaces: *replaces, Reviews: *reviews, OverBudget: *overBudget,
+		Producer: runs.AttemptProducer{Kind: "worker", Profile: *name, Harness: settings.Harness},
 	}); err != nil {
 		return nil, err
 	}

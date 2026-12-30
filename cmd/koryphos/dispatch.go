@@ -102,6 +102,24 @@ func storeTerminal(task *runs.Task, record terminalRecord) error {
 	return err
 }
 
+// Record only new turn transitions observed by this command. In particular,
+// loading a finished terminal from an old ledger does not date its completion.
+func observeWorkerCompletion(task *runs.Task, record terminalRecord) {
+	if record.Dispatch != submitted || !turnOver(record.Turn) {
+		return
+	}
+	previous, _ := recordedTerminal(task)
+	entry := task.Attempts[task.Attempt]
+	if turnOver(previous.Turn) || !entry.Evidence.Timing.Completion.At.IsZero() {
+		return
+	}
+	entry.Evidence.Timing.Completion = runs.TurnObservation{
+		Observation: runs.Observation{At: time.Now().UTC(), Source: "terminal"},
+		Turn:        record.Turn,
+	}
+	task.SaveAttempt(task.Attempt, entry)
+}
+
 func sameTerminal(old, observed transport.Terminal) bool {
 	return old.ID != "" && old.ID == observed.ID &&
 		(old.Tab == "" || old.Tab == observed.Tab) &&
@@ -191,6 +209,11 @@ func (c cli) submit(runID string, task *runs.Task, record terminalRecord, ready 
 			return errObservationConflict
 		}
 		applyObservation(current, &record, nil)
+		entry := current.Attempts[current.Attempt]
+		if entry.Evidence.Timing.DispatchAt.IsZero() {
+			entry.Evidence.Timing.DispatchAt = time.Now().UTC()
+			current.SaveAttempt(current.Attempt, entry)
+		}
 		return storeTerminal(current, record)
 	})
 	if err != nil {
@@ -237,9 +260,21 @@ func recordSubmission(runID string, claimed *runs.Task, record terminalRecord) (
 			record.Status = "unknown"
 		}
 		observeTurn(&record, current, false)
+		if record.Dispatch == submitted {
+			recordDelivery(task, "transport", time.Now().UTC())
+			observeWorkerCompletion(task, record)
+		}
 		applyObservation(task, &record, nil)
 		return storeTerminal(task, record)
 	})
+}
+
+func recordDelivery(task *runs.Task, source string, at time.Time) {
+	entry := task.Attempts[task.Attempt]
+	if entry.Evidence.Timing.Delivered.At.IsZero() {
+		entry.Evidence.Timing.Delivered = runs.Observation{At: at, Source: source}
+		task.SaveAttempt(task.Attempt, entry)
+	}
 }
 
 func mayDispatch(task *runs.Task, record terminalRecord) bool {
@@ -368,6 +403,9 @@ func saveObservation(runID string, previous *runs.Task, record terminalRecord, o
 		}
 		if task.State == "retired" {
 			return nil
+		}
+		if observationErr == nil {
+			observeWorkerCompletion(task, record)
 		}
 		applyObservation(task, &record, observationErr)
 		if resultReason != "" {

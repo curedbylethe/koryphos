@@ -99,8 +99,9 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		}
 
 		knownSession := false
-		for _, attempt := range task.Attempts {
-			previous := attempt.Response
+		knownAttempt := 0
+		for number, entry := range task.Attempts {
+			previous := entry.Response
 			if previous == nil || previous.Terminal != record.ID {
 				continue
 			}
@@ -111,6 +112,9 @@ func receiveTurn(args []string, stdin io.Reader) error {
 				return errors.New("completion payload is from a different session")
 			}
 			knownSession = true
+			if turn != "" && previous.Turn == turn && (knownAttempt == 0 || number < knownAttempt) {
+				knownAttempt = number
+			}
 		}
 		if harness == "codex" {
 			if matched != 0 {
@@ -118,6 +122,11 @@ func receiveTurn(args []string, stdin io.Reader) error {
 			} else if !knownSession {
 				return ignored
 			}
+		}
+		// A repeated receipt can identify an earlier submitted attempt even
+		// when the payload no longer carries its brief.
+		if matched == 0 && knownAttempt > 0 && knownAttempt <= attempt {
+			attempt = knownAttempt
 		}
 		if attempt < 1 {
 			return errors.New("no submitted brief for completion payload")
@@ -130,6 +139,7 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		if attempt == task.Attempt {
 			record.Turn = finished
 			if record.Dispatch == sending {
+				recordDelivery(task, "response", task.Attempts[attempt].Response.ReceivedAt)
 				record.Dispatch = submitted // Only a delivered brief gets an answer.
 				applyObservation(task, &record, nil)
 			}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -577,7 +578,7 @@ func TestTurnKeepsRetiredWorker(t *testing.T) {
 	before := mustTask(t, "task")
 	payload := codexPayload(t, "session", "late", "late response", "secret prompt")
 	code, _, stderr := invoke(terminalAPI{}, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task", payload)
-	if after := mustTask(t, "task"); code != 0 || !strings.Contains(stderr, "is retired") || !sameSnapshot(after, before) || len(after.Attempts) != 0 {
+	if after := mustTask(t, "task"); code != 0 || !strings.Contains(stderr, "is retired") || !reflect.DeepEqual(after, before) {
 		t.Fatalf("late response changed a retired worker: (%d, %q), %+v", code, stderr, after)
 	}
 }

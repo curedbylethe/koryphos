@@ -11,8 +11,9 @@ import (
 )
 
 type AttemptRecord struct {
-	Brief    string    `json:"brief,omitempty"`
-	Response *Response `json:"response,omitempty"`
+	Brief    string          `json:"brief,omitempty"`
+	Response *Response       `json:"response,omitempty"`
+	Evidence AttemptEvidence `json:"evidence,omitzero"`
 }
 
 type Response struct {
@@ -45,6 +46,10 @@ func (r *Run) StoreResponse(task *Task, response Response, text string) error {
 	response.Bytes = len(text)
 	response.ReceivedAt = time.Now().UTC()
 	record := task.Attempts[response.Attempt]
+	// A legacy response proves receipt but may already have replaced the first one.
+	if record.Response == nil && record.Evidence.Timing.ResponseAt.IsZero() {
+		record.Evidence.Timing.ResponseAt = response.ReceivedAt
+	}
 	record.Response = &response
 	task.SaveAttempt(response.Attempt, record)
 	return nil

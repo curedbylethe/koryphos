@@ -219,11 +219,12 @@ func snapshotTask(task *Task) Task {
 	}
 	snapshot.Attempts = maps.Clone(task.Attempts)
 	for id, attempt := range snapshot.Attempts {
+		attempt.Evidence.Artifacts = slices.Clone(attempt.Evidence.Artifacts)
 		if attempt.Response != nil {
 			response := *attempt.Response
 			attempt.Response = &response
-			snapshot.Attempts[id] = attempt
 		}
+		snapshot.Attempts[id] = attempt
 	}
 	return snapshot
 }
@@ -268,6 +269,9 @@ func readRun(dir, id string) (*Run, error) {
 	for _, task := range r.Tasks {
 		if task.Objective == "" {
 			task.Objective = id + "/" + task.ID
+		}
+		if task.Attempt == 0 {
+			task.Attempt = 1
 		}
 	}
 	return r, nil

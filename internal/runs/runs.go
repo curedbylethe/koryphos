@@ -57,6 +57,7 @@ type Reservation struct {
 	ID, Tree, Brief string
 	Deps            []string
 	Config          json.RawMessage
+	Producer        AttemptProducer
 	Limit           int
 	Replaces        string
 	Reviews         string
@@ -152,6 +153,10 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 	task.Brief, task.State, task.Deps = path, "reserved", slices.Clone(deps)
 	task.Config, task.Access, task.Replaces, task.Handoff = slices.Clone(config), access, replaces, handoff
 	task.CreatedAt, task.UpdatedAt = now, now
+	task.SaveAttempt(task.Attempt, AttemptRecord{Evidence: AttemptEvidence{
+		Producer: request.Producer,
+		Timing:   AttemptTiming{ReservedAt: now},
+	}})
 	r.Tasks[id] = task
 	return nil
 }
@@ -248,7 +253,13 @@ func (r *Run) Review(id, revision string) error {
 	task.State = "reviewed"
 	task.StaleFrom = ""
 	task.StaleReason = ""
-	task.UpdatedAt = time.Now().UTC()
+	now := time.Now().UTC()
+	task.UpdatedAt = now
+	record := task.Attempts[task.Attempt]
+	if record.Evidence.Timing.AcceptedAt.IsZero() {
+		record.Evidence.Timing.AcceptedAt = now
+		task.SaveAttempt(task.Attempt, record)
+	}
 	return nil
 }
 
@@ -344,8 +355,15 @@ func (r *Run) FollowUp(task *Task, brief, overBudget string) error {
 	if err != nil {
 		return err
 	}
+	previous := task.Attempts[task.Attempt]
+	previous.Brief = task.Brief
+	task.SaveAttempt(task.Attempt, previous)
 	task.Brief = path
 	task.Attempt++
+	task.SaveAttempt(task.Attempt, AttemptRecord{Evidence: AttemptEvidence{
+		Producer: previous.Evidence.Producer,
+		Timing:   AttemptTiming{ReservedAt: time.Now().UTC()},
+	}})
 	if task.Reviews != "" {
 		task.Report = ""
 	}

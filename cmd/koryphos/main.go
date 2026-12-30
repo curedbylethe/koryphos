@@ -43,6 +43,7 @@ var helpTopics = []helpTopic{
 	{"run create", "RUN", "Create a run in the current Git repository.", true},
 	{"status", "RUN", "Show the saved run and its objectives.", false},
 	{"resume", "RUN", "Check the run against Git and the terminal session.", false},
+	{"result", "RUN TASK", "Export saved evidence for an attempt as versioned JSON.", true},
 	{"worker", "", "Use a worker subcommand to supervise a task.", false},
 	{"worker start", "RUN TASK", "Start a worker and submit its brief when ready.", true},
 	{"worker send", "RUN TASK", "Send a pending brief or start a new attempt on an idle worker.", true},
@@ -160,6 +161,8 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 				_, err = c.command([]string{"doctor", "-h"})
 			case "run create":
 				_, err = createRun("", helpArgs)
+			case "result":
+				_, err = attemptResult("", "", helpArgs)
 			default:
 				_, err = c.worker(strings.TrimPrefix(topic.name, "worker "), "", "", helpArgs)
 			}
@@ -309,6 +312,10 @@ func (c cli) command(args []string) (any, error) {
 				result.Objectives = &objectives
 			}
 			return result, nil
+		}
+	case "result":
+		if len(args) >= 3 && positional(args[1]) && positional(args[2]) {
+			return attemptResult(args[1], args[2], args[3:])
 		}
 	case "worker":
 		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {

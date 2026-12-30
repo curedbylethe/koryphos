@@ -34,7 +34,7 @@ var helpTopics = []helpTopic{
 	{"help", "", "Print the command summary as JSON.", false},
 	{"version", "", "Print the installed version.", false},
 	{"init", "", "Create a project configuration file.", false},
-	{"doctor", "", "Check the local terminal connection and optionally a worker profile.", true},
+	{"doctor", "", "Check the local terminal connection, a worker profile, or the standard engineering setup.", true},
 	{"profiles", "", "Use profiles list to find worker profiles.", false},
 	{"profiles list", "", "List the available worker profiles.", false},
 	{"skill", "", "Use skill install to copy the companion skill.", false},
@@ -229,8 +229,17 @@ func (c cli) command(args []string) (any, error) {
 	case "doctor":
 		set := flags("doctor")
 		name := set.String("profile", "", "worker profile to check (empty checks the local connection and available tools)")
+		engineering := set.Bool("engineering", false, "report local engineering setup evidence read-only (incompatible with -profile)")
 		if err := parse(set, args[1:]); err != nil {
 			return nil, err
+		}
+		var profileSelected bool
+		set.Visit(func(option *flag.Flag) { profileSelected = profileSelected || option.Name == "profile" })
+		if *engineering {
+			if profileSelected {
+				return nil, errors.New("doctor: -engineering and -profile cannot be combined")
+			}
+			return checkEngineering(), nil
 		}
 		evidence, transportErr := c.terminal.doctor()
 		available := map[string]bool{}
@@ -243,7 +252,7 @@ func (c cli) command(args []string) (any, error) {
 			Available map[string]bool `json:"available"`
 			*profile.CheckResult
 		}{Transport: evidence, Available: available}
-		if set.NFlag() == 0 {
+		if !profileSelected {
 			return result, transportErr
 		}
 		root, err := gitRoot(".")

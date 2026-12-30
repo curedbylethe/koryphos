@@ -63,6 +63,20 @@ sandbox = "plan"
 placement = "tab"
 ```
 
+OpenCode and OpenCode Native workers also accept per-worker `model`,
+`effort`, and `sandbox` settings:
+
+```toml
+[profiles.oc-reviewer]
+harness = "opencode-native"
+model = "opencode-go/deepseek-v4.1-flash"
+effort = "max"
+sandbox = "read-only"
+```
+
+See [permissions](docs/configuration.md#permissions) for how Koryphos applies
+these settings and where OpenCode's enforcement stops.
+
 From the project root, check the `reader` profile.
 
 ```sh

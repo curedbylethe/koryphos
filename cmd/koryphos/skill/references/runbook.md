@@ -12,7 +12,7 @@ koryphos worker start parser-run parser -brief "$HOME/briefs/parser.md" -tree ..
 koryphos worker wait parser-run parser -timeout 60s
 ```
 
-Choose the profile with `-profile`. Set an explicit `-pane` when running outside cmux. Start independent tasks in parallel only within capacity and with separate writer worktrees. Wait for dependent tasks to be accepted and check their commits are in the next worker's base. Use `-after` to record the dependencies.
+Choose the profile with `-profile`. Set an explicit `-pane` when running outside cmux. Start independent tasks in parallel only within capacity and with separate writer worktrees. Wait for dependent tasks to be accepted and check their commits are in the next worker's base. Use `-after` to record the dependencies. OpenCode and OpenCode Native profiles accept per-worker `model`, `effort`, and `sandbox`; Koryphos applies them through the harness's own configuration, and a requested model variant the harness does not offer fails at launch instead of falling back silently.
 
 ## Read the state
 
@@ -49,7 +49,7 @@ koryphos worker result parser-run parser
 koryphos worker report parser-run parser
 ```
 
-Result waits up to five seconds for a response after a finished Codex or Claude Code turn. Use inspect for OpenCode screen text. Verify the result against the actual work. Report can use a checked file via `-file`. After a verified exit, use `koryphos worker report RUN TASK -file FILE -confirm-stopped` for work the manager checked after an unfinished turn.
+Result waits up to five seconds for a response after a finished Codex or Claude Code turn. Use inspect for OpenCode and OpenCode Native screen text. Verify the result against the actual work. Report can use a checked file via `-file`. After a verified exit, use `koryphos worker report RUN TASK -file FILE -confirm-stopped` for work the manager checked after an unfinished turn.
 
 After the report, start the reviewer in the same worktree with read-only access. `-reviews` links it to the task.
 

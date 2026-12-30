@@ -112,7 +112,7 @@ Result reads the stored final response as JSON. Use `-attempt N` to read an earl
 
 After terminal closure, a plain report requires a finished turn. After a verified exit, check the work yourself and use `koryphos worker report RUN TASK -file FILE -confirm-stopped` even if the turn did not finish. Use the lost-terminal procedure if the terminal is missing and exit could not be verified.
 
-Codex response capture replaces the worker's `notify` setting and is subject to the operating system's argument size limit. Claude Code runs the receiver alongside its Stop hooks. For OpenCode and Antigravity, use inspect to read the current screen or read the answer in the terminal. Screen text can be cut. For a lost Antigravity terminal, check the native conversation history if available. Save a checked response with `worker report RUN TASK -file FILE`. Keep screen text and stored responses private.
+Codex response capture replaces the worker's `notify` setting and is subject to the operating system's argument size limit. Claude Code runs the receiver alongside its Stop hooks. For OpenCode, OpenCode Native, and Antigravity, use inspect to read the current screen or read the answer in the terminal. Screen text can be cut. For a lost Antigravity terminal, check the native conversation history if available. Save a checked response with `worker report RUN TASK -file FILE`. Keep screen text and stored responses private.
 
 ## Run bounded reviews
 

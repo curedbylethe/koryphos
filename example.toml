@@ -17,6 +17,19 @@ effort = "high"
 
 [profiles.researcher]
 harness = "opencode" # Uses OpenCode's native model and permissions.
+# Set model, effort and sandbox to configure an OpenCode worker per profile.
+
+[profiles.oc-engineer]
+harness = "opencode-native"
+model = "opencode-go/muse-ember-1.1"
+effort = "max"
+sandbox = "workspace-write"
+
+[profiles.oc-reviewer]
+harness = "opencode-native"
+model = "opencode-go/deepseek-v4.1-flash"
+effort = "max"
+sandbox = "read-only"
 
 [profiles.neon]
 harness = "antigravity"

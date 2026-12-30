@@ -1,0 +1,110 @@
+# Set up the engineering tools
+
+Use this procedure on macOS after [installing Koryphos](../README.md#install).
+The engineering check requires Koryphos v0.2.0 or a build that includes
+`doctor -engineering`. Run `koryphos doctor -h` and look for `-engineering`
+before continuing.
+
+Keep cmux Nightly and the stable manager available while testing an upgrade.
+Finish active runs with the binary that created them. Older binaries can
+discard newer fields when they rewrite a ledger.
+
+## Check the target
+
+Install [Engentic](https://github.com/curedbylethe/Engentic#readme) and
+[Tokless](https://github.com/HoangP8/tokless/releases) from their upstream
+distributions. Check release provenance before running either binary.
+Record the versions you use. This example uses Engentic 1.1.0 and Tokless
+1.0.21. Check flags again on upgrade. Pinning the CLI alone does not pin the
+tools it downloads.
+
+```sh
+engentic --version
+tokless --version
+koryphos doctor -engineering
+```
+
+The engineering check reads local configuration and checks executable
+availability. `detected` describes local evidence. `missing` means the check
+could not find the expected item. `unsupported` identifies an integration
+the provider does not offer. `unverified` needs a separate check. Inspect
+each entry even when the command succeeds. A config entry cannot prove a
+service works or that a worker loaded it.
+
+For Codex, select the intended account home with `CODEX_HOME` before each
+check. Compare the preview with that account's paths and back up the
+affected files. Check each home separately. Shared rules and binaries can
+affect more than one account. Stop if the preview targets another home.
+
+## Preview and apply
+
+Start in a trusted, empty directory. Engentic owns the workflow, rules and
+skills. Its 1.1.0 `--with-tools` selection covers RTK, ProjectMem,
+Context-Mode and CodeGraph. Use Tokless directly for the full selection.
+This example targets Codex.
+
+```sh
+engentic install --only codex --dry-run
+tokless --agents codex --add --no-project --no-self-update --no-autostart \
+  --tools rtk,projectmem,context-mode,codegraph,caveman,ponytail,principles,headroom \
+  --dry-run
+```
+
+Review both previews. `--add` keeps unrelated tools wired. `--no-project`
+skips repository setup. `--no-self-update` keeps the current Tokless CLI.
+A preview can still produce local probe logs.
+
+**Headroom changes network routing.** Applying the selection can start a
+local proxy and send provider requests through it. `--no-autostart` controls
+login startup only. Check existing routes, proxy settings, account login,
+credential handling and local ports first. If you cannot approve the route,
+stop before applying it and record the missing capability. Never put API
+keys in command arguments, briefs or reports.
+
+After approval, repeat the Engentic command with `--apply` in place of
+`--dry-run`. Preview Tokless again against the resulting configuration.
+Only after approving the proxy and tool changes, repeat the Tokless command
+without `--dry-run`. Restart the harness and check the new session.
+
+```sh
+engentic doctor
+tokless doctor
+tokless proxy status
+koryphos doctor -engineering
+```
+
+## Check harness coverage
+
+| Worker | Engentic target | Tokless target and limits |
+| --- | --- | --- |
+| Codex | `codex` | `codex`. Check hooks and MCP servers in each home. |
+| Claude Code | `claude-code` | `claude`. Check hooks, permissions and MCP servers. |
+| OpenCode | `opencode` | Check the installed version and configuration directory. Tokless distinguishes `opencode` and `opencode2`. Context-Mode uses a plugin. |
+| OpenCode Native | No separate target | Shared settings do not prove Native loaded them. Verify in the running harness. |
+| Antigravity | `antigravity` | Engentic core and separate Tokless `antigravity` support depend on version. Verify provider support before applying. |
+
+Keep verification evidence outside compressed answers. RTK can filter
+shell output, Context-Mode can return excerpts and Headroom can compress
+model input. Read the exit status, original artifacts and Git revision.
+Principles, Ponytail and Caveman guide work and writing. Keep acceptance
+criteria, exact errors, permissions and independent reviews intact.
+
+Check the CodeGraph root and index freshness in each linked worktree.
+Confirm ProjectMem identifies the intended project before recording a
+finding. A shared repository history does not prove identical checkout
+contents. If a tool reports a database version mismatch, use the original
+files and logs until the tool and database versions agree.
+
+## Upgrade, repair or remove
+
+Save the previous binaries and configuration first. Preview an upgrade
+with the same targets, compare changes and rerun the checks. After partial
+setup, identify which provider failed and rerun its preview before applying
+a repair. Compare unrelated settings with the backup. Verify the intended
+provider route after a restart.
+
+Engentic manages its own rules and links through `engentic uninstall`.
+Tokless owns tool wiring. Check the target before using `tokless disable`.
+Its `--uninstall` flag can remove installed tools used by other accounts.
+Restore and verify provider routes before stopping a shared proxy.
+Removing Koryphos does not undo either provider's changes.

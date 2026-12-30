@@ -28,7 +28,7 @@ brew install curedbylethe/tap/koryphos &&
 **Go 1.24 or newer**
 
 ```sh
-go install github.com/curedbylethe/koryphos/cmd/koryphos@v0.1.0 &&
+go install github.com/curedbylethe/koryphos/cmd/koryphos@latest &&
   gobin=$(go env GOBIN) &&
   "${gobin:-$(go env GOPATH)/bin}/koryphos" skill install "$HOME/.agents/skills/koryphos" &&
   mkdir -p "$HOME/.claude/skills" &&

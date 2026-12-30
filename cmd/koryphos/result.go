@@ -102,6 +102,8 @@ func missingResponse(task *runs.Task, attempt int) error {
 	switch harness := responseHarness(task, record); {
 	case harness == "opencode":
 		message += ". OpenCode has no completion interface"
+	case harness == "opencode-native":
+		message += ". OpenCode Native has no completion interface"
 	case harness == "antigravity":
 		message += ". For Antigravity, capture the verified answer from its terminal or conversation, then use worker report -file FILE"
 	case attempt == task.Attempt && expectsResponse(task, record):

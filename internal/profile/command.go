@@ -1,6 +1,8 @@
 package profile
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -63,7 +65,7 @@ func (s Settings) validateValues() error {
 		name, value string
 		allowed     []string
 	}{
-		{"harness", s.Harness, []string{"codex", "claude", "opencode", "antigravity"}},
+		{"harness", s.Harness, []string{"codex", "claude", "opencode", "opencode-native", "antigravity"}},
 		{"mode", s.Mode, []string{"interactive", "exec"}},
 		{"speed", s.Speed, []string{"normal", "fast"}},
 		{"effort", s.Effort, codexEfforts},
@@ -84,7 +86,7 @@ func (s Settings) validateValues() error {
 }
 
 func (s Settings) harnessValueError(name, value string) error {
-	if oneOf(s.Harness, "claude", "opencode", "antigravity") {
+	if oneOf(s.Harness, "claude", "opencode", "opencode-native", "antigravity") {
 		switch name {
 		case "account", "native_profile", "speed":
 			return fmt.Errorf("%s %q is Codex-only. Omit %s for %s", name, value, name, s.Harness)
@@ -104,9 +106,9 @@ func (s Settings) harnessValueError(name, value string) error {
 		case "effort":
 			return allowedValue("Claude effort", value, claudeEfforts...)
 		}
-	case "opencode":
-		if oneOf(name, "effort", "sandbox", "model") {
-			return fmt.Errorf("opencode does not support %s %q. Omit %s for opencode", name, value, name)
+	case "opencode", "opencode-native":
+		if name == "sandbox" {
+			return allowedValue(s.Harness+" sandbox", value, "workspace-write", "read-only", "default")
 		}
 	case "antigravity":
 		switch name {
@@ -123,7 +125,7 @@ func (s Settings) validate() error {
 	type field struct{ name, value string }
 	fields := []field{{"account", s.Account}, {"native_profile", s.NativeProfile}, {"speed", s.Speed}, {"mode", s.Mode}}
 	sandbox, effort := field{"sandbox", s.Sandbox}, field{"effort", s.Effort}
-	if s.Harness == "opencode" {
+	if oneOf(s.Harness, "opencode", "opencode-native") {
 		fields = append(fields, effort, sandbox, field{"model", s.Model})
 	} else {
 		fields = append(fields, sandbox, effort)
@@ -141,7 +143,46 @@ func (s Settings) validate() error {
 	if s.Harness == "antigravity" && s.Model == "" {
 		return fmt.Errorf("Antigravity requires an explicit model ID. Select one from agy models")
 	}
+	if oneOf(s.Harness, "opencode", "opencode-native") {
+		if _, _, err := s.opencodeModelRef(); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// opencodeModelRef splits an OpenCode model reference into its provider/model
+// base and the full reference including any #variant. Effort and an embedded
+// variant must agree; effort without a model cannot be expressed.
+func (s Settings) opencodeModelRef() (base, ref string, err error) {
+	if s.Effort != "" && s.Model == "" {
+		return "", "", fmt.Errorf("effort %q requires model for %s. Set model to a provider/model reference or omit effort", s.Effort, s.Harness)
+	}
+	if s.Model == "" {
+		return "", "", nil
+	}
+	base, variant, hasVariant := strings.Cut(s.Model, "#")
+	provider, id, hasSlash := strings.Cut(base, "/")
+	if !hasSlash || provider == "" || id == "" || strings.Contains(id, "/") {
+		return "", "", fmt.Errorf("invalid model %q for %s. Use a provider/model reference, optionally with a #variant suffix", s.Model, s.Harness)
+	}
+	if hasVariant {
+		if variant == "" || strings.ContainsFunc(variant, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '_'
+		}) {
+			return "", "", fmt.Errorf("invalid model variant in %q for %s. Use letters, digits, hyphens or underscores after #", s.Model, s.Harness)
+		}
+		if s.Effort != "" && s.Effort != variant {
+			return "", "", fmt.Errorf("model variant %q in %q does not match effort %q for %s. Set only one of them", variant, s.Model, s.Effort, s.Harness)
+		}
+	}
+	ref = base
+	if s.Effort != "" {
+		ref = base + "#" + s.Effort
+	} else if hasVariant {
+		ref = s.Model
+	}
+	return base, ref, nil
 }
 
 func oneOf(value string, allowed ...string) bool {
@@ -222,8 +263,11 @@ func Command(s Settings, dir, report string, receiver ...string) ([]string, erro
 			}
 			argv = append(argv, "--settings", fmt.Sprintf(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":%s}]}]}}`, command))
 		}
-	case "opencode":
-		argv = append(argv, dir)
+	case "opencode", "opencode-native":
+		argv, err = s.opencodeArgs(argv, dir)
+		if err != nil {
+			return nil, err
+		}
 	case "antigravity":
 		argv = append(argv, "--no-server", "--model", s.Model, "--mode", s.Sandbox,
 			"--settings", `{"agentViewOnStart":false,"toolPermission":"request-review","artifactReviewPolicy":"asks-for-review"}`)
@@ -261,6 +305,100 @@ func (s Settings) codexArgs(argv []string, dir, report string, receiver []string
 		argv = append(argv, "--")
 	}
 	return argv
+}
+
+type opencodePermission struct {
+	Action   string `json:"action"`
+	Resource string `json:"resource"`
+	Effect   string `json:"effect"`
+}
+
+func opencodeSandboxRules(sandbox string) []opencodePermission {
+	allow := []string{"read", "glob", "grep", "webfetch", "websearch"}
+	if sandbox == "workspace-write" {
+		allow = append(allow, "edit", "shell", "skill", "subagent")
+	}
+	rules := []opencodePermission{{Action: "*", Resource: "*", Effect: "deny"}}
+	for _, action := range allow {
+		rules = append(rules, opencodePermission{Action: action, Resource: "*", Effect: "allow"})
+	}
+	if sandbox == "workspace-write" {
+		rules = append(rules, opencodePermission{Action: "external_directory", Resource: "*", Effect: "deny"})
+	}
+	return rules
+}
+
+// opencodeArgs builds the launch for the OpenCode family. Without managed
+// settings the legacy launch is preserved. Managed settings need a private
+// server (--standalone): the shared background service ignores
+// OPENCODE_CONFIG_CONTENT, so only a standalone process loads the per-worker
+// agent, its model/variant, and its permission rules.
+func (s Settings) opencodeArgs(argv []string, dir string) ([]string, error) {
+	managedSandbox := oneOf(s.Sandbox, "read-only", "workspace-write")
+	if s.Model == "" && s.Effort == "" && !managedSandbox {
+		return append(argv, dir), nil
+	}
+	_, ref, err := s.opencodeModelRef()
+	if err != nil {
+		return nil, err
+	}
+	type agent struct {
+		Description string               `json:"description"`
+		Mode        string               `json:"mode"`
+		Model       string               `json:"model,omitempty"`
+		Permissions []opencodePermission `json:"permissions,omitempty"`
+	}
+	type ocConfig struct {
+		Model        string               `json:"model,omitempty"`
+		DefaultAgent string               `json:"default_agent"`
+		Agents       map[string]agent     `json:"agents"`
+		Permissions  []opencodePermission `json:"permissions,omitempty"`
+	}
+	var rules []opencodePermission
+	if managedSandbox {
+		rules = opencodeSandboxRules(s.Sandbox)
+	}
+	stateHome, err := s.opencodeStateHome(dir)
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(ocConfig{
+		Model:        ref,
+		DefaultAgent: "koryphos-worker",
+		Agents: map[string]agent{"koryphos-worker": {
+			Description: "Koryphos worker with the profile's model, effort and sandbox from config, not from instructions",
+			Mode:        "primary",
+			Model:       ref,
+			Permissions: rules,
+		}},
+		Permissions: rules,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return []string{"/usr/bin/env", "OPENCODE_CONFIG_CONTENT=" + string(data), "XDG_STATE_HOME=" + stateHome, argv[0], "--standalone", dir}, nil
+}
+
+// opencodeStateHome returns a per-worker OpenCode state directory. The TUI
+// session variant otherwise comes from the user's stored variant preference
+// for the model, silently overriding the agent's requested variant; a fresh
+// state home makes the agent configuration authoritative and keeps workers
+// from overwriting each other's UI state. Credentials live in the data home
+// and are unaffected.
+func (s Settings) opencodeStateHome(dir string) (string, error) {
+	base := os.Getenv("XDG_STATE_HOME")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("locate state home for %s: %w", s.Harness, err)
+		}
+		base = filepath.Join(home, ".local", "state")
+	} else if !filepath.IsAbs(base) {
+		return "", fmt.Errorf("XDG_STATE_HOME must be absolute")
+	}
+	key := strings.Join([]string{dir, s.Harness, s.Model, s.Effort, s.Sandbox}, "\x00")
+	sum := sha256.Sum256([]byte(key))
+	return filepath.Join(base, "koryphos", "opencode", hex.EncodeToString(sum[:8])), nil
 }
 
 func appendOption(argv []string, option, value string) []string {

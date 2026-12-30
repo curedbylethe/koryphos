@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -207,7 +208,7 @@ func TestFileDiagnosticsUseNamedHarness(t *testing.T) {
 		{"Claude account", "claude", "account = 'unknown'", `account "unknown" is Codex-only. Omit account for claude`, false},
 		{"OpenCode account", "opencode", "account = 'unknown'", `account "unknown" is Codex-only. Omit account for opencode`, false},
 		{"Claude project sandbox", "claude", "sandbox = 'extreme'", `unsupported project sandbox "extreme". Accepted values are default, plan`, true},
-		{"OpenCode effort", "opencode", "effort = 'extreme'", `opencode does not support effort "extreme". Omit effort for opencode`, false},
+		{"OpenCode effort", "opencode", "effort = 'extreme'", `unsupported effort "extreme". Accepted values are none, minimal, low, medium, high, xhigh, max, ultra`, false},
 		{"unspecified harness", "", "effort = 'extreme'", `unsupported effort "extreme". Accepted values are none, minimal, low, medium, high, xhigh, max, ultra`, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -335,31 +336,101 @@ func TestCommandOpenCode(t *testing.T) {
 	}
 }
 
-func TestOpenCodeModelFailsClosed(t *testing.T) {
+func opencodeConfigArg(t *testing.T, argv []string) map[string]any {
+	t.Helper()
+	if len(argv) != 6 || argv[0] != "/usr/bin/env" || !strings.HasPrefix(argv[1], "OPENCODE_CONFIG_CONTENT=") ||
+		!strings.HasPrefix(argv[2], "XDG_STATE_HOME=") || !filepath.IsAbs(strings.TrimPrefix(argv[2], "XDG_STATE_HOME=")) ||
+		argv[4] != "--standalone" {
+		t.Fatalf("managed argv = %q; want env config content, state home, binary, --standalone, dir", argv)
+	}
+	var config map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(argv[1], "OPENCODE_CONFIG_CONTENT=")), &config); err != nil {
+		t.Fatalf("config content is not JSON: %v", err)
+	}
+	return config
+}
+
+func TestCommandOpenCodeManaged(t *testing.T) {
+	dir := t.TempDir()
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	for _, harness := range []string{"opencode", "opencode-native"} {
+		binary := filepath.Join(bin, harness)
+		writeFile(t, binary, "#!/bin/sh\nexit 99\n", 0700)
+
+		got, err := Command(Settings{Harness: harness}, dir, "")
+		if want := []string{binary, dir}; err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s legacy Command = %v, %v; want %v", harness, got, err, want)
+		}
+
+		got, err = Command(Settings{Harness: harness, Model: "provider/model", Effort: "max", Sandbox: "read-only"}, dir, "")
+		if err != nil {
+			t.Fatalf("%s managed Command error = %v", harness, err)
+		}
+		config := opencodeConfigArg(t, got)
+		if got[3] != binary || got[5] != dir {
+			t.Fatalf("%s managed argv = %q", harness, got)
+		}
+		if config["model"] != "provider/model#max" || config["default_agent"] != "koryphos-worker" {
+			t.Fatalf("%s config root = %v", harness, config)
+		}
+		agent := config["agents"].(map[string]any)["koryphos-worker"].(map[string]any)
+		if agent["model"] != "provider/model#max" || agent["mode"] != "primary" {
+			t.Fatalf("%s agent = %v", harness, agent)
+		}
+		rules := agent["permissions"].([]any)
+		first := rules[0].(map[string]any)
+		if first["action"] != "*" || first["effect"] != "deny" {
+			t.Fatalf("%s first permission = %v; want deny-all baseline", harness, first)
+		}
+		var actions []string
+		for _, rule := range rules {
+			actions = append(actions, rule.(map[string]any)["action"].(string))
+		}
+		if slices.Contains(actions, "edit") || slices.Contains(actions, "shell") {
+			t.Fatalf("%s read-only permissions allow writes: %v", harness, actions)
+		}
+		if config["permissions"] == nil {
+			t.Fatalf("%s config has no top-level permissions", harness)
+		}
+	}
+
+	// An embedded #variant alone selects the effort; effort must not fight it.
+	got, err := Command(Settings{Harness: "opencode", Model: "provider/model#high"}, dir, "")
+	if err != nil {
+		t.Fatalf("#variant Command error = %v", err)
+	}
+	agent := opencodeConfigArg(t, got)["agents"].(map[string]any)["koryphos-worker"].(map[string]any)
+	if agent["model"] != "provider/model#high" || agent["permissions"] != nil {
+		t.Fatalf("#variant agent = %v", agent)
+	}
+}
+
+func TestOpenCodeSettingsFailClosed(t *testing.T) {
 	dir, _, project := testConfig(t)
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
-	marker := filepath.Join(bin, "help-probe")
-	t.Setenv("TEST_OPENCODE_PROBE_MARKER", marker)
-	writeFile(t, filepath.Join(bin, "opencode"), `#!/bin/sh
-[ "$#" = 1 ] && [ "$1" = --help ] || exit 99
-printf '%s\n' "$PWD" > "$TEST_OPENCODE_PROBE_MARKER"
-if [ "$PWD" = / ]; then
-    printf '%s\n' 'Options:' '  -m, --model  model to use'
-else
-    printf '%s\n' 'Options:' '  --session  session ID'
-fi
-`, 0700)
-	withModel := Settings{Harness: "opencode", Model: "provider/model"}
-	if got, err := Command(withModel, dir, ""); got != nil || err == nil || !strings.Contains(err.Error(), "model") {
-		t.Errorf("Command = %v, %v; want a model error", got, err)
+	for _, harness := range []string{"opencode", "opencode-native"} {
+		writeFile(t, filepath.Join(bin, harness), "#!/bin/sh\nexit 99\n", 0700)
+		for _, tt := range []struct {
+			settings Settings
+			want     string
+		}{
+			{Settings{Harness: harness, Effort: "low"}, "requires model"},
+			{Settings{Harness: harness, Model: "provider/model#low", Effort: "high"}, "does not match effort"},
+			{Settings{Harness: harness, Model: "modelonly"}, "provider/model"},
+			{Settings{Harness: harness, Model: "provider/"}, "provider/model"},
+			{Settings{Harness: harness, Sandbox: "plan"}, "sandbox"},
+			{Settings{Harness: harness, Sandbox: "acceptEdits"}, "sandbox"},
+		} {
+			if got, err := Command(tt.settings, dir, ""); got != nil || err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("Command(%+v) = %v, %v; want %q", tt.settings, got, err, tt.want)
+			}
+		}
 	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Errorf("help probe marker should be absent, stat error = %v", err)
-	}
-	writeFile(t, project, "[profiles.default]\nharness = 'opencode'\nmodel = 'provider/model'\n", 0600)
-	if _, err := Resolve(dir, "", Settings{}, Settings{}); err == nil || !strings.Contains(err.Error(), "model") {
-		t.Errorf("Resolve error = %v; want a model error", err)
+	writeFile(t, project, "[profiles.default]\nharness = 'opencode'\neffort = 'low'\n", 0600)
+	if _, err := Resolve(dir, "", Settings{}, Settings{}); err == nil || !strings.Contains(err.Error(), "requires model") {
+		t.Errorf("Resolve error = %v; want effort-requires-model error", err)
 	}
 }
 

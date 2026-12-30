@@ -459,6 +459,7 @@ func TestHarnessIdentityAndStatusApp(t *testing.T) {
 	}{
 		{"Claude Code", "claude", "claude-code", "idle", "idle", "1"},
 		{"OpenCode", "opencode", "opencode", "idle", "idle", "1"},
+		{"OpenCode Native", "opencode-native", "opencode", "idle", "idle", "1"},
 		{"Antigravity", "antigravity", "antigravity", "idle", "idle", "1"},
 		{"Codex", "codex", "codex", "idle", "idle", "1"},
 		{"Codex inside Claude", "claude", "codex", "starting", "", ""},
@@ -469,13 +470,13 @@ func TestHarnessIdentityAndStatusApp(t *testing.T) {
 			start := startStep(dir, "tab", "ready", 0, argv)
 			for i, arg := range start.Args {
 				if arg == "codex" {
-					start.Args[i] = tc.harness
+					start.Args[i] = cmuxHarness(tc.harness)
 				}
 			}
-			useFake(t, start, show(true, "running", ""), list(strings.Replace(listRow("working"), "codex", tc.harness, 1)),
+			useFake(t, start, show(true, "running", ""), list(strings.Replace(listRow("working"), "codex", cmuxHarness(tc.harness), 1)),
 				status(fmt.Sprintf(`[{"app":%q,"id":"","kind":null,"state":"idle","status":"idle","updated_seq":"1"}]`, tc.app)))
 			got, err := Start(name, pane, "tab", dir, tc.harness, argv)
-			if err != nil || got.Status != "starting" {
+			if err != nil || got.Status != "starting" || got.Harness != tc.harness {
 				t.Fatalf("Start = %+v, %v", got, err)
 			}
 			got, err = Inspect(got, true)

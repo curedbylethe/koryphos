@@ -123,9 +123,41 @@ func TestClaudeAndOpenCodeProfileChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertChecks(t, result, []string{"ok", "unverified", "unverified", "unverified", "unverified"})
-	if result.Inherited == nil || len(result.Inherited) != 0 {
-		t.Fatalf("unexpected inheritance: %+v", result.Inherited)
+	if want := []string{"model", "effort", "sandbox"}; !reflect.DeepEqual(result.Inherited, want) {
+		t.Fatalf("inherited = %v; want %v", result.Inherited, want)
 	}
+}
+
+func TestOpenCodeProfileChecks(t *testing.T) {
+	root, _, project := testConfig(t)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	writeFile(t, filepath.Join(bin, "opencode-native"), `#!/bin/sh
+case "$1" in
+auth) printf 'OpenCode Default  api-key\n' ;;
+models) printf 'provider/model\nother/model\n' ;;
+*) exit 99 ;;
+esac
+`, 0700)
+	writeFile(t, project, "[profiles.default]\nharness = 'opencode-native'\nmodel = 'provider/model'\neffort = 'max'\nsandbox = 'read-only'\n", 0600)
+	result, err := CheckProfile(context.Background(), root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertChecks(t, result, []string{"ok", "ok", "ok", "unverified", "unverified"})
+	if len(result.Inherited) != 0 {
+		t.Fatalf("inherited = %v; want none", result.Inherited)
+	}
+	if !strings.Contains(result.Checks[3].Detail, "validates variant") {
+		t.Fatalf("effort detail = %q; want launch-validation wording", result.Checks[3].Detail)
+	}
+
+	writeFile(t, project, "[profiles.default]\nharness = 'opencode-native'\nmodel = 'provider/absent'\neffort = 'max'\n", 0600)
+	result, err = CheckProfile(context.Background(), root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertChecks(t, result, []string{"ok", "ok", "failed", "unverified", "unverified"})
 }
 
 func TestProfileCheckMissingExecutable(t *testing.T) {

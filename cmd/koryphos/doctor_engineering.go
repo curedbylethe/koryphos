@@ -303,9 +303,12 @@ func engineeringMCPTransport(entry map[string]any, agent string) bool {
 	command, _ := entry["command"].(string)
 	_, hasCommand := entry["command"]
 	_, hasURL := entry["url"]
+	argsValue, hasArgs := entry["args"]
+	args, _ := argsValue.([]any)
 	transport, typed := entry["type"]
-	local := !hasURL && strings.TrimSpace(command) != "" && !strings.ContainsRune(command, 0)
-	remote := !hasCommand && engineeringMCPURL(entry["url"])
+	local := !hasURL && strings.TrimSpace(command) != "" && !strings.ContainsRune(command, 0) &&
+		(!hasArgs || engineeringMCPArgs(args))
+	remote := !hasCommand && !hasArgs && engineeringMCPURL(entry["url"])
 	switch agent {
 	case "codex":
 		return !typed && (local || remote)
@@ -317,20 +320,28 @@ func engineeringMCPTransport(entry map[string]any, agent string) bool {
 		if transport == "remote" {
 			return remote
 		}
-		args, _ := entry["command"].([]any)
-		if transport != "local" || hasURL || len(args) == 0 {
+		words, _ := entry["command"].([]any)
+		if transport != "local" || hasURL || hasArgs || len(words) == 0 {
 			return false
 		}
-		for i, arg := range args {
-			word, ok := arg.(string)
-			if !ok || strings.ContainsRune(word, 0) || (i == 0 && strings.TrimSpace(word) == "") {
-				return false
-			}
-		}
-		return true
+		first, _ := words[0].(string)
+		return strings.TrimSpace(first) != "" && engineeringMCPArgs(words)
 	default:
 		return false
 	}
+}
+
+func engineeringMCPArgs(args []any) bool {
+	if args == nil {
+		return false
+	}
+	for _, arg := range args {
+		word, ok := arg.(string)
+		if !ok || strings.ContainsRune(word, 0) {
+			return false
+		}
+	}
+	return true
 }
 
 func engineeringMCPURL(value any) bool {

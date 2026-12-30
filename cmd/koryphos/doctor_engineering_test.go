@@ -80,6 +80,7 @@ func TestDoctorEngineeringExistingReadOnly(t *testing.T) {
 base_url = "http://127.0.0.1:9999/v1"
 [mcp_servers.projectmem]
 command = "tokless"
+args = []
 [mcp_servers.codegraph]
 command = "codegraph"
 [mcp_servers.context_mode]
@@ -89,7 +90,7 @@ command = "context-mode"
 		"selected-codex/AGENTS.md":      "<!-- engentic:managed-rules:start -->\ninternal fixture\n<!-- engentic:managed-rules:end -->\n## Principles\n\nBehavioral guidelines.\n\n### 1. Think Before Coding\n\n## Build Discipline (ponytail)\n## Response Style (caveman)\n",
 		"selected-codex/auth.json":      `{"secret":"private-fixture-value"}`,
 		"selected-claude/settings.json": `{"hooks":{"PreToolUse":[{"hooks":[{"command":"rtk hook"}]}]}}`,
-		"selected-claude/.claude.json":  `{"mcpServers":{"projectmem":{"command":"pjm"},"codegraph":{"command":"codegraph","enabled":false}}}`,
+		"selected-claude/.claude.json":  `{"mcpServers":{"projectmem":{"command":"pjm","args":[]},"codegraph":{"command":"codegraph","enabled":false}}}`,
 		"selected-v2/opencode2.jsonc": `{
 			// The URL is quoted data, and the final commas are JSONC syntax.
 			"$schema":"https://example.invalid/config.json",
@@ -97,7 +98,7 @@ command = "context-mode"
 			"mcp":{"servers":{"codegraph":{"type":"local","command":["codegraph"]}}},
 		}`,
 		"selected-v2/plugins/tokless-rtk-v2.ts": "TOKLESS_BIN; rtk-rewrite",
-		".gemini/config/mcp_config.json":        `{"mcpServers":{"context-mode":{"command":"context-mode"}}}`,
+		".gemini/config/mcp_config.json":        `{"mcpServers":{"context-mode":{"command":"context-mode","args":["--stdio",""]}}}`,
 		".gemini/config/hooks.json":             `{"rtk":{"PreToolUse":[{"hooks":[{"command":"tokless rtk-hook agy"}]}]}}`,
 		".config/koryphos/config.toml": `[accounts]
 other = "private-fixture-value"
@@ -149,6 +150,14 @@ func TestDoctorEngineeringUnverifiedEvidence(t *testing.T) {
 		{"missing transport", ".codex/config.toml", "[mcp_servers.codegraph]\nenabled = true\n", "codex", "codegraph"},
 		{"wrong transport", ".claude.json", `{"mcpServers":{"projectmem":{"type":"http","command":"pjm"}}}`, "claude", "projectmem"},
 		{"unknown transport", ".config/opencode/opencode.jsonc", `{"mcp":{"context_mode":{"type":"local","command":"context-mode"}}}`, "opencode", "context-mode"},
+		{"numeric Claude arg", ".claude.json", `{"mcpServers":{"projectmem":{"command":"pjm","args":[42]}}}`, "claude", "projectmem"},
+		{"numeric Codex arg", ".codex/config.toml", "[mcp_servers.projectmem]\ncommand = \"pjm\"\nargs = [42]\n", "codex", "projectmem"},
+		{"NUL Antigravity arg", ".gemini/config/mcp_config.json", `{"mcpServers":{"projectmem":{"command":"pjm","args":["a\u0000b"]}}}`, "antigravity", "projectmem"},
+		{"null args", ".claude.json", `{"mcpServers":{"projectmem":{"command":"pjm","args":null}}}`, "claude", "projectmem"},
+		{"scalar args", ".claude.json", `{"mcpServers":{"projectmem":{"command":"pjm","args":"--stdio"}}}`, "claude", "projectmem"},
+		{"remote with local args", ".claude.json", `{"mcpServers":{"projectmem":{"type":"http","url":"https://example.invalid/mcp","args":[]}}}`, "claude", "projectmem"},
+		{"OpenCode second argument source", ".config/opencode/opencode.jsonc", `{"mcp":{"projectmem":{"type":"local","command":["pjm"],"args":["--stdio"]}}}`, "opencode", "projectmem"},
+		{"null OpenCode command element", ".config/opencode/opencode.jsonc", `{"mcp":{"projectmem":{"type":"local","command":["pjm",null]}}}`, "opencode", "projectmem"},
 		{"unrelated principles", ".codex/AGENTS.md", "## Principles\nPersonal guidance\n## Other\n### 1. Think Before Coding\n", "codex", "principles"},
 		{"reversed markers", ".codex/AGENTS.md", "<!-- engentic:managed-rules:end -->\n<!-- engentic:managed-rules:start -->\n", "codex", "engentic"},
 		{"empty markers", ".codex/AGENTS.md", "<!-- engentic:managed-rules:start -->\n \n<!-- engentic:managed-rules:end -->\n", "codex", "engentic"},

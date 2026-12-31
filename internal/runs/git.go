@@ -137,3 +137,29 @@ func git(dir string, args ...string) (string, error) {
 	}
 	return strings.TrimSuffix(string(output), "\n"), nil
 }
+
+func worktreeDirty(dir string) (bool, int, error) {
+	status, err := git(dir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
+	if err != nil {
+		return false, 0, err
+	}
+	count := 0
+	for status != "" {
+		var entry string
+		var ok bool
+		entry, status, ok = strings.Cut(status, "\x00")
+		if !ok || len(entry) < 4 || entry[2] != ' ' {
+			return false, 0, fmt.Errorf("invalid Git status entry in %q", dir)
+		}
+		count++
+		if strings.ContainsAny(entry[:2], "RC") {
+			var source string
+			source, status, ok = strings.Cut(status, "\x00")
+			if !ok || source == "" {
+				return false, 0, fmt.Errorf("missing Git status rename source in %q", dir)
+			}
+			count++
+		}
+	}
+	return count != 0, count, nil
+}

@@ -9,19 +9,29 @@ import (
 // AttemptEvidence lives in the same snapshot as the attempt's brief and response.
 // Its zero value is also valid for attempts written by older versions.
 type AttemptEvidence struct {
-	Producer         AttemptProducer     `json:"producer,omitzero"`
-	ReservedRevision string              `json:"reserved_revision,omitempty"`
-	Timing           AttemptTiming       `json:"timing,omitzero"`
-	Outcome          AttemptOutcome      `json:"outcome,omitzero"`
-	Blockers         AttemptBlockers     `json:"blockers,omitzero"`
-	ReportSource     string              `json:"report_source,omitempty"`
-	Artifacts        []ArtifactReference `json:"artifacts,omitempty"`
+	CandidateID       string              `json:"candidate_id,omitempty"`
+	ReportedRevision  string              `json:"reported_revision,omitempty"`
+	ReviewScope       string              `json:"review_scope,omitempty"`
+	TargetCandidate   string              `json:"target_candidate,omitempty"`
+	Cause             string              `json:"cause,omitempty"`
+	Because           string              `json:"because,omitempty"`
+	OperationID       string              `json:"operation_id,omitempty"`
+	SubmissionRefused bool                `json:"submission_refused,omitempty"`
+	Producer          AttemptProducer     `json:"producer,omitzero"`
+	ReservedRevision  string              `json:"reserved_revision,omitempty"`
+	Timing            AttemptTiming       `json:"timing,omitzero"`
+	Outcome           AttemptOutcome      `json:"outcome,omitzero"`
+	Blockers          AttemptBlockers     `json:"blockers,omitzero"`
+	ReportSource      string              `json:"report_source,omitempty"`
+	Artifacts         []ArtifactReference `json:"artifacts,omitempty"`
 }
 
 type AttemptProducer struct {
-	Kind    string `json:"kind,omitempty"`
-	Profile string `json:"profile,omitempty"`
-	Harness string `json:"harness,omitempty"`
+	Category    string `json:"category,omitempty"`
+	RouteSource string `json:"route_source,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+	Profile     string `json:"profile,omitempty"`
+	Harness     string `json:"harness,omitempty"`
 }
 
 // These are first recorded observations in UTC. Zero denotes a missing observation.

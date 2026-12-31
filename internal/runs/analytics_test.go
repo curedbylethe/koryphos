@@ -127,7 +127,7 @@ func TestAnalyticsCoverageAndLineage(t *testing.T) {
 	if a.Utilization.OutsideWindow != 1 || a.Utilization.ObservedFraction != nil {
 		t.Errorf("out-of-window utilization = %+v", a.Utilization)
 	}
-	if a.FirstPass != "unavailable" || a.DependencyWait != "unavailable" ||
+	if a.FirstPass.Status != "unavailable" || a.FirstPass.Rate != nil || a.DependencyWait != "unavailable" ||
 		a.Usage != (analyticsUsage{"unavailable", "unavailable", "unavailable"}) {
 		t.Errorf("unavailable evidence = %+v", a)
 	}

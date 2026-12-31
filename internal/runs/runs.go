@@ -14,13 +14,14 @@ import (
 
 // Run is a snapshot of a run ledger. Mutate persistent runs inside Update.
 type Run struct {
-	ID        string           `json:"id"`
-	Repo      string           `json:"repo"`
-	Limit     int              `json:"limit"`
-	Tasks     map[string]*Task `json:"tasks"`
-	CreatedAt time.Time        `json:"created_at"`
-	UpdatedAt time.Time        `json:"updated_at"`
-	EventFeed *EventFeed       `json:"event_feed,omitempty"`
+	ID          string           `json:"id"`
+	Repo        string           `json:"repo"`
+	Limit       int              `json:"limit"`
+	Tasks       map[string]*Task `json:"tasks"`
+	CreatedAt   time.Time        `json:"created_at"`
+	UpdatedAt   time.Time        `json:"updated_at"`
+	EventFeed   *EventFeed       `json:"event_feed,omitempty"`
+	Attribution *RunAttribution  `json:"attribution,omitempty"`
 
 	RouteDecisions []RouteDecision `json:"route_decisions,omitempty"`
 
@@ -29,29 +30,34 @@ type Run struct {
 
 // Task records a worktree reservation, its dispatch state and review evidence.
 type Task struct {
-	ID          string          `json:"id"`
-	Objective   string          `json:"objective"`
-	Reviews     string          `json:"reviews,omitempty"`
-	ExtraRounds []ExtraRound    `json:"extra_rounds,omitempty"`
-	Tree        string          `json:"tree"`
-	Branch      string          `json:"branch"`
-	Start       string          `json:"start"`
-	Brief       string          `json:"brief"`
-	State       string          `json:"state"`
-	Blocker     string          `json:"blocker"`
-	Report      string          `json:"report"`
-	Reviewed    string          `json:"reviewed"`
-	Deps        []string        `json:"deps"`
-	Attempt     int             `json:"attempt"`
-	Config      json.RawMessage `json:"config,omitempty"`
-	Access      string          `json:"access,omitempty"`
-	Replaces    string          `json:"replaces,omitempty"`
-	Handoff     *Handoff        `json:"handoff,omitempty"`
-	Terminal    json.RawMessage `json:"terminal,omitempty"`
-	CreatedAt   time.Time       `json:"created_at"`
-	UpdatedAt   time.Time       `json:"updated_at"`
-	StaleFrom   string          `json:"stale_from,omitempty"`
-	StaleReason string          `json:"stale_reason,omitempty"`
+	CandidateID      string          `json:"candidate_id,omitempty"`
+	ReportedRevision string          `json:"reported_revision,omitempty"`
+	Cause            string          `json:"cause,omitempty"`
+	Because          string          `json:"because,omitempty"`
+	NonReview        bool            `json:"non_review,omitempty"`
+	ID               string          `json:"id"`
+	Objective        string          `json:"objective"`
+	Reviews          string          `json:"reviews,omitempty"`
+	ExtraRounds      []ExtraRound    `json:"extra_rounds,omitempty"`
+	Tree             string          `json:"tree"`
+	Branch           string          `json:"branch"`
+	Start            string          `json:"start"`
+	Brief            string          `json:"brief"`
+	State            string          `json:"state"`
+	Blocker          string          `json:"blocker"`
+	Report           string          `json:"report"`
+	Reviewed         string          `json:"reviewed"`
+	Deps             []string        `json:"deps"`
+	Attempt          int             `json:"attempt"`
+	Config           json.RawMessage `json:"config,omitempty"`
+	Access           string          `json:"access,omitempty"`
+	Replaces         string          `json:"replaces,omitempty"`
+	Handoff          *Handoff        `json:"handoff,omitempty"`
+	Terminal         json.RawMessage `json:"terminal,omitempty"`
+	CreatedAt        time.Time       `json:"created_at"`
+	UpdatedAt        time.Time       `json:"updated_at"`
+	StaleFrom        string          `json:"stale_from,omitempty"`
+	StaleReason      string          `json:"stale_reason,omitempty"`
 
 	TreeIdentity worktreeIdentity `json:"tree_identity,omitzero"`
 
@@ -81,6 +87,8 @@ type Reservation struct {
 	Reviews         string
 	OverBudget      string
 	Route           *RouteAdmission
+	Attribution     AttemptAttribution
+	NonReview       bool
 }
 
 // Reserve claims a worktree and publishes the task under the state lock.
@@ -128,8 +136,16 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 	if err != nil {
 		return err
 	}
-	task := &Task{ID: id, Objective: objective, Reviews: request.Reviews, Attempt: 1}
-	if err := r.reserveReviewRound(task, request.OverBudget); err != nil {
+	task := &Task{ID: id, Objective: objective, Reviews: request.Reviews, Attempt: 1,
+		Cause: request.Attribution.Cause, Because: request.Attribution.Because, NonReview: request.NonReview}
+	if task.NonReview && task.Reviews != "" {
+		return errors.New("-non-review cannot be combined with -reviews")
+	}
+	scope, target, err := r.reviewTarget(task, request.Attribution, AttemptEvidence{})
+	if err != nil {
+		return err
+	}
+	if err := r.reserveReviewRound(task, request.OverBudget, scope, target); err != nil {
 		return err
 	}
 	if reconciliation != nil {
@@ -185,6 +201,7 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 		Producer:         request.Producer,
 		Timing:           AttemptTiming{ReservedAt: now},
 		ReservedRevision: actual.head,
+		ReviewScope:      scope, TargetCandidate: target, Cause: task.Cause, Because: task.Because,
 	}})
 	if request.Route != nil {
 		if err := r.claimRoute(task, request.Route); err != nil {
@@ -201,6 +218,14 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 	}
 	task.Brief = path
 	r.Tasks[id] = task
+	r.reserveReviewerLaunch(task)
+	switch {
+	case task.Cause == "infra_retry" && task.Replaces != "":
+		r.RecordInfraRetry(task, "replacement", task.Because)
+	case request.Route != nil && (request.Route.Record.Cause == string(StartupFailure) ||
+		request.Route.Record.Cause == string(RateLimitReached) || request.Route.Record.Cause == string(HarnessUnavailable)):
+		r.RecordInfraRetry(task, "route_retry", request.Route.Record.EvidenceRef)
+	}
 	return nil
 }
 
@@ -275,22 +300,11 @@ func (r *Run) Retire(id, reason string) error {
 
 // Review records the explicitly supplied full HEAD of a reported task.
 func (r *Run) Review(id, revision string) error {
-	if err := checkName(id); err != nil {
-		return err
-	}
-	task := r.Tasks[id]
-	if task == nil {
-		return fmt.Errorf("unknown task %q", id)
-	}
-	if task.Command != nil {
-		return fmt.Errorf("use command accept for task %q", id)
-	}
-	if task.State != "reported" || strings.TrimSpace(task.Report) == "" {
-		return fmt.Errorf("task %q requires a reported state and report content", id)
-	}
-	if revision == "" {
-		return fmt.Errorf("task %q requires an explicit reviewed revision", id)
-	}
+	return r.RecordDisposition(id, DispositionRequest{Revision: revision})
+}
+
+func (r *Run) acceptReview(task *Task, revision string) error {
+	id := task.ID
 	evidence := newEvidence(r)
 	actual, err := evidence.taskCheckout(task)
 	if err != nil {
@@ -429,33 +443,45 @@ func (e *gitEvidence) checkReview(id string) error {
 }
 
 // FollowUp reserves the next attempt inside UpdateWithStateLock.
-func (r *Run) FollowUp(task *Task, brief, overBudget string) error {
+func (r *Run) FollowUp(task *Task, brief, overBudget string, attribution ...AttemptAttribution) error {
 	if task.Command != nil {
 		return fmt.Errorf("command task %q has only one attempt", task.ID)
 	}
-	if err := r.reserveReviewRound(task, overBudget); err != nil {
+	var options AttemptAttribution
+	if len(attribution) != 0 {
+		options = attribution[0]
+	}
+	r.ObserveReviewerLaunch(task, false)
+	previous := task.Attempts[task.Attempt]
+	scope, target, err := r.reviewTarget(task, options, previous.Evidence)
+	if err != nil {
+		return err
+	}
+	if err := r.reserveReviewRound(task, overBudget, scope, target); err != nil {
 		return err
 	}
 	path, err := writeBrief(r.dir, task.ID, brief)
 	if err != nil {
 		return err
 	}
-	previous := task.Attempts[task.Attempt]
 	previous.Brief = task.Brief
 	task.SaveAttempt(task.Attempt, previous)
 	task.Brief = path
 	task.Attempt++
+	task.Cause, task.Because = options.Cause, options.Because
 	if task.Route != nil {
 		route := *task.Route
 		route.ReservedBriefDigest = BriefContentDigest([]byte(brief))
 		task.Route = &route
 	}
 	task.SaveAttempt(task.Attempt, AttemptRecord{Evidence: AttemptEvidence{
-		Producer: previous.Evidence.Producer,
-		Timing:   AttemptTiming{ReservedAt: time.Now().UTC()},
+		Producer:    previous.Evidence.Producer,
+		ReviewScope: scope, TargetCandidate: target, Cause: options.Cause, Because: options.Because,
+		Timing: AttemptTiming{ReservedAt: time.Now().UTC()},
 	}})
 	if task.Reviews != "" {
 		task.Report = ""
 	}
+	r.reserveReviewerLaunch(task)
 	return nil
 }

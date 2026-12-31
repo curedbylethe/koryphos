@@ -43,7 +43,7 @@ func TestResultInterruptedDispatchAndApproval(t *testing.T) {
 	checkWorkerResult(t, f.terminal, attentionExit, "task", "unconfirmed",
 		"worker", "start", "run", "task", "-brief", f.brief, "-profile", "evidence")
 	interrupted := exportResult(t)
-	if interrupted.Producer != (runs.AttemptProducer{Kind: "worker", Profile: "evidence", Harness: "codex"}) ||
+	if interrupted.Producer != (runs.AttemptProducer{Kind: "worker", Profile: "evidence", Harness: "codex", RouteSource: "explicit_profile"}) ||
 		interrupted.Timing.ReservedAt.IsZero() || interrupted.Timing.DispatchAt.IsZero() ||
 		!interrupted.Timing.Delivered.At.IsZero() || !interrupted.Timing.Completion.At.IsZero() ||
 		interrupted.Outcome.State != "uncertain" || interrupted.Blockers.Message == "" ||

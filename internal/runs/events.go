@@ -174,7 +174,7 @@ func (r *Run) appendTaskEvents(events []Event, old Task, task *Task) []Event {
 		if item.Condition == "blocked" && (oldItem.Condition != item.Condition || oldItem.Dialog != item.Dialog) {
 			add("blocked", "terminal")
 		}
-		if (oldItem.Condition == "blocked" || oldItem.Condition == "uncertain") && task.State == "active" {
+		if old.Attempt == task.Attempt && (oldItem.Condition == "blocked" || oldItem.Condition == "uncertain") && task.State == "active" {
 			add("unblocked", "ledger")
 		}
 		if (item.Condition == "uncertain" || item.Condition == "worker_failed") && oldItem.Condition != item.Condition {
@@ -215,7 +215,7 @@ func (r *Run) appendTaskEvents(events []Event, old Task, task *Task) []Event {
 		if oldState != "retired" && task.State == "retired" {
 			add("retired", "ledger")
 		}
-		if (item.Condition == "ready_to_send" || item.Condition == "ready_to_report") &&
+		if (item.Condition == "ready_to_send" || (item.Condition == "ready_to_report" && !replayed)) &&
 			(old.Attempt != task.Attempt || oldItem.Condition != item.Condition) &&
 			!slices.ContainsFunc(events[start:], func(event Event) bool {
 				return event.Attempt == item.Attempt && event.Condition == item.Condition

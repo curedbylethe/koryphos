@@ -44,6 +44,9 @@ type cli string
 // ErrExecutable marks an invalid cmux configuration or an unusable binary.
 var ErrExecutable = errors.New("cmux executable unavailable")
 
+// ErrProtocol marks a response that is incompatible with the cmux JSON protocol.
+var ErrProtocol = errors.New("incompatible cmux response")
+
 func nightly() (cli, error) {
 	path := os.Getenv("CMUX_TUI_CLI")
 	if path == "" {
@@ -406,7 +409,7 @@ func (c cli) inspectContext(ctx context.Context, t Terminal, pending bool) (Term
 		return t, fmt.Errorf("%w: no exact agent identity for cmux terminal %q", ErrIdentity, t.ID)
 	}
 	if record.Running == nil {
-		return t, fmt.Errorf("cmux show record has no running state for %q", t.ID)
+		return t, fmt.Errorf("%w: cmux show record has no running state for %q", ErrProtocol, t.ID)
 	}
 	t.Exit = record.ExitStatus
 	// A newly launched worker can exist before cmux registers its agent row.
@@ -532,7 +535,7 @@ func (c cli) readJSONContext(ctx context.Context, dst any, args ...string) error
 		return fmt.Errorf("cmux %s: %w", strings.Join(args, " "), err)
 	}
 	if err := json.Unmarshal(out, dst); err != nil {
-		return fmt.Errorf("decode cmux %s: %w", strings.Join(args, " "), err)
+		return fmt.Errorf("%w: decode cmux %s: %w", ErrProtocol, strings.Join(args, " "), err)
 	}
 	return nil
 }

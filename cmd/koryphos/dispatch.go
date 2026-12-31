@@ -313,18 +313,40 @@ func sameJSON(a, b json.RawMessage) bool {
 }
 
 func withObservation(task *runs.Task, record terminalRecord, observed transport.Terminal, err error) terminalRecord {
+	next, _ := observeSample(task, record, observed, err)
+	return next
+}
+
+// observeSample rejects observations older than the last verified root status.
+func observeSample(task *runs.Task, record terminalRecord, observed transport.Terminal, err error) (terminalRecord, bool) {
 	switch {
 	case record.Status == "exited":
 		// A later lookup cannot undo an exit verified for this identity.
-		return record
+		return record, true
 	case err != nil:
 		record.Status = "unknown"
-		return record
+		return record, true
+	}
+	last, lastErr := strconv.ParseUint(record.Sequence, 10, 64)
+	sequence, seqErr := strconv.ParseUint(observed.Sequence, 10, 64)
+	if lastErr == nil && seqErr == nil && sequence < last {
+		// Worker wait still needs to flag an unverifiable submission when
+		// cmux regresses below its baseline before the turn starts.
+		baseline, baselineErr := strconv.ParseUint(record.BaselineSequence, 10, 64)
+		if record.Dispatch == submitted && record.Turn == notStarted && baselineErr == nil && sequence < baseline {
+			record.Turn = ""
+		}
+		return record, false
 	}
 	previous := record
 	record.Terminal = observed
 	observeTurn(&record, previous, task.Attempts[task.Attempt].Response != nil)
-	return record
+	// Evaluate the sample on its own evidence, but retain the high-water
+	// sequence when cmux omits its root status.
+	if seqErr != nil && lastErr == nil {
+		record.Sequence = previous.Sequence
+	}
+	return record, true
 }
 
 func turnOver(turn string) bool {
@@ -405,7 +427,11 @@ func recordObservation(runID string, previous *runs.Task, record terminalRecord,
 	if record.Status == "exited" {
 		observationErr = nil
 	}
-	return saveObservation(runID, previous, withObservation(previous, record, observed, observationErr), observationErr, resultReason)
+	next, accepted := observeSample(previous, record, observed, observationErr)
+	if !accepted {
+		return previous, nil
+	}
+	return saveObservation(runID, previous, next, observationErr, resultReason)
 }
 
 func saveObservation(runID string, previous *runs.Task, record terminalRecord, observationErr error, resultReason string) (*runs.Task, error) {
@@ -427,14 +453,6 @@ func saveTerminalObservation(task *runs.Task, record terminalRecord, observation
 	applyObservation(task, &record, observationErr)
 	if resultReason != "" {
 		task.Blocker = resultReason
-	}
-	// Preserve the last verified sequence when cmux omits its root status.
-	// Carry it forward after evaluating the sample's own evidence.
-	if _, err := strconv.ParseUint(record.Sequence, 10, 64); err != nil {
-		prior, _ := recordedTerminal(task)
-		if _, err := strconv.ParseUint(prior.Sequence, 10, 64); err == nil {
-			record.Sequence = prior.Sequence
-		}
 	}
 	previous := task.Terminal
 	if err := storeTerminal(task, record); err != nil {
@@ -648,7 +666,7 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 		}
 
 		if inspectErr == nil || failures >= 3 || identityFailed {
-			next := withObservation(task, record, observed, inspectErr)
+			next, accepted := observeSample(task, record, observed, inspectErr)
 			state, reason := observationOutcome(next, inspectErr)
 			if needsAttention(state, next) || (brief == nil && next.Dispatch == submitted && next.Turn == finished) {
 				saved, err := saveObservation(runID, task, next, inspectErr, reason)
@@ -657,12 +675,12 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 				}
 				return observedResult(saved, err)
 			}
-			if brief != nil && next.Status == "idle" && c.terminal.now().Before(deadline) {
+			if brief != nil && accepted && next.Status == "idle" && c.terminal.now().Before(deadline) {
 				if err := runs.ReconcileForDispatch(runID, task.ID); err != nil {
 					return nil, err
 				}
 				if c.terminal.now().Before(deadline) {
-					saved, err := c.submit(runID, task, record, observed, *brief, deadline)
+					saved, err := c.submit(runID, task, record, next.Terminal, *brief, deadline)
 					if errors.Is(err, errObservationConflict) {
 						continue
 					}

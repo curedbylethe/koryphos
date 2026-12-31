@@ -1,6 +1,7 @@
 package runs
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +19,9 @@ import (
 const ledgerName = "run.json"
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
-var errUnchangedTask = errors.New("task unchanged")
+
+// ErrUnchanged returns the current snapshot without a ledger write.
+var ErrUnchanged = errors.New("run unchanged")
 
 func checkName(name string) error {
 	if !validName.MatchString(name) {
@@ -86,7 +89,7 @@ func Create(id, repo string, limit int) (*Run, error) {
 		return nil, fmt.Errorf("run %q already exists", id)
 	}
 	now := time.Now().UTC()
-	r := &Run{ID: id, Repo: common, Limit: limit, Tasks: make(map[string]*Task), CreatedAt: now, UpdatedAt: now, dir: dir}
+	r := &Run{ID: id, Repo: common, Limit: limit, Tasks: make(map[string]*Task), EventFeed: newEventFeed(), CreatedAt: now, UpdatedAt: now, dir: dir}
 	if err := writeRun(dir, r, os.Rename); err != nil {
 		return nil, err
 	}
@@ -124,7 +127,7 @@ func UpdateTask(runID, taskID string, change func(*Task) error) (*Task, error) {
 			return err
 		}
 		if reflect.DeepEqual(before, *task) {
-			return errUnchangedTask
+			return ErrUnchanged
 		}
 		return nil
 	})
@@ -160,13 +163,38 @@ func update(id string, change func(*Run) error, rename func(string, string) erro
 }
 
 func updateDir(id, dir string, change func(*Run) error, rename func(string, string) error) (*Run, error) {
+	return updateDirContext(context.Background(), id, dir, 0, change, rename)
+}
+
+// UpdateContext is for cancellable, side-effect-free observation callbacks.
+// A positive lockWait caps one lock attempt; ctx governs the full observation.
+func UpdateContext(ctx context.Context, id string, lockWait time.Duration, change func(*Run) error) (*Run, error) {
+	dir, err := Dir(id)
+	if err != nil {
+		return nil, err
+	}
+	return updateDirContext(ctx, id, dir, lockWait, change, func(from, to string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return os.Rename(from, to)
+	})
+}
+
+func updateDirContext(ctx context.Context, id, dir string, lockWait time.Duration, change func(*Run) error, rename func(string, string) error) (*Run, error) {
 	if change == nil {
 		return nil, fmt.Errorf("run update requires a callback")
 	}
 	if err := checkRunDir(dir); err != nil {
 		return nil, err
 	}
-	held, err := lockRun(dir)
+	lockCtx := ctx
+	cancelLock := func() {}
+	if lockWait > 0 {
+		lockCtx, cancelLock = context.WithTimeout(ctx, lockWait)
+	}
+	held, err := lockFileContext(lockCtx, filepath.Join(dir, "run.lock"))
+	cancelLock()
 	if err != nil {
 		return nil, err
 	}
@@ -181,8 +209,11 @@ func updateDir(id, dir string, change func(*Run) error, rename func(string, stri
 	for id, task := range r.Tasks {
 		before[id] = snapshotTask(task)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := change(r); err != nil {
-		if err == errUnchangedTask {
+		if err == ErrUnchanged {
 			return r, nil
 		}
 		return nil, err
@@ -199,6 +230,10 @@ func updateDir(id, dir string, change func(*Run) error, rename func(string, stri
 		if previous, ok := before[id]; ok && !reflect.DeepEqual(previous, *task) {
 			task.UpdatedAt = now
 		}
+	}
+	r.appendEvents(before, now)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if err := writeRun(dir, r, rename); err != nil {
 		return nil, err
@@ -255,28 +290,34 @@ func validateRun(r *Run, id string) error {
 		switch task.State {
 		case "reserved", "active", "uncertain", "blocked", "failed", "reported", "reviewed", "stale", "retired":
 		default:
-			return fmt.Errorf("invalid state %q for task %q", task.State, id)
+			return fmt.Errorf("invalid state for task %q", id)
 		}
 	}
 	return nil
 }
 
+var (
+	errInvalidLedgerFormat = errors.New("invalid ledger format")
+	errInvalidLedgerState  = errors.New("invalid ledger state")
+	errPrivateMode         = errors.New("invalid private file or directory mode")
+)
+
 func readRun(dir, id string) (*Run, error) {
 	file, err := openPrivate(filepath.Join(dir, ledgerName), syscall.O_RDONLY)
 	if err != nil {
-		return nil, err
+		return nil, ledgerLoadError{id: id, err: err}
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(file)
 	if err != nil {
-		return nil, err
+		return nil, ledgerLoadError{id: id, err: err}
 	}
 	r := &Run{dir: dir}
 	if err := json.Unmarshal(raw, r); err != nil {
-		return nil, fmt.Errorf("read run %q: %w", id, err)
+		return nil, ledgerLoadError{id: id, err: fmt.Errorf("%w: %w", errInvalidLedgerFormat, err)}
 	}
 	if err := validateRun(r, id); err != nil {
-		return nil, err
+		return nil, ledgerLoadError{id: id, err: fmt.Errorf("%w: %w", errInvalidLedgerState, err)}
 	}
 	for _, task := range r.Tasks {
 		if task.Command == nil && task.Objective == "" {
@@ -364,7 +405,7 @@ func checkPrivateDir(path string) error {
 		return err
 	}
 	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("expected a private directory at %q", path)
+		return fmt.Errorf("expected a private directory at %q: %w", path, errPrivateMode)
 	}
 	return nil
 }
@@ -384,7 +425,7 @@ func openPrivate(path string, flags int) (*os.File, error) {
 	file := os.NewFile(uintptr(fd), path)
 	info, err := file.Stat()
 	if err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0) {
-		err = fmt.Errorf("expected a private regular file at %q", path)
+		err = fmt.Errorf("expected a private regular file at %q: %w", path, errPrivateMode)
 	}
 	if err != nil {
 		file.Close()
@@ -398,12 +439,36 @@ func lockRun(dir string) (*os.File, error) {
 }
 
 func lockFile(path string) (*os.File, error) {
+	return lockFileContext(context.Background(), path)
+}
+
+func lockFileContext(ctx context.Context, path string) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	mode := syscall.LOCK_EX
+	if ctx.Done() != nil {
+		mode |= syscall.LOCK_NB
+	}
 	file, err := openPrivate(path, syscall.O_RDWR|syscall.O_CREAT)
 	if err != nil {
 		return nil, err
 	}
 	for {
-		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
+		if err := ctx.Err(); err != nil {
+			file.Close()
+			return nil, err
+		}
+		err := syscall.Flock(int(file.Fd()), mode)
+		if mode&syscall.LOCK_NB != 0 && errors.Is(err, syscall.EWOULDBLOCK) {
+			timer := time.NewTimer(10 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+			}
+			continue
+		}
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}

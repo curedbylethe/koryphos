@@ -3,7 +3,9 @@ package runs
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 )
 
 // Reconcile checks Git against a snapshot, then marks tasks stale using only
@@ -25,10 +27,32 @@ func reconcile(runID, dispatchTask string) (*Run, error) {
 		return nil, err
 	}
 	probe := probeReconciliation(snapshot)
-	if len(probe.failures) == 0 {
+	checks := probeAcceptanceChecks(probe.evidence)
+	observeLaunches := snapshot.Attribution != nil && len(snapshot.Attribution.ReviewerLaunches) != 0
+	if len(probe.failures) == 0 && len(checks) == 0 && !observeLaunches {
 		return Load(runID)
 	}
-	run, err := Update(runID, probe.apply)
+	var probeErr error
+	run, err := Update(runID, func(current *Run) error {
+		var changed bool
+		changed, probeErr = probe.applyFailures(current)
+		changed = applyAcceptanceChecks(current, checks) || changed
+		if observeLaunches {
+			for _, task := range current.Tasks {
+				changed = current.ObserveReviewerLaunch(task, false) || changed
+			}
+		}
+		if probeErr != nil && !changed {
+			return probeErr
+		}
+		if !changed {
+			return ErrUnchanged
+		}
+		return nil
+	})
+	if err == nil && probeErr != nil {
+		return nil, probeErr
+	}
 	if err == nil && probe.failures[dispatchTask] != nil {
 		// An applied failure already prevents submission through the stale state.
 		if task := run.Tasks[dispatchTask]; task == nil || task.State != "stale" {
@@ -41,6 +65,7 @@ func reconcile(runID, dispatchTask string) (*Run, error) {
 type gitReconciliation struct {
 	snapshot *Run
 	failures map[string]error
+	evidence *gitEvidence
 }
 
 func probeReconciliation(snapshot *Run) *gitReconciliation {
@@ -63,13 +88,18 @@ func probeReconciliation(snapshot *Run) *gitReconciliation {
 			failures[id] = err
 		}
 	}
-	return &gitReconciliation{snapshot: snapshot, failures: failures}
+	return &gitReconciliation{snapshot: snapshot, failures: failures, evidence: evidence}
 }
 
 func (probe *gitReconciliation) apply(current *Run) error {
+	_, err := probe.applyFailures(current)
+	return err
+}
+
+func (probe *gitReconciliation) applyFailures(current *Run) (bool, error) {
 	if len(probe.failures) == 0 || current.Repo != probe.snapshot.Repo ||
 		!current.CreatedAt.Equal(probe.snapshot.CreatedAt) {
-		return nil
+		return false, nil
 	}
 
 	// A changed dependency invalidates observations about its dependents too,
@@ -102,17 +132,100 @@ func (probe *gitReconciliation) apply(current *Run) error {
 	}
 
 	for id, err := range probe.failures {
-		if !changed[id] && errors.Is(err, errCheckoutProbe) {
-			return fmt.Errorf("reconcile task %q: %w", id, err)
+		if !changed[id] && errors.Is(err, errCheckoutProbe) && probe.snapshot.latestAcceptance(id).ID == "" {
+			return false, fmt.Errorf("reconcile task %q: %w", id, err)
 		}
 	}
+	applied := false
 	for id, err := range probe.failures {
-		if !changed[id] {
+		if !changed[id] && !errors.Is(err, errCheckoutProbe) {
 			task := current.Tasks[id]
 			task.StaleFrom = task.State
 			task.State = "stale"
 			task.StaleReason = err.Error()
+			applied = true
 		}
 	}
-	return nil
+	return applied, nil
+}
+
+func (r *Run) latestAcceptance(task string) CanonicalAcceptance {
+	if r.Attribution != nil {
+		for _, accepted := range slices.Backward(r.Attribution.Acceptances) {
+			if accepted.TaskID == task {
+				return accepted
+			}
+		}
+	}
+	return CanonicalAcceptance{}
+}
+
+type acceptanceProbe struct {
+	task  *Task
+	check PostAcceptanceCheck
+}
+
+func probeAcceptanceChecks(evidence *gitEvidence) []acceptanceProbe {
+	r := evidence.run
+	if r.Attribution == nil || len(r.Attribution.Acceptances) == 0 {
+		return nil
+	}
+	var checks []acceptanceProbe
+	for _, id := range slices.Sorted(maps.Keys(r.Tasks)) {
+		task := r.Tasks[id]
+		accepted := r.latestAcceptance(id)
+		if accepted.ID == "" {
+			continue
+		}
+		check := PostAcceptanceCheck{
+			AcceptanceID: accepted.ID, TaskID: id, AcceptedRevision: accepted.Revision,
+			Source: "reconcile", State: "unknown",
+		}
+		actual, err := evidence.taskCheckout(task)
+		if err != nil {
+			check.Detail = "checkout unavailable"
+		} else {
+			check.ObservedRevision = actual.head
+			dirty, count, err := worktreeDirty(actual.root)
+			check.DirtyPathsCount = count
+			switch {
+			case err != nil:
+				check.Detail = "working tree status unavailable"
+			case actual.head != accepted.Revision:
+				check.State = "changed_head"
+			case dirty:
+				check.State = "dirty_tree"
+			default:
+				check.State = "clean"
+			}
+		}
+		checks = append(checks, acceptanceProbe{task, check})
+	}
+	return checks
+}
+
+func applyAcceptanceChecks(r *Run, checks []acceptanceProbe) bool {
+	changed := false
+	for _, probe := range checks {
+		task, check := r.Tasks[probe.check.TaskID], probe.check
+		if task == nil || task.Tree != probe.task.Tree || task.Branch != probe.task.Branch ||
+			task.TreeIdentity != probe.task.TreeIdentity || r.latestAcceptance(task.ID).ID != check.AcceptanceID {
+			continue
+		}
+		var last PostAcceptanceCheck
+		for _, previous := range slices.Backward(r.Attribution.PostAcceptanceChecks) {
+			if previous.AcceptanceID == check.AcceptanceID {
+				last = previous
+				break
+			}
+		}
+		last.AttributionEvent = AttributionEvent{}
+		if last == check {
+			continue
+		}
+		check.AttributionEvent = r.attributionEvent("post-acceptance-check", task.Objective)
+		r.Attribution.PostAcceptanceChecks = append(r.Attribution.PostAcceptanceChecks, check)
+		changed = true
+	}
+	return changed
 }

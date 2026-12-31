@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -40,16 +41,22 @@ type Terminal struct {
 
 type cli string
 
+// ErrExecutable marks an invalid cmux configuration or an unusable binary.
+var ErrExecutable = errors.New("cmux executable unavailable")
+
+// ErrProtocol marks a response that is incompatible with the cmux JSON protocol.
+var ErrProtocol = errors.New("incompatible cmux response")
+
 func nightly() (cli, error) {
 	path := os.Getenv("CMUX_TUI_CLI")
 	if path == "" {
 		path = bundledCLI
 	}
 	if !filepath.IsAbs(path) {
-		return "", errors.New("CMUX_TUI_CLI must point to an absolute executable path")
+		return "", fmt.Errorf("%w: CMUX_TUI_CLI must point to an absolute executable path", ErrExecutable)
 	}
 	if _, err := exec.LookPath(path); err != nil {
-		return "", fmt.Errorf("locate cmux Nightly: %w", err)
+		return "", fmt.Errorf("%w: locate cmux Nightly: %w", ErrExecutable, err)
 	}
 	return cli(path), nil
 }
@@ -318,12 +325,17 @@ func (r terminalRecord) matches(t Terminal) bool {
 
 // Inspect reconciles the stored identity with the current agent list and terminal record.
 func Inspect(t Terminal, pending bool) (Terminal, error) {
+	return InspectContext(context.Background(), t, pending)
+}
+
+// InspectContext shares the caller's budget across all identity and status queries.
+func InspectContext(ctx context.Context, t Terminal, pending bool) (Terminal, error) {
 	c, err := nightly()
 	if err != nil {
 		t.Status = "unknown"
 		return t, err
 	}
-	return c.inspect(t, pending)
+	return c.inspectContext(ctx, t, pending)
 }
 
 // ErrIdentity marks an identity failure that polling cannot safely retry.
@@ -341,18 +353,21 @@ type programStatus struct {
 	Sequence string `json:"updated_seq"`
 }
 
-func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
+func (c cli) inspectContext(ctx context.Context, t Terminal, pending bool) (Terminal, error) {
 	t.Status, t.Kind, t.State, t.Sequence = "unknown", "", "", ""
 	if err := t.validate(); err != nil {
 		return t, errors.Join(ErrIdentity, err)
 	}
-	var record terminalRecord
-	if err := c.readJSON(&record, "terminal", t.ID, "show"); err != nil {
+	var record *terminalRecord
+	if err := c.readJSONContext(ctx, &record, "terminal", t.ID, "show"); err != nil {
 		var exit *exec.ExitError
 		if errors.Is(err, ErrIdentity) && errors.As(err, &exit) && exit.Exited() {
 			err = fmt.Errorf("%w: %w", ErrTerminalMissing, err)
 		}
 		return t, err
+	}
+	if record == nil {
+		return t, fmt.Errorf("%w: null cmux show record for %q", ErrProtocol, t.ID)
 	}
 	// cmux can retain the terminal record after closing its last tab.
 	if record.ID == t.ID && record.Tab == "" && record.Tabs != nil && len(record.Tabs) == 0 {
@@ -363,7 +378,7 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	}
 	harness := first(t.Harness, "codex")
 	var rows []agentRow
-	if err := c.readJSON(&rows, "terminal", "list", "--agents"); err != nil {
+	if err := c.readJSONContext(ctx, &rows, "terminal", "list", "--agents"); err != nil {
 		return t, err
 	}
 	var row *agentRow
@@ -397,7 +412,7 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 		return t, fmt.Errorf("%w: no exact agent identity for cmux terminal %q", ErrIdentity, t.ID)
 	}
 	if record.Running == nil {
-		return t, fmt.Errorf("cmux show record has no running state for %q", t.ID)
+		return t, fmt.Errorf("%w: cmux show record has no running state for %q", ErrProtocol, t.ID)
 	}
 	t.Exit = record.ExitStatus
 	// A newly launched worker can exist before cmux registers its agent row.
@@ -407,7 +422,7 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	}
 
 	var records []programStatus
-	if err := c.readJSON(&records, "terminal", t.ID, "status"); err != nil {
+	if err := c.readJSONContext(ctx, &records, "terminal", t.ID, "status"); err != nil {
 		return t, err
 	}
 	app := cmuxHarness(harness)
@@ -510,7 +525,11 @@ func Read(t Terminal) (string, error) {
 }
 
 func (c cli) readJSON(dst any, args ...string) error {
-	out, err := c.json(queryTimeout, "", args...)
+	return c.readJSONContext(context.Background(), dst, args...)
+}
+
+func (c cli) readJSONContext(ctx context.Context, dst any, args ...string) error {
+	out, err := c.runContext(ctx, 2*queryTimeout, "", append([]string{"--json"}, args...)...)
 	if err != nil {
 		if args[0] == "terminal" && terminalID.MatchString(args[1]) &&
 			(hasErrorCode(out, err, "selector.not_found") || hasErrorCode(out, err, "resource.not_found")) {
@@ -519,7 +538,7 @@ func (c cli) readJSON(dst any, args ...string) error {
 		return fmt.Errorf("cmux %s: %w", strings.Join(args, " "), err)
 	}
 	if err := json.Unmarshal(out, dst); err != nil {
-		return fmt.Errorf("decode cmux %s: %w", strings.Join(args, " "), err)
+		return fmt.Errorf("%w: decode cmux %s: %w", ErrProtocol, strings.Join(args, " "), err)
 	}
 	return nil
 }
@@ -543,10 +562,17 @@ func (e *cliError) Error() string {
 func (e *cliError) Unwrap() error { return e.cause }
 
 func (c cli) run(timeout time.Duration, input string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return c.runContext(context.Background(), timeout, input, args...)
+}
+
+func (c cli) runContext(parent context.Context, timeout time.Duration, input string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, string(c), args...)
 	cmd.WaitDelay = time.Second
+	if parent.Done() != nil {
+		cmd.WaitDelay = 20 * time.Millisecond
+	}
 	cmd.Stdin = strings.NewReader(input)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -556,6 +582,9 @@ func (c cli) run(timeout time.Duration, input string, args ...string) ([]byte, e
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
+	} else if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.ENOEXEC) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+		err = fmt.Errorf("%w: %w", ErrExecutable, err)
 	}
 	diagnostic := strings.TrimSpace(stderr.String())
 	if diagnostic == "" {

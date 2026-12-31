@@ -3,30 +3,37 @@ package runs
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"math"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 )
 
 type analytics struct {
-	SchemaVersion  int               `json:"schema_version"`
-	Run            string            `json:"run"`
-	LedgerWall     durationSummary   `json:"creation_to_last_update"`
-	Execution      executionSummary  `json:"execution"`
-	Workers        workerAnalytics   `json:"workers"`
-	Verification   commandAnalytics  `json:"verification"`
-	Groups         []workerGroup     `json:"groups"`
-	Utilization    workerUtilization `json:"worker_utilization"`
-	DependencyWait string            `json:"dependency_wait"`
-	FirstPass      string            `json:"first_pass_acceptance"`
-	Usage          analyticsUsage    `json:"usage"`
+	SchemaVersion  int                 `json:"schema_version"`
+	Run            string              `json:"run"`
+	LedgerWall     durationSummary     `json:"creation_to_last_update"`
+	Execution      executionSummary    `json:"execution"`
+	Workers        workerAnalytics     `json:"workers"`
+	Verification   commandAnalytics    `json:"verification"`
+	Groups         []workerGroup       `json:"groups"`
+	Utilization    workerUtilization   `json:"worker_utilization"`
+	DependencyWait string              `json:"dependency_wait"`
+	FirstPass      FirstPassAcceptance `json:"first_pass_acceptance"`
+	Attribution    AttributionSummary  `json:"attribution"`
+	Usage          analyticsUsage      `json:"usage"`
 }
 
 type analyticsUsage struct {
 	Tokens       string `json:"tokens"`
 	CachedTokens string `json:"cached_tokens"`
 	Cost         string `json:"cost"`
+	Status       string `json:"status"`
+	Basis        string `json:"basis"`
+	Reason       string `json:"reason"`
+	Coverage     string `json:"coverage"`
 }
 
 type workerAnalytics struct {
@@ -329,9 +336,13 @@ func utilization(window interval, wall durationSummary, limit int, execution exe
 func (r *Run) Analytics() analytics {
 	result := analytics{
 		SchemaVersion: 1, Run: r.ID, Groups: []workerGroup{},
-		DependencyWait: "unavailable", FirstPass: "unavailable",
-		Usage: analyticsUsage{Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable"},
+		DependencyWait: "unavailable",
+		Usage: analyticsUsage{
+			Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+			Status: "unavailable", Coverage: "none",
+		},
 	}
+	result.FirstPass, result.Attribution = r.analyticsAttribution()
 	window := interval{r.CreatedAt, r.UpdatedAt}
 	result.LedgerWall.addSpan(window)
 	groups := make(map[producerGroup]*workerMeasurements)
@@ -349,6 +360,14 @@ func (r *Run) Analytics() analytics {
 		} else {
 			recordWorker(task, &workers, groupFor)
 		}
+	}
+	switch {
+	case len(groups) > 0:
+		result.Usage.Basis, result.Usage.Reason = "unattributed_interactive_session", "interactive_launch_has_no_attributed_usage_receipt"
+	case len(r.Tasks) > 0:
+		result.Usage.Basis, result.Usage.Reason = "command_unmeasured", "command_usage_not_measured"
+	default:
+		result.Usage.Basis, result.Usage.Reason = "no_recorded_attempts", "no_recorded_attempts"
 	}
 	for key, group := range groups {
 		group.Execution = group.execution.summarize(workerElapsedBasis)
@@ -370,4 +389,383 @@ func (r *Run) Analytics() analytics {
 	}
 	result.Execution = combined.summarize("worker_estimates_and_measured_command_elapsed")
 	return result
+}
+
+// FirstPassAcceptance is measured on objectives with a conclusive full review
+// of their initial candidate. The remaining in-scope objectives are unknown.
+type FirstPassAcceptance struct {
+	Status      string   `json:"status"`
+	Numerator   int      `json:"numerator"`
+	Denominator int      `json:"denominator"`
+	Unknown     int      `json:"unknown"`
+	Excluded    int      `json:"excluded"`
+	Rate        *float64 `json:"rate"`
+}
+
+type AttributionSummary struct {
+	Candidates           int                          `json:"candidates"`
+	InheritedCandidates  int                          `json:"inherited_candidates"`
+	Dispositions         map[string]int               `json:"dispositions"`
+	Defects              int                          `json:"defects"`
+	Retries              map[string]int               `json:"retries"`
+	ReviewerLaunches     map[string]int               `json:"reviewer_launches"`
+	Exceptions           int                          `json:"exceptions"`
+	RemediationAttempts  int                          `json:"remediation_attempts"`
+	Replacements         int                          `json:"replacements"`
+	Escalations          int                          `json:"escalations"`
+	Acceptances          int                          `json:"acceptances"`
+	LegacyAcceptances    int                          `json:"legacy_acceptances"`
+	PostAcceptanceChecks map[string]int               `json:"post_acceptance_checks"`
+	Producers            []AttributionProducerSummary `json:"producers"`
+}
+
+type AttributionProducerSummary struct {
+	Profile          string `json:"profile,omitempty"`
+	Harness          string `json:"harness,omitempty"`
+	Category         string `json:"category,omitempty"`
+	RouteSource      string `json:"route_source,omitempty"`
+	Candidates       int    `json:"candidates"`
+	Defects          int    `json:"defects"`
+	Dispositions     int    `json:"dispositions"`
+	Retries          int    `json:"retries"`
+	ReviewerLaunches int    `json:"reviewer_launches"`
+}
+
+type escalationAttempt struct {
+	key     string // run/task/attempt
+	because string
+}
+
+type objectiveAttribution struct {
+	candidates   map[string]ReviewCandidate
+	inherited    map[string]bool
+	dispositions []ReviewDisposition
+	defects      map[string]ConfirmedDefectRecord
+	retries      []InfraRetry
+	launches     []ReviewerLaunch
+	exceptions   []MaintainerException
+	acceptances  []CanonicalAcceptance
+	checks       []PostAcceptanceCheck
+	remediation  time.Time
+	// remediationAttempts, replacements and escalationAttempts are deduplicated
+	// across runs by run/task[/attempt] so a successor run never recounts work
+	// its originating objective run already counted.
+	remediationAttempts map[string]bool
+	replacements        map[string]bool
+	escalationAttempts  map[string]escalationAttempt
+}
+
+func (r *Run) attributionHistory(objectives map[string]*objectiveAttribution) error {
+	visit := func(source *Run) {
+		if source.Repo != r.Repo {
+			return
+		}
+		for _, task := range source.Tasks {
+			h := objectives[task.Objective]
+			if h == nil {
+				continue
+			}
+			if task.Replaces != "" {
+				if h.replacements == nil {
+					h.replacements = make(map[string]bool)
+				}
+				h.replacements[source.ID+"/"+task.ID] = true
+			}
+			for number, attempt := range task.Attempts {
+				e := attempt.Evidence
+				key := fmt.Sprintf("%s/%s/%d", source.ID, task.ID, number)
+				switch e.Cause {
+				case "remediation", string(ConfirmedDefect):
+					if h.remediationAttempts == nil {
+						h.remediationAttempts = make(map[string]bool)
+					}
+					h.remediationAttempts[key] = true
+					if task.Reviews == "" && !e.Timing.ReservedAt.IsZero() &&
+						(h.remediation.IsZero() || e.Timing.ReservedAt.Before(h.remediation)) {
+						h.remediation = e.Timing.ReservedAt
+					}
+				case "review_escalation":
+					if h.escalationAttempts == nil {
+						h.escalationAttempts = make(map[string]escalationAttempt)
+					}
+					h.escalationAttempts[key] = escalationAttempt{key: key, because: e.Because}
+				}
+			}
+		}
+		a := source.Attribution
+		if a == nil || a.SchemaVersion != 1 {
+			return
+		}
+		for _, item := range a.Candidates {
+			if h := objectives[item.Objective]; h != nil {
+				if h.candidates == nil {
+					h.candidates = make(map[string]ReviewCandidate)
+					h.inherited = make(map[string]bool)
+				}
+				h.candidates[item.ID] = item
+				if item.InheritedFrom != "" {
+					h.inherited[item.ID] = true
+				}
+			}
+		}
+		for _, item := range a.Dispositions {
+			if h := objectives[item.Objective]; h != nil {
+				h.dispositions = append(h.dispositions, item)
+			}
+		}
+		for _, item := range a.Defects {
+			if h := objectives[item.Objective]; h != nil {
+				if h.defects == nil {
+					h.defects = make(map[string]ConfirmedDefectRecord)
+				}
+				if previous, ok := h.defects[item.FindingID]; !ok || item.ConfirmedAt.Before(previous.ConfirmedAt) {
+					h.defects[item.FindingID] = item
+				}
+			}
+		}
+		for _, item := range a.Retries {
+			if h := objectives[item.Objective]; h != nil {
+				h.retries = append(h.retries, item)
+			}
+		}
+		for _, item := range a.ReviewerLaunches {
+			if h := objectives[item.Objective]; h != nil {
+				// A receipt may have confirmed delivery since the last worker
+				// observation. Use the committed attempt evidence as well.
+				if item.Outcome == "unresolved" {
+					if task := source.Tasks[item.TaskID]; task != nil &&
+						!task.Attempts[item.Attempt].Evidence.Timing.Delivered.At.IsZero() {
+						item.Outcome = "started"
+					}
+				}
+				h.launches = append(h.launches, item)
+			}
+		}
+		for _, item := range a.Exceptions {
+			if h := objectives[item.Objective]; h != nil {
+				h.exceptions = append(h.exceptions, item)
+			}
+		}
+		for _, item := range a.Acceptances {
+			if h := objectives[item.Objective]; h != nil {
+				h.acceptances = append(h.acceptances, item)
+			}
+		}
+		for _, item := range a.PostAcceptanceChecks {
+			if h := objectives[item.Objective]; h != nil {
+				h.checks = append(h.checks, item)
+			}
+		}
+	}
+	if r.dir == "" {
+		visit(r)
+		return nil
+	}
+	return r.eachRun(visit)
+}
+
+func eventOrder(a, b AttributionEvent) int {
+	aRun, _, _ := strings.Cut(a.ID, "/")
+	bRun, _, _ := strings.Cut(b.ID, "/")
+	if aRun == bRun {
+		return cmp.Compare(a.Order, b.Order)
+	}
+	return cmp.Or(a.At.Compare(b.At), cmp.Compare(aRun, bRun))
+}
+
+func (h *objectiveAttribution) firstPassDecision() string {
+	var first, second ReviewCandidate
+	for _, c := range h.candidates {
+		if !c.Clean || c.ProducerTask == "" || !fullRevision.MatchString(c.Revision) {
+			continue
+		}
+		if first.ID == "" || eventOrder(c.AttributionEvent, first.AttributionEvent) < 0 {
+			second, first = first, c
+		} else if second.ID == "" || eventOrder(c.AttributionEvent, second.AttributionEvent) < 0 {
+			second = c
+		}
+	}
+	if first.ID == "" {
+		return ""
+	}
+	var decision ReviewDisposition
+	for _, d := range h.dispositions {
+		if d.CandidateID == first.ID && d.ReviewedRevision == first.Revision && d.Scope == "full" &&
+			d.Authority == operatorAttested && conclusive(d.Decision) &&
+			eventOrder(first.AttributionEvent, d.AttributionEvent) < 0 &&
+			(decision.ID == "" || eventOrder(d.AttributionEvent, decision.AttributionEvent) < 0) {
+			decision = d
+		}
+	}
+	if decision.ID == "" ||
+		(second.ID != "" && eventOrder(second.AttributionEvent, decision.AttributionEvent) < 0) ||
+		(!h.remediation.IsZero() && !h.remediation.After(decision.At)) {
+		return ""
+	}
+	return decision.Decision
+}
+
+func summarizeAttribution(objectives map[string]*objectiveAttribution) AttributionSummary {
+	summary := AttributionSummary{
+		Dispositions: make(map[string]int), Retries: make(map[string]int),
+		ReviewerLaunches: make(map[string]int), PostAcceptanceChecks: make(map[string]int),
+		Producers: []AttributionProducerSummary{},
+	}
+	type producer struct{ profile, harness, category, source string }
+	groups := make(map[producer]*AttributionProducerSummary)
+	group := func(profile, harness, category, source string) *AttributionProducerSummary {
+		// Only producer identifiers are exported; a hand-crafted snapshot must
+		// not leak arbitrary or private paths through any dimension.
+		safe := func(value string) string {
+			if producerIdentifier.MatchString(value) {
+				return value
+			}
+			return ""
+		}
+		key := producer{safe(profile), safe(harness), safe(category), safe(source)}
+		if groups[key] == nil {
+			groups[key] = &AttributionProducerSummary{Profile: key.profile, Harness: key.harness, Category: key.category, RouteSource: key.source}
+		}
+		return groups[key]
+	}
+	for _, h := range objectives {
+		summary.Candidates += len(h.candidates)
+		summary.InheritedCandidates += len(h.inherited)
+		summary.Defects += len(h.defects)
+		summary.Exceptions += len(h.exceptions)
+		summary.Acceptances += len(h.acceptances)
+		summary.RemediationAttempts += len(h.remediationAttempts)
+		summary.Replacements += len(h.replacements)
+		// Escalations count each explicit escalate disposition once, plus each
+		// distinct review_escalation attempt not already linked to one: an
+		// attempt is linked when its because names the disposition ID or it is
+		// the disposition's reviewer task/attempt. Linked attempts never add.
+		escalateIDs := make(map[string]bool)
+		linkedAttempts := make(map[string]bool)
+		for _, disposition := range h.dispositions {
+			if disposition.Decision != "escalate" {
+				continue
+			}
+			escalateIDs[disposition.ID] = true
+			if disposition.ReviewerTask != "" {
+				runID, _, _ := strings.Cut(disposition.ID, "/")
+				linkedAttempts[fmt.Sprintf("%s/%s/%d", runID, disposition.ReviewerTask, disposition.ReviewerAttempt)] = true
+			}
+		}
+		summary.Escalations += len(escalateIDs)
+		for _, attempt := range h.escalationAttempts {
+			if escalateIDs[attempt.because] || linkedAttempts[attempt.key] {
+				continue
+			}
+			summary.Escalations++
+		}
+		for _, c := range h.candidates {
+			group(c.Profile, c.Harness, c.Category, c.RouteSource).Candidates++
+		}
+		for _, defect := range h.defects {
+			c := h.candidates[defect.CandidateID]
+			group(defect.OriginProfile, c.Harness, defect.OriginCategory, defect.OriginRouteSource).Defects++
+		}
+		for _, disposition := range h.dispositions {
+			summary.Dispositions[disposition.Decision]++
+			var harness string
+			for _, launch := range h.launches {
+				launchRun, _, _ := strings.Cut(launch.ID, "/")
+				dispositionRun, _, _ := strings.Cut(disposition.ID, "/")
+				if launchRun == dispositionRun && launch.TaskID == disposition.ReviewerTask && launch.Attempt == disposition.ReviewerAttempt {
+					harness = launch.Harness
+					break
+				}
+			}
+			group(disposition.ReviewerProfile, harness, disposition.ReviewerCategory, disposition.ReviewerRouteSource).Dispositions++
+		}
+		for _, retry := range h.retries {
+			summary.Retries[retry.Kind]++
+			group(retry.Profile, "", retry.Category, retry.RouteSource).Retries++
+		}
+		for _, launch := range h.launches {
+			summary.ReviewerLaunches[launch.Outcome]++
+			group(launch.Profile, launch.Harness, launch.Category, launch.RouteSource).ReviewerLaunches++
+		}
+		for _, accepted := range h.acceptances {
+			if accepted.Legacy {
+				summary.LegacyAcceptances++
+			}
+		}
+		for _, check := range h.checks {
+			summary.PostAcceptanceChecks[check.State]++
+		}
+	}
+	for _, item := range groups {
+		summary.Producers = append(summary.Producers, *item)
+	}
+	slices.SortFunc(summary.Producers, func(a, b AttributionProducerSummary) int {
+		return cmp.Or(cmp.Compare(a.Profile, b.Profile), cmp.Compare(a.Harness, b.Harness),
+			cmp.Compare(a.Category, b.Category), cmp.Compare(a.RouteSource, b.RouteSource))
+	})
+	return summary
+}
+
+func (r *Run) analyticsAttribution() (FirstPassAcceptance, AttributionSummary) {
+	result := FirstPassAcceptance{Status: "unavailable"}
+	objectives := make(map[string]*objectiveAttribution)
+	for id, task := range r.Tasks {
+		if task.Reviews != "" || task.Replaces != "" {
+			continue
+		}
+		objective := task.Objective
+		if objective == "" {
+			objective = r.ID + "/" + id
+		}
+		if objective != r.ID+"/"+id {
+			continue
+		}
+		if task.Command != nil || task.NonReview {
+			result.Excluded++
+			continue
+		}
+		objectives[objective] = &objectiveAttribution{}
+	}
+	if len(objectives) == 0 {
+		return result, summarizeAttribution(nil)
+	}
+	if err := r.attributionHistory(objectives); err != nil {
+		result.Unknown = len(objectives)
+		return result, summarizeAttribution(nil)
+	}
+	for _, history := range objectives {
+		switch history.firstPassDecision() {
+		case "accept":
+			result.Numerator++
+			result.Denominator++
+		case "changes_requested":
+			result.Denominator++
+		default:
+			result.Unknown++
+		}
+	}
+	if result.Denominator != 0 {
+		rate := float64(result.Numerator) / float64(result.Denominator)
+		result.Status, result.Rate = "measured", &rate
+	}
+	return result, summarizeAttribution(objectives)
+}
+
+func (r *Run) ObjectiveAttribution(objective string) (*AttributionSummary, error) {
+	h := &objectiveAttribution{}
+	objectives := map[string]*objectiveAttribution{objective: h}
+	if err := r.attributionHistory(objectives); err != nil {
+		return nil, err
+	}
+	return objectiveAttributionSummary(h), nil
+}
+
+func objectiveAttributionSummary(h *objectiveAttribution) *AttributionSummary {
+	if len(h.candidates)+len(h.dispositions)+len(h.defects)+len(h.retries)+len(h.launches)+
+		len(h.exceptions)+len(h.acceptances)+len(h.checks)+len(h.remediationAttempts)+
+		len(h.replacements)+len(h.escalationAttempts) == 0 {
+		return nil
+	}
+	summary := summarizeAttribution(map[string]*objectiveAttribution{"": h})
+	return &summary
 }

@@ -109,20 +109,27 @@ func missingResponse(task *runs.Task, attempt int) error {
 }
 
 type resultEvidence struct {
-	SchemaVersion  int                      `json:"schema_version"`
-	Run            string                   `json:"run"`
-	Task           string                   `json:"task"`
-	Attempt        int                      `json:"attempt"`
-	Producer       runs.AttemptProducer     `json:"producer"`
-	Command        *runs.CommandExecution   `json:"command,omitempty"`
-	Outcome        runs.AttemptOutcome      `json:"outcome"`
-	Timing         resultTiming             `json:"timing"`
-	Revision       resultRevision           `json:"revision"`
-	Blockers       runs.AttemptBlockers     `json:"blockers"`
-	Artifacts      []runs.ArtifactReference `json:"artifacts"`
-	Response       *resultResponse          `json:"response,omitempty"`
-	ReportedClaims *resultClaims            `json:"reported_claims,omitempty"`
-	Usage          resultUsage              `json:"usage"`
+	Attribution     *runs.AttributionSummary `json:"attribution,omitempty"`
+	CandidateID     string                   `json:"candidate_id,omitempty"`
+	ReviewScope     string                   `json:"review_scope,omitempty"`
+	TargetCandidate string                   `json:"target_candidate,omitempty"`
+	Cause           string                   `json:"cause,omitempty"`
+	Because         string                   `json:"because,omitempty"`
+	OperationID     string                   `json:"operation_id,omitempty"`
+	SchemaVersion   int                      `json:"schema_version"`
+	Run             string                   `json:"run"`
+	Task            string                   `json:"task"`
+	Attempt         int                      `json:"attempt"`
+	Producer        runs.AttemptProducer     `json:"producer"`
+	Command         *runs.CommandExecution   `json:"command,omitempty"`
+	Outcome         runs.AttemptOutcome      `json:"outcome"`
+	Timing          resultTiming             `json:"timing"`
+	Revision        resultRevision           `json:"revision"`
+	Blockers        runs.AttemptBlockers     `json:"blockers"`
+	Artifacts       []runs.ArtifactReference `json:"artifacts"`
+	Response        *resultResponse          `json:"response,omitempty"`
+	ReportedClaims  *resultClaims            `json:"reported_claims,omitempty"`
+	Usage           resultUsage              `json:"usage"`
 }
 
 type resultTiming struct {
@@ -132,6 +139,7 @@ type resultTiming struct {
 }
 
 type resultRevision struct {
+	Reported string `json:"reported,omitempty"`
 	Reserved string `json:"reserved,omitempty"`
 	Accepted string `json:"accepted,omitempty"`
 }
@@ -153,6 +161,10 @@ type resultUsage struct {
 	Tokens       string `json:"tokens"`
 	CachedTokens string `json:"cached_tokens"`
 	Cost         string `json:"cost"`
+	Status       string `json:"status"`
+	Basis        string `json:"basis"`
+	Reason       string `json:"reason"`
+	Coverage     string `json:"coverage"`
 }
 
 func attemptResult(runID, taskID string, args []string) (resultEvidence, error) {
@@ -185,12 +197,21 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 	if *attempt == 1 && reserved == "" {
 		reserved = task.Start
 	}
+	summary, _ := run.ObjectiveAttribution(task.Objective)
 	result := resultEvidence{
+		Attribution: summary, CandidateID: evidence.CandidateID, ReviewScope: evidence.ReviewScope,
+		TargetCandidate: evidence.TargetCandidate, Cause: evidence.Cause, Because: evidence.Because, OperationID: evidence.OperationID,
 		SchemaVersion: 1, Run: run.ID, Task: taskID, Attempt: *attempt,
 		Producer: evidence.Producer, Outcome: evidence.Outcome, Blockers: evidence.Blockers,
-		Timing: observedTiming(evidence.Timing), Revision: resultRevision{Reserved: reserved},
+		Timing: observedTiming(evidence.Timing), Revision: resultRevision{Reserved: reserved, Reported: evidence.ReportedRevision},
 		Artifacts: []runs.ArtifactReference{},
-		Usage:     resultUsage{Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable"},
+		Usage: resultUsage{
+			Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+			Status: "unavailable", Coverage: "none",
+		},
+	}
+	if task.Command != nil {
+		result.Producer.Kind = "command"
 	}
 	brief := entry.Brief
 	var terminal terminalRecord
@@ -204,7 +225,6 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 			result.ReportedClaims = &resultClaims{Text: task.Report, Source: source}
 		}
 		if task.Command != nil {
-			result.Producer.Kind = "command"
 			result.Command = &task.Command.Execution
 			result.Outcome.State, result.Outcome.StaleFrom = task.State, task.StaleFrom
 			result.Blockers = runs.AttemptBlockers{Message: task.Blocker, StaleReason: task.StaleReason}
@@ -219,8 +239,16 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 	if result.Producer.Kind == "" {
 		result.Producer.Kind = "worker"
 	}
-	if result.Producer.Kind == "worker" && result.Producer.Harness == "" {
-		result.Producer.Harness = responseHarness(task, terminal)
+	switch result.Producer.Kind {
+	case "command":
+		result.Usage.Basis, result.Usage.Reason = "command_unmeasured", "command_usage_not_measured"
+	case "worker":
+		result.Usage.Basis, result.Usage.Reason = "unattributed_interactive_session", "interactive_launch_has_no_attributed_usage_receipt"
+		if result.Producer.Harness == "" {
+			result.Producer.Harness = responseHarness(task, terminal)
+		}
+	default:
+		result.Usage.Basis, result.Usage.Reason = "unattributed_producer", "producer_usage_not_measured"
 	}
 	addArtifact := func(artifact runs.ArtifactReference) {
 		if run.ArtifactAvailable(artifact.Path) {

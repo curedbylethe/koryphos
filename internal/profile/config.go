@@ -49,11 +49,14 @@ sandbox = "workspace-write"
 `
 
 type config struct {
-	Concurrency int                 `toml:"concurrency"`
-	Placement   string              `toml:"placement"`
-	Profiles    map[string]Settings `toml:"profiles"`
-	Accounts    map[string]string   `toml:"accounts"`
-	Categories  map[string]string   `toml:"categories"`
+	Concurrency    int                 `toml:"concurrency"`
+	Placement      string              `toml:"placement"`
+	Profiles       map[string]Settings `toml:"profiles"`
+	Accounts       map[string]string   `toml:"accounts"`
+	CategoryValues map[string]any      `toml:"categories"`
+	RoutingValues  map[string]any      `toml:"routing"`
+	categories     map[string][]string
+	policies       map[string]policyPatch
 }
 
 const defaultName = "default"
@@ -70,32 +73,23 @@ func Resolve(root, name string, invocation, worker Settings) (Settings, error) {
 // ResolveWorker uses the user category mapping when no profile was explicitly
 // selected. Category and profile metadata are recorded only for category starts.
 func ResolveWorker(root string, explicitProfile *string, category string, invocation, worker Settings) (Settings, error) {
-	if err := allowedValue("category", category, categories...); err != nil {
-		return Settings{}, err
-	}
-	user, project, err := readConfigs(root)
+	route, err := buildRoute(root, RouteRequest{Profile: explicitProfile, Category: category, Invocation: invocation, Worker: worker})
 	if err != nil {
 		return Settings{}, err
 	}
-	name := user.Categories[category]
-	if explicitProfile != nil {
-		name = *explicitProfile
-	}
-	if name == "" {
-		name = defaultName
-	}
-	settings, err := resolve(name, user, project, invocation, worker)
-	if err != nil {
-		return Settings{}, err
-	}
-	if category != "" {
-		settings.Category = category
-		settings.Profile = name
-	}
-	return settings, nil
+	return route.Candidates[0].Settings, nil
 }
 
 func resolve(name string, user, project config, invocation, worker Settings) (Settings, error) {
+	s, err := resolveSettings(name, user, project, invocation, worker, nil)
+	if err != nil {
+		return Settings{}, err
+	}
+	_, err = user.accountHome(s.Account)
+	return s, err
+}
+
+func resolveSettings(name string, user, project config, invocation, worker Settings, sources map[string]string) (Settings, error) {
 	if name == "" {
 		name = defaultName
 	}
@@ -108,18 +102,37 @@ func resolve(name string, user, project config, invocation, worker Settings) (Se
 		projectSettings.Sandbox != "" && projectSettings.Sandbox != userSettings.Sandbox {
 		return Settings{}, fmt.Errorf("project profile %q sandbox %q weakens the user sandbox setting. Use %q or omit sandbox", name, projectSettings.Sandbox, userSettings.Sandbox)
 	}
-	s := Settings{Placement: "tab", Concurrency: 4}
-	for _, layer := range []Settings{
-		{Concurrency: user.Concurrency, Placement: user.Placement},
-		userSettings,
-		{Concurrency: project.Concurrency, Placement: project.Placement},
-		projectSettings,
-		invocation,
-		worker,
+	var s Settings
+	for _, layer := range []struct {
+		scope    string
+		settings Settings
+	}{
+		{"built_in", Settings{Placement: "tab", Concurrency: 4}},
+		{"user", Settings{Concurrency: user.Concurrency, Placement: user.Placement}},
+		{"user_profile", userSettings},
+		{"project", Settings{Concurrency: project.Concurrency, Placement: project.Placement}},
+		{"project_profile", projectSettings},
+		{"invocation", invocation},
+		{"worker", worker},
 	} {
-		s.overlay(layer)
+		s.overlay(layer.settings, layer.scope, sources)
 	}
-	s = s.withHarnessDefaults()
+	defaults := s.withHarnessDefaults()
+	for _, name := range []string{"harness", "mode", "sandbox"} {
+		var before, after string
+		switch name {
+		case "harness":
+			before, after = s.Harness, defaults.Harness
+		case "mode":
+			before, after = s.Mode, defaults.Mode
+		case "sandbox":
+			before, after = s.Sandbox, defaults.Sandbox
+		}
+		if sources != nil && before != after {
+			sources[name] = "harness_default"
+		}
+	}
+	s = defaults
 	if err := s.validate(); err != nil {
 		if projectSettings.Sandbox != "" && invocation.Sandbox == "" && worker.Sandbox == "" {
 			if sandboxErr := s.projectSandboxError(); sandboxErr != nil {
@@ -127,9 +140,6 @@ func resolve(name string, user, project config, invocation, worker Settings) (Se
 			}
 		}
 		return Settings{}, fmt.Errorf("profile %q: %w", name, err)
-	}
-	if _, err := user.accountHome(s.Account); err != nil {
-		return Settings{}, err
 	}
 	return s, nil
 }
@@ -158,22 +168,29 @@ func profileNames(configs ...config) []string {
 	return list
 }
 
-func (s *Settings) overlay(v Settings) {
+func (s *Settings) overlay(v Settings, scope string, sources map[string]string) {
 	for _, field := range []struct {
-		dst *string
-		src string
+		name string
+		dst  *string
+		src  string
 	}{
-		{&s.Harness, v.Harness}, {&s.Model, v.Model}, {&s.Effort, v.Effort},
-		{&s.Speed, v.Speed}, {&s.Account, v.Account}, {&s.Sandbox, v.Sandbox},
-		{&s.Skill, v.Skill}, {&s.Workflow, v.Workflow}, {&s.Mode, v.Mode},
-		{&s.Placement, v.Placement}, {&s.NativeProfile, v.NativeProfile},
+		{"harness", &s.Harness, v.Harness}, {"model", &s.Model, v.Model}, {"effort", &s.Effort, v.Effort},
+		{"speed", &s.Speed, v.Speed}, {"account", &s.Account, v.Account}, {"sandbox", &s.Sandbox, v.Sandbox},
+		{"skill", &s.Skill, v.Skill}, {"workflow", &s.Workflow, v.Workflow}, {"mode", &s.Mode, v.Mode},
+		{"placement", &s.Placement, v.Placement}, {"native_profile", &s.NativeProfile, v.NativeProfile},
 	} {
 		if field.src != "" {
 			*field.dst = field.src
+			if sources != nil {
+				sources[field.name] = scope
+			}
 		}
 	}
 	if v.Concurrency != 0 {
 		s.Concurrency = v.Concurrency
+		if sources != nil {
+			sources["concurrency"] = scope
+		}
 	}
 }
 
@@ -245,6 +262,9 @@ func readConfig(path string, project bool) (config, error) {
 	if err := cfg.validateKeys(meta, project); err != nil {
 		return config{}, fmt.Errorf("%s: %w", path, err)
 	}
+	if err := cfg.parseRouting(); err != nil {
+		return config{}, fmt.Errorf("%s: %w", path, err)
+	}
 	for _, name := range profileNames(cfg) {
 		s := cfg.Profiles[name]
 		if _, err := cfg.accountHome(s.Account); err != nil {
@@ -271,8 +291,12 @@ func (s Settings) projectSandboxError() error {
 }
 
 func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
-	if keys := meta.Undecoded(); len(keys) != 0 {
-		key := keys[0]
+	for _, key := range meta.Undecoded() {
+		// Categories and nested routing tables are decoded into dynamic values.
+		// parseRouting validates every key in those tables.
+		if key[0] == "routing" || key[0] == "categories" {
+			continue
+		}
 		return unknownSetting(key.String(), len(key) >= 3 && key[0] == "profiles", project)
 	}
 	for _, key := range meta.Keys() {
@@ -295,20 +319,12 @@ func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 			if len(key) == 2 && (!identifier.MatchString(key[1]) || !absolutePath(cfg.Accounts[key[1]])) {
 				return fmt.Errorf("account %q requires an identifier and an absolute CODEX_HOME", key[1])
 			}
-		case key[0] == "categories":
+		case key[0] == "categories" || key[0] == "routing":
 			if project {
+				if key[0] == "routing" {
+					return fmt.Errorf("routing is user-only")
+				}
 				return fmt.Errorf("categories are user-only")
-			}
-			if len(key) == 2 {
-				if key[1] == "" {
-					return fmt.Errorf("category name must be nonempty")
-				}
-				if err := allowedValue("category", key[1], categories...); err != nil {
-					return err
-				}
-				if !identifier.MatchString(cfg.Categories[key[1]]) {
-					return fmt.Errorf("category %q requires a profile name", key[1])
-				}
 			}
 		case key[0] == "profiles":
 			if len(key) >= 2 && !identifier.MatchString(key[1]) {

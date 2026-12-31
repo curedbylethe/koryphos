@@ -19,12 +19,12 @@ import (
 )
 
 const exitHelp = `Exit codes
-  0    Command completed. For wait, the turn finished.
+  0    Command completed. Worker wait finished a turn. Run wait delivered a batch.
   1    Command error.
   3    Worker needs attention or command execution failed.
-  124  Deadline passed while waiting for a worker or running a command.
-  130  Command execution interrupted.
-Worker attention and wait deadlines include the task on stdout. Command execution failures with saved evidence include the result on stdout.`
+  124  Deadline passed while waiting for a worker, waiting on a run, or running a command.
+  130  Command execution or run wait interrupted.
+Worker attention and worker wait deadlines include the task on stdout. Run wait deadlines include the current event envelope on stdout. Command execution failures with saved evidence include the result on stdout.`
 
 type helpTopic struct {
 	name, positionals, description string
@@ -36,12 +36,15 @@ var helpTopics = []helpTopic{
 	{"version", "", "Print the installed version.", false},
 	{"init", "", "Create a project configuration file.", false},
 	{"doctor", "", "Check the local terminal connection, a worker profile, or the standard engineering setup.", true},
-	{"profiles", "", "Use profiles list to find worker profiles.", false},
+	{"profiles", "", "List worker profiles or preview a route.", false},
 	{"profiles list", "", "List the available worker profiles.", false},
+	{"profiles route", "", "Preview routing and local preflight without launching a worker.", true},
 	{"skill", "", "Use skill install to copy the companion skill.", false},
 	{"skill install", "DIR", "Install the companion skill in a new directory.", false},
-	{"run", "", "Use run create to create a run.", false},
+	{"run", "", "Create a run or observe run-wide events.", false},
 	{"run create", "RUN", "Create a run in the current Git repository.", true},
+	{"run events", "RUN", "Read current actions and committed events as compact JSON.", true},
+	{"run wait", "RUN", "Wait for a run-wide supervision batch as compact JSON.", true},
 	{"status", "RUN", "Show the saved run and its objectives.", false},
 	{"resume", "RUN", "Check the run against Git and the terminal session.", false},
 	{"analytics", "RUN", "Summarize saved run timing and evidence coverage as JSON.", false},
@@ -51,13 +54,13 @@ var helpTopics = []helpTopic{
 	{"command recover", "RUN TASK", "Release an unresolved reservation after confirming the command and its descendants stopped.", true},
 	{"result", "RUN TASK", "Export saved evidence for an attempt as versioned JSON.", true},
 	{"worker", "", "Use a worker subcommand to supervise a task.", false},
-	{"worker start", "RUN TASK", "Start a worker and submit its brief when ready.", true},
-	{"worker send", "RUN TASK", "Send a pending brief or start a new attempt on an idle worker.", true},
+	{"worker start", "RUN TASK", "Start a fresh worker, optionally targeting a review candidate or -resume-from [RUN/]TASK.", true},
+	{"worker send", "RUN TASK", "Send a pending brief or reserve the next attempt and review scope.", true},
 	{"worker wait", "RUN TASK", "Wait for a worker turn to finish or need attention.", true},
 	{"worker inspect", "RUN TASK", "Show the worker's terminal state and screen.", false},
 	{"worker result", "RUN TASK", "Read the stored final response for an attempt.", true},
-	{"worker report", "RUN TASK", "Record a report using a file or the stored response.", true},
-	{"worker review", "RUN TASK", "Accept the reported work at a verified Git revision.", true},
+	{"worker report", "RUN TASK", "Record a report and optionally publish a clean -revision candidate.", true},
+	{"worker review", "RUN TASK", "Record a review disposition at a verified Git revision.", true},
 	{"worker retire", "RUN TASK", "Release a worker's slot and worktree reservation.", true},
 	{"turn", "STATE_HOME RUN TASK", "Store a harness response from stdin (internal).", false},
 }
@@ -151,6 +154,13 @@ type resultError struct {
 	code  int
 }
 
+type runStatus struct {
+	*runs.Run
+	Objectives             *[]runs.ObjectiveStatus `json:"objectives,omitempty"`
+	ObjectivesError        string                  `json:"objectives_error,omitempty"`
+	objectivesErrorBounded bool
+}
+
 func execute(args []string, stdout, stderr io.Writer, terminal terminalAPI) int {
 	return executeWithInput(args, os.Stdin, stdout, stderr, terminal)
 }
@@ -168,8 +178,12 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 			switch topic.name {
 			case "doctor":
 				_, err = c.command([]string{"doctor", "-h"})
+			case "profiles route":
+				_, err = profilesRoute(helpArgs)
 			case "run create":
 				_, err = createRun("", helpArgs)
+			case "run events", "run wait":
+				_, err = c.runEvents(strings.TrimPrefix(topic.name, "run "), "", helpArgs)
 			case "result":
 				_, err = attemptResult("", "", helpArgs)
 			case "command run", "command accept", "command recover":
@@ -190,7 +204,15 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 	}
 	if len(args) > 0 && args[0] == "turn" {
 		if err := receiveTurn(args[1:], stdin); err != nil {
-			fmt.Fprintln(stderr, "cannot store turn:", strings.Join(strings.Fields(err.Error()), " "))
+			diagnostic, ok := runs.PublicLedgerLoadError(err)
+			if !ok {
+				if errors.Is(err, runs.ErrLedgerLoad) {
+					diagnostic = "[redacted: incomplete session lookup]"
+				} else {
+					diagnostic = err.Error()
+				}
+			}
+			fmt.Fprintln(stderr, "cannot store turn:", strings.Join(strings.Fields(diagnostic), " "))
 		}
 		return 0
 	}
@@ -209,11 +231,22 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 	if errors.As(err, &result) {
 		value, code = result.value, result.code
 	}
+	var private map[string]bool
+	var lookupErr error
+	if runID := sessionOutputRun(args); positional(runID) {
+		private, lookupErr = runs.PrivateSessionIDs(runID)
+	}
 	if err == nil || result.value != nil {
-		err = errors.Join(err, json.NewEncoder(stdout).Encode(value))
+		err = errors.Join(err, json.NewEncoder(stdout).Encode(redactSessionOutput(value, private, lookupErr)))
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		diagnostic, ok := runs.PublicLedgerLoadError(err)
+		if ok {
+			diagnostic = privateSessionRedactor(private).Replace(diagnostic)
+		} else {
+			diagnostic = sessionOutputRedactor(private, lookupErr)(err.Error())
+		}
+		fmt.Fprintln(stderr, diagnostic)
 		return code
 	}
 	return 0
@@ -242,8 +275,8 @@ func (c cli) command(args []string) (any, error) {
 		}
 	case "doctor":
 		set := flags("doctor")
-		name := set.String("profile", "", "worker profile to check (empty checks the local connection and available tools)")
-		engineering := set.Bool("engineering", false, "report local engineering setup evidence read-only (incompatible with -profile)")
+		name := set.String("profile", "", "worker profile to check. Without -engineering, omit -profile to check the local connection and available tools. With -engineering, -profile \"\" resolves the default profile and skips transport checks.")
+		engineering := set.Bool("engineering", false, "report read-only engineering setup evidence, optionally scoped by -profile")
 		if err := parse(set, args[1:]); err != nil {
 			return nil, err
 		}
@@ -251,7 +284,7 @@ func (c cli) command(args []string) (any, error) {
 		set.Visit(func(option *flag.Flag) { profileSelected = profileSelected || option.Name == "profile" })
 		if *engineering {
 			if profileSelected {
-				return nil, errors.New("doctor: -engineering and -profile cannot be combined")
+				return checkProfileEngineering(*name)
 			}
 			return checkEngineering(), nil
 		}
@@ -288,6 +321,9 @@ func (c cli) command(args []string) (any, error) {
 		}
 		return result, nil
 	case "init", "profiles":
+		if args[0] == "profiles" && len(args) >= 2 && args[1] == "route" {
+			return profilesRoute(args[2:])
+		}
 		if (args[0] == "init" && len(args) == 1) ||
 			(args[0] == "profiles" && len(args) == 2 && args[1] == "list") {
 			root, err := gitRoot(".")
@@ -308,26 +344,31 @@ func (c cli) command(args []string) (any, error) {
 			return pathResult{args[2]}, installSkill(args[2])
 		}
 	case "run":
-		if len(args) >= 3 && args[1] == "create" && positional(args[2]) {
-			return createRun(args[2], args[3:])
+		if len(args) >= 3 && positional(args[2]) {
+			switch args[1] {
+			case "create":
+				return createRun(args[2], args[3:])
+			case "events", "wait":
+				return c.runEvents(args[1], args[2], args[3:])
+			}
 		}
 	case "status", "resume":
 		if len(args) == 2 && positional(args[1]) {
 			if args[0] == "resume" {
-				return c.resume(args[1])
+				return c.checkRoutedExits(args[1]).resume(args[1])
 			}
 			run, err := runs.Load(args[1])
 			if err != nil {
 				return nil, err
 			}
 			objectives, err := run.Objectives()
-			result := struct {
-				*runs.Run
-				Objectives      *[]runs.ObjectiveStatus `json:"objectives,omitempty"`
-				ObjectivesError string                  `json:"objectives_error,omitempty"`
-			}{Run: run}
+			result := runStatus{Run: run}
 			if err != nil {
-				result.ObjectivesError = err.Error()
+				if pub, ok := runs.PublicLedgerLoadError(err); ok {
+					result.ObjectivesError, result.objectivesErrorBounded = pub, true
+				} else {
+					result.ObjectivesError = err.Error()
+				}
 			} else {
 				result.Objectives = &objectives
 			}
@@ -351,7 +392,7 @@ func (c cli) command(args []string) (any, error) {
 		}
 	case "worker":
 		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {
-			return c.worker(args[1], args[2], args[3], args[4:])
+			return c.checkRoutedExits(args[2]).worker(args[1], args[2], args[3], args[4:])
 		}
 	}
 	return nil, errors.New("invalid command or positionals, see koryphos help")

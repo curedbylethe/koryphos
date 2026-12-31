@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ProcessIdentity distinguishes the launched process from a reused PID.
@@ -38,27 +39,50 @@ func (c cli) processIdentity(id, ps string) ProcessIdentity {
 
 // Gone checks whether the saved PID still belongs to the same process.
 func (p ProcessIdentity) Gone() (bool, error) {
-	return p.gone("/bin/ps")
+	return p.GoneContext(context.Background())
+}
+
+// GoneContext checks the saved process identity within ctx.
+func (p ProcessIdentity) GoneContext(ctx context.Context) (bool, error) {
+	return p.goneContext(ctx, "/bin/ps")
 }
 
 func (p ProcessIdentity) gone(ps string) (bool, error) {
+	return p.goneContext(context.Background(), ps)
+}
+
+func (p ProcessIdentity) goneContext(ctx context.Context, ps string) (bool, error) {
 	if p.PID <= 0 || p.StartTime == "" {
 		return false, errors.New("incomplete process identity")
 	}
-	start, err := processStart(ps, p.PID)
+	start, err := processStartContext(ctx, ps, p.PID)
 	return err == nil && start != p.StartTime, err
 }
 
 func processStart(ps string, pid int) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	return processStartContext(context.Background(), ps, pid)
+}
+
+func processStartContext(parent context.Context, ps string, pid int) (string, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ps, "-o", "lstart=", "-p", strconv.Itoa(pid))
 	// Managers can resume a run with a different locale or time zone.
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C", "TZ=UTC")
+	cmd.WaitDelay = time.Second
+	if parent.Done() != nil {
+		cmd.WaitDelay = 20 * time.Millisecond
+	}
 	out, err := cmd.Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("ps for PID %d: %w", pid, ctx.Err())
+		}
 		var exit *exec.ExitError
-		if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == 1 && len(out) == 0 && len(exit.Stderr) == 0 {
+		if errors.As(err, &exit) && exit.ExitCode() == 1 && len(out) == 0 && len(exit.Stderr) == 0 {
 			return "", nil
 		}
 		return "", fmt.Errorf("ps for PID %d: %w", pid, err)

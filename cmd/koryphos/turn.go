@@ -74,7 +74,7 @@ func receiveTurn(args []string, stdin io.Reader) error {
 
 	stateHome, runID, taskID := args[0], args[1], args[2]
 	ignored := errors.New("unmatched Codex session")
-	err = runs.UpdateResponse(stateHome, runID, func(run *runs.Run) error {
+	err = runs.UpdateSessionResponse(stateHome, runID, func(run *runs.Run) error {
 		task := run.Tasks[taskID]
 		if task == nil {
 			return fmt.Errorf("unknown task %q in run %q", taskID, runID)
@@ -88,6 +88,12 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		}
 		if record.Harness != "" && record.Harness != harness {
 			return errors.New("completion payload is from a different harness")
+		}
+		if task.Session != nil && task.Session.Mode == runs.SessionResumed && session != task.Session.SessionID {
+			return errors.New("completion payload is from a different session")
+		}
+		if err := run.CheckReviewSession(task, session); err != nil {
+			return err
 		}
 		attempt := submittedAttempt(task, record.Dispatch)
 		knownSession, foreignSession := false, false
@@ -136,19 +142,33 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		if attempt < 1 {
 			return errors.New("no submitted brief for completion payload")
 		}
+		prior := task.Attempts[attempt].Response
+		if prior != nil && prior.Turn == turn && prior.Session == session &&
+			prior.Terminal == record.ID && prior.Bytes == len(*message) {
+			if text, err := run.ResponseText(*prior); err == nil && text == *message {
+				return runs.ErrUnchanged
+			}
+		}
 		if err := run.StoreResponse(task, runs.Response{
 			Attempt: attempt, Session: session, Turn: turn, Terminal: record.ID,
 		}, *message); err != nil {
 			return err
 		}
-		if attempt == task.Attempt {
+		// A repeated turn ID can refresh the response text without proving
+		// that the worker's current turn or delivery has changed.
+		if attempt == task.Attempt && knownAttempt == 0 {
 			record.Turn = finished
+			before := record
 			if record.Dispatch == sending {
 				recordDelivery(task, "response", task.Attempts[attempt].Response.ReceivedAt)
 				record.Dispatch = submitted // Only a delivered brief gets an answer.
 				applyObservation(task, &record, nil)
 			}
-			return storeTerminal(task, record)
+			if err := storeTerminal(task, record); err != nil {
+				return err
+			}
+			observeDispatchAttribution(run, task, before)
+			return nil
 		}
 		return nil
 	})

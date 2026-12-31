@@ -2,8 +2,10 @@
 
 ## For every round
 
-- Objective, task ID, worktree, base and exact commit under review
-- Review type, round number and objective budget used
+- Objective, producer task, worktree, base revision and exact candidate ID or SHA
+- Full or targeted scope, round number and objective budget used
+- Route category, phase, profile and permissions for the fresh reviewer
+- Reviewer task, disposition to record after verification, and evidence references
 - Acceptance criteria and behavior that must hold
 - Threat model and named sources of input in scope, such as a caller, file or service
 - Earlier findings, the manager's decisions and their reasons

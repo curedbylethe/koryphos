@@ -54,7 +54,7 @@ func (task *Task) roundsUsed() int {
 	return used
 }
 
-func (r *Run) reserveReviewRound(task *Task, reason string) error {
+func (r *Run) reserveReviewRound(task *Task, reason, scope, candidate string) error {
 	reason = strings.TrimSpace(reason)
 	if task.Reviews == "" {
 		if reason != "" {
@@ -79,19 +79,21 @@ func (r *Run) reserveReviewRound(task *Task, reason string) error {
 		return fmt.Errorf("objective %q used %d review rounds. Decide on the findings, simplify, narrow the scope, record follow-ups, escalate, or give a reason with -over-budget", task.Objective, used)
 	}
 	task.ExtraRounds = append(task.ExtraRounds, ExtraRound{Round: used + 1, Reason: reason})
+	r.recordException(task, candidate, "review_budget_over_limit", reason, scope, "")
 	return nil
 }
 
 // ObjectiveStatus summarizes an objective represented in the requested run.
 type ObjectiveStatus struct {
-	Objective        string       `json:"objective"`
-	CurrentTask      string       `json:"current_task"`
-	RoundsUsed       int          `json:"rounds_used"`
-	Budget           int          `json:"budget"`
-	ExtraRounds      []ExtraRound `json:"extra_rounds"`
-	AcceptedRevision string       `json:"accepted_revision"`
-	Current          *bool        `json:"current,omitempty"`
-	CurrentError     string       `json:"current_error,omitempty"`
+	Attribution      *AttributionSummary `json:"attribution,omitempty"`
+	Objective        string              `json:"objective"`
+	CurrentTask      string              `json:"current_task"`
+	RoundsUsed       int                 `json:"rounds_used"`
+	Budget           int                 `json:"budget"`
+	ExtraRounds      []ExtraRound        `json:"extra_rounds"`
+	AcceptedRevision string              `json:"accepted_revision"`
+	Current          *bool               `json:"current,omitempty"`
+	CurrentError     string              `json:"current_error,omitempty"`
 }
 
 type taskLocation struct {
@@ -153,9 +155,19 @@ func (r *Run) Objectives() ([]ObjectiveStatus, error) {
 			return nil, err
 		}
 	}
+	attribution := make(map[string]*objectiveAttribution, len(histories))
+	for objective := range histories {
+		attribution[objective] = &objectiveAttribution{}
+	}
+	if len(attribution) != 0 {
+		if err := r.attributionHistory(attribution); err != nil {
+			return nil, err
+		}
+	}
 	statuses := make([]ObjectiveStatus, 0, len(histories))
 	for _, h := range histories {
 		status := h.status
+		status.Attribution = objectiveAttributionSummary(attribution[status.Objective])
 		if h.current.task != nil {
 			status.CurrentTask = h.current.ref()
 		}

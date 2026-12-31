@@ -7,8 +7,54 @@ import (
 
 // Handoff records the Git evidence in the predecessor's worktree at reservation.
 type Handoff struct {
-	Head  string   `json:"head"`
-	Paths []string `json:"paths"`
+	Head  string        `json:"head"`
+	Paths []string      `json:"paths"`
+	Route *RouteHandoff `json:"routing,omitempty"`
+}
+
+// RouteHandoff records only the predecessor evidence needed to orient a fresh
+// worker. The new brief supplies authorized scope.
+type RouteHandoff struct {
+	Objective     string `json:"objective"`
+	Previous      string `json:"previous"`
+	FromProfile   string `json:"from_profile"`
+	ToProfile     string `json:"to_profile"`
+	FromHarness   string `json:"from_harness"`
+	ToHarness     string `json:"to_harness"`
+	Phase         string `json:"phase"`
+	Outcome       string `json:"outcome,omitempty"`
+	Evidence      string `json:"evidence_ref,omitempty"`
+	PreviousState string `json:"previous_state"`
+}
+
+func (h *Handoff) routedBrief(brief string, task, previous *Task) string {
+	old, next := previous.Route, task.Route
+	if old.Settings.Harness == next.Settings.Harness && old.SelectedProfile == next.SelectedProfile &&
+		old.Phase == next.Phase && old.Category == next.Category {
+		return brief
+	}
+	h.Route = &RouteHandoff{
+		Objective: task.Objective, Previous: task.Replaces, FromProfile: old.SelectedProfile, ToProfile: next.SelectedProfile,
+		FromHarness: old.Settings.Harness, ToHarness: next.Settings.Harness, Phase: next.Phase,
+		Outcome: next.Cause, Evidence: next.EvidenceRef, PreviousState: previous.State,
+	}
+	var text strings.Builder
+	text.WriteString(brief)
+	fmt.Fprintf(&text, "\n\nRouting handoff for objective %q. The brief above defines your authorized scope.\n"+
+		"Predecessor %q (%s/%s) was %s. This fresh worker uses %s/%s in phase %s.\n"+
+		"Predecessor HEAD %s. Changed paths:", task.Objective, task.Replaces, old.Settings.Harness,
+		old.SelectedProfile, previous.State, next.Settings.Harness, next.SelectedProfile, next.Phase, h.Head)
+	for _, path := range h.Paths[:min(20, len(h.Paths))] {
+		fmt.Fprintf(&text, " %q", path)
+	}
+	if len(h.Paths) > 20 {
+		fmt.Fprintf(&text, " (%d more in the run ledger)", len(h.Paths)-20)
+	}
+	if next.EvidenceRef != "" {
+		fmt.Fprintf(&text, "\nRouting outcome %q. See recorded evidence %q and predecessor attempt %d for prior results.",
+			next.Cause, next.EvidenceRef, previous.Attempt)
+	}
+	return text.String()
 }
 
 func (r *Run) readHandoff(ref, reviews string) (string, string, *Handoff, error) {
@@ -99,4 +145,15 @@ func snapshotHandoff(tree, repo string) (*Handoff, error) {
 		}
 	}
 	return &Handoff{Head: head, Paths: paths}, nil
+}
+
+// sessionHandoff adds only ledger references and the verified destination HEAD.
+// Native IDs, terminal output and predecessor instructions stay out of it.
+func sessionHandoff(task, previous *Task, brief string) string {
+	detail := ""
+	if previous != nil {
+		detail = fmt.Sprintf(" See the predecessor's recorded report and attempt %d for prior work.", previous.Attempt)
+	}
+	return fmt.Sprintf("%s\n\nSession handoff from %s. Fresh session because %s. Checkout HEAD %s.%s The brief above defines your authorized scope.",
+		brief, task.Session.Predecessor, task.Session.InvalidatedReason, task.Start, detail)
 }

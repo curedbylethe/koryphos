@@ -39,6 +39,71 @@ the response, run `koryphos worker report demo reader` to save it as the report
 and free the slot and worktree reservation. Close the idle worker tab when you
 are done with it.
 
+## Preview a route and wait across a run
+
+Use the `demo` run and `$brief` from the read-only example before launching
+`reader`. This example uses `jq` to read the token and cursor.
+
+```sh
+koryphos profiles route -category documentation -tree . -sandbox read-only
+```
+
+Check the selected profile, effective sandbox and route decisions.
+Use the same inputs to launch after checking the start preview.
+
+```sh
+preview=$(koryphos worker start demo reader -category documentation -tree . \
+  -sandbox read-only -brief "$brief" -dry-run)
+printf '%s\n' "$preview"
+```
+
+```sh
+token=$(printf '%s\n' "$preview" | jq -er '.route.preview_token') &&
+  koryphos worker start demo reader -category documentation -tree . \
+    -sandbox read-only -brief "$brief" -route-token "$token"
+```
+
+To observe the next change, read the current actions and then pass the
+checkpoint to wait. If the current items already call for action, handle
+them before waiting for a change.
+
+```sh
+page=$(koryphos run events demo)
+printf '%s\n' "$page"
+cursor=$(printf '%s\n' "$page" | jq -er '.cursor') &&
+  koryphos run wait demo -any -since "$cursor" -timeout 2m
+```
+
+See [run-wide supervision](operations.md#supervise-a-run) for paging,
+resets and exit codes.
+
+## Continue a Codex session
+
+Use the original `demo reader` from [the read-only example](#start-a-read-only-worker).
+Verify its response, report it and close the idle worker's terminal.
+Wait for the Codex process to exit. Continue within 30 minutes from the
+same unchanged worktree and with the original profile settings.
+
+```sh
+next_brief=$(mktemp)
+printf '%s\n' 'List prerequisites for the setup steps. Cite repository files and leave them unchanged.' > "$next_brief"
+koryphos worker start demo reader-next -tree . -sandbox read-only \
+  -resume-from reader -brief "$next_brief" -dry-run
+```
+
+If `session.mode` is `resumed`, launch with the same flags and omit
+`-dry-run`. To allow a separate fresh session if reuse becomes ineligible,
+preview and launch with `-fallback-fresh`.
+
+```sh
+koryphos worker start demo reader-next -tree . -sandbox read-only \
+  -resume-from reader -fallback-fresh -brief "$next_brief" -dry-run
+```
+
+Inspect the mode and reason. If you approve that plan, omit `-dry-run`
+and keep the same flags. Use one launch for the new task ID. Refer to
+[session recovery](operations.md#continue-a-native-session) if reuse fails.
+
 ## Run a local verification command
 
 Use a build that lists `command` and `analytics` in `koryphos -h`. From the
@@ -143,8 +208,7 @@ git diff HEAD...docs/setup-notes
 
 The diff compares the worker branch with its merge base in the manager
 checkout. If the worker left changes uncommitted, inspect them separately
-before accepting a revision. When you have verified the work, run
-`koryphos worker report setup-notes writer`.
+before accepting a revision. A candidate requires a clean checkout.
 
 ### Review and accept the exact commit
 
@@ -153,9 +217,17 @@ sending the reviewer the SHA.
 
 ```sh
 reviewed_sha=$(git -C ../setup-notes rev-parse HEAD)
+koryphos worker report setup-notes writer -revision "$reviewed_sha"
+```
+
+After the report succeeds, launch the independent reviewer.
+
+```sh
 review_brief=$(mktemp)
 printf 'Review commit %s. Verify the setup steps against the repository. Report any reproducible issue with a file reference. Leave files unchanged.\n' "$reviewed_sha" > "$review_brief"
-koryphos worker start setup-notes reviewer -reviews writer -tree ../setup-notes -sandbox read-only -brief "$review_brief"
+koryphos worker start setup-notes reviewer -reviews writer -tree ../setup-notes \
+  -sandbox read-only -fresh-session -review-scope full -candidate "$reviewed_sha" \
+  -brief "$review_brief"
 ```
 
 After successful delivery, wait for the reviewer, inspect its answer and record
@@ -167,14 +239,27 @@ koryphos worker result setup-notes reviewer
 ```
 
 After checking the review response, run `koryphos worker report setup-notes reviewer`.
-If the revision passes review and your own checks, record the acceptance.
+Choose one disposition for this full review. If the report and your own
+checks confirm a defect, use a finding ID from your reviewed evidence.
+This example assumes you confirmed a missing setup prerequisite.
 
 ```sh
-koryphos worker review setup-notes writer -revision "$reviewed_sha"
+koryphos worker review setup-notes writer -revision "$reviewed_sha" \
+  -decision changes-requested -reviewer reviewer -scope full \
+  -finding missing-prerequisite -reason "Setup omits a required prerequisite" \
+  -op-id demo-full-changes
+```
+
+If the revision passes instead, record acceptance.
+
+```sh
+koryphos worker review setup-notes writer -revision "$reviewed_sha" \
+  -decision accept -reviewer reviewer -scope full -op-id demo-full-accept
 koryphos status setup-notes
 ```
 
-Check the accepted commit under `objectives`. For findings that require changes,
-see [bounded reviews](operations.md#run-bounded-reviews). If another task depends
+Check the accepted commit under `objectives`. For remediation, publish a
+new candidate before its targeted review. See
+[bounded reviews](operations.md#run-bounded-reviews). If another task depends
 on this change, use `-after writer` and prepare its worktree from a base that
 contains the accepted commit.

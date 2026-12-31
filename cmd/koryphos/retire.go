@@ -24,17 +24,25 @@ func (c cli) retire(runID, taskID, reason string, confirmStopped bool) (*runs.Ta
 	}
 	check, err := c.retirementEvidence(previous, confirmStopped)
 	if err != nil {
-		return nil, err
+		return nil, sessionDiagnostic(previous, err)
 	}
 	if check.confirmed {
 		reason += " (manager confirmed worker stopped)"
 	}
-	run, err := runs.Update(runID, func(run *runs.Run) error {
+	revision := runs.ProbeCheckpointRevision(runID, previous)
+	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
 		current := run.Tasks[taskID]
 		if current == nil || !sameObservationSnapshot(current, previous) {
 			return errors.New("worker changed while verifying retirement eligibility")
 		}
 		observeWorkerCompletion(current, check.record)
+		current.Checkpoint(revision)
+		if record, err := recordedTerminal(current); err == nil {
+			if check.exited {
+				record.Status = "exited"
+			}
+			run.ObserveReviewerLaunch(current, preDeliveryStartupFailure(record, current.Attempts[current.Attempt]))
+		}
 		return run.Retire(taskID, reason)
 	})
 	if err != nil {
@@ -45,6 +53,7 @@ func (c cli) retire(runID, taskID, reason string, confirmStopped bool) (*runs.Ta
 
 type retirementCheck struct {
 	confirmed bool
+	exited    bool
 	record    terminalRecord
 }
 
@@ -60,13 +69,22 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (retiremen
 		return retirementCheck{}, err
 	}
 	if record.Status == "exited" {
-		return retirementCheck{}, nil
+		c.verifyPendingSessionExit(task, &record)
+		if record.Status == "exited" {
+			return retirementCheck{exited: true}, nil
+		}
 	}
 	observed, inspectErr := c.observe(record)
 	if inspectErr == nil && observed.Status == "exited" {
-		return retirementCheck{}, nil
+		exit := record
+		exit.Terminal = observed
+		c.verifyPendingSessionExit(task, &exit)
+		if exit.Status == "exited" {
+			return retirementCheck{exited: true}, nil
+		}
+		return retirementCheck{}, errors.New("resumed worker exit is unverified")
 	}
-	next := withObservation(task, record, observed, inspectErr)
+	next, accepted := observeSample(task, record, observed, inspectErr)
 
 	hasProcess := record.PID != 0 || record.StartTime != ""
 	var processErr error
@@ -74,7 +92,7 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (retiremen
 		var gone bool
 		gone, processErr = c.terminal.processGone(record.ProcessIdentity)
 		if gone && processErr == nil {
-			return retirementCheck{record: next}, nil
+			return retirementCheck{record: next, exited: true}, nil
 		}
 	}
 
@@ -95,6 +113,8 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (retiremen
 	}
 
 	switch {
+	case !accepted:
+		return retirementCheck{}, errors.New("terminal observation is stale")
 	case next.Status == "working":
 		return retirementCheck{}, errors.New("worker is still working")
 	case next.Status == "blocked" && (next.State == "working" || next.Turn == running):

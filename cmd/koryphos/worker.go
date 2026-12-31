@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -48,11 +49,25 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		next := set.Int("next", 0, "next attempt number for a new instruction")
 		file := set.String("brief", "", "brief file")
 		overBudget := set.String("over-budget", "", "reason for an extra review round")
+		var attribution runs.AttemptAttribution
+		bindAttemptAttribution(set, &attribution)
 		if err := parse(set, args); err != nil {
 			return nil, err
 		}
-		if *next == 0 && *overBudget != "" {
-			return nil, errors.New("-over-budget requires -next")
+		if *next == 0 && set.NFlag() != 0 {
+			var needsNext bool
+			set.Visit(func(f *flag.Flag) {
+				switch f.Name {
+				case "review-scope", "candidate", "cause", "because":
+					needsNext = true
+				}
+			})
+			if *overBudget != "" {
+				return nil, errors.New("-over-budget requires -next")
+			}
+			if needsNext {
+				return nil, errors.New("review attribution flags require -next")
+			}
 		}
 		brief, err := readInput("brief", *file)
 		if err != nil {
@@ -62,18 +77,42 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		var settings profile.Settings
-		if err := json.Unmarshal(task.Config, &settings); err != nil {
-			return nil, fmt.Errorf("read recorded worker settings: %w", err)
-		}
-		brief = prepareBrief(settings, brief)
 		if *next != 0 {
-			task, err = c.followUp(runID, task, *next, brief, *overBudget)
+			if err := validateAttemptAttribution(set, attribution, task.Reviews != "", true); err != nil {
+				return nil, err
+			}
+			task, err = c.followUp(runID, task, *next, brief, *overBudget, attribution)
 			if err != nil {
 				return nil, err
 			}
+			return c.dispatchReservedBrief(runID, task)
 		}
-		return c.dispatch(runID, task, brief)
+		if task.Attempt == 1 && task.Session != nil && task.Session.Mode == runs.SessionResumed {
+			if task.Session.BriefDigests[1] != runs.InstructionDigest(brief) {
+				return nil, errors.New("brief differs from the reserved brief")
+			}
+			return c.dispatchSessionBrief(runID, task, brief)
+		}
+		digest := task.InstructionDigest()
+		if task.Session != nil && task.Session.Mode == runs.SessionFallbackFresh && task.Session.BriefDigests[task.Attempt] != "" {
+			digest = task.Session.BriefDigests[task.Attempt]
+		}
+		if digest != "" {
+			if digest != runs.InstructionDigest(brief) {
+				return nil, errors.New("brief differs from the reserved brief")
+			}
+			if (task.Route != nil && task.Route.ReservedBriefDigest != "") || task.Session != nil {
+				return c.dispatchReservedBrief(runID, task)
+			}
+		}
+		if task.Route != nil && task.Attempt == 1 && task.Handoff != nil && task.Handoff.Route != nil {
+			return nil, errors.New("cannot verify the legacy routing handoff in the reserved brief. Use worker retire and start a replacement")
+		}
+		prepared, err := prepareRecordedBrief(task, brief)
+		if err != nil {
+			return nil, err
+		}
+		return c.dispatch(runID, task, prepared)
 	case "wait":
 		timeout := set.Duration("timeout", 30*time.Second, "maximum wait")
 		if err := parse(set, args); err != nil {
@@ -92,15 +131,19 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		return c.workerResult(runID, taskID, args)
 	case "report":
 		file := set.String("file", "", "report file")
+		revision := set.String("revision", "", "clean candidate Git revision")
 		confirmStopped := set.Bool("confirm-stopped", false, "verify terminal exit before reporting")
 		if err := parse(set, args); err != nil {
 			return nil, err
 		}
 		var report string
-		var fileProvided bool
+		var fileProvided, revisionProvided bool
 		set.Visit(func(f *flag.Flag) {
 			if f.Name == "file" {
 				fileProvided = true
+			}
+			if f.Name == "revision" {
+				revisionProvided = true
 			}
 		})
 		if fileProvided {
@@ -110,7 +153,10 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 				return nil, err
 			}
 		}
-		return c.report(runID, taskID, report, *confirmStopped)
+		if revisionProvided && *revision == "" {
+			return nil, errors.New("-revision requires a full Git SHA")
+		}
+		return c.report(runID, taskID, report, *confirmStopped, *revision)
 	case "retire":
 		reason := set.String("reason", "", "reason for retiring the worker")
 		confirmStopped := set.Bool("confirm-stopped", false, "confirm the worker stopped when no identity can be verified")
@@ -119,45 +165,40 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		}
 		return c.retire(runID, taskID, *reason, *confirmStopped)
 	case "review":
-		revision := set.String("revision", "", "reviewed Git revision")
-		if err := parse(set, args); err != nil {
-			return nil, err
-		}
-		if *revision == "" {
-			return nil, errors.New("-revision is required")
-		}
-		if _, err := refreshGit(runID); err != nil {
-			return nil, err
-		}
-		run, err := runs.Update(runID, func(run *runs.Run) error {
-			task := run.Tasks[taskID]
-			if task == nil || task.State != "reported" || strings.TrimSpace(task.Report) == "" {
-				return fmt.Errorf("task %q requires an explicit report before review", taskID)
-			}
-			return run.Review(taskID, *revision)
-		})
-		if err != nil {
-			return nil, err
-		}
-		return run.Tasks[taskID], nil
+		return reviewDisposition(runID, taskID, args)
 	default:
 		return nil, fmt.Errorf("unknown worker command %q", action)
 	}
 }
 
-func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget string) (*runs.Task, error) {
+func (c cli) followUp(runID string, task *runs.Task, next int, instruction, overBudget string, attribution ...runs.AttemptAttribution) (*runs.Task, error) {
 	if task.Attempt+1 != next || (task.State != "active" && task.State != "blocked" && task.State != "uncertain") {
 		return nil, errors.New("expected next attempt on a live task")
 	}
+	prefix, err := prepareRecordedBrief(task, "")
+	if err != nil {
+		return nil, err
+	}
+	brief := prefix + instruction
+	digest := runs.InstructionDigest(instruction)
 	for attempt := 1; attempt <= task.Attempt; attempt++ {
-		if attempt < task.Attempt && task.Attempts[attempt].Brief == "" {
-			continue // Older versions did not record it.
+		savedDigest := task.InstructionDigestForAttempt(attempt)
+		if task.Session != nil && task.Session.BriefDigests[attempt] != "" {
+			savedDigest = task.Session.BriefDigests[attempt]
 		}
-		earlier, err := attemptBrief(task, attempt)
-		if err != nil {
-			return nil, fmt.Errorf("cannot rule out a repeated brief: %w. Use worker retire and start a replacement", err)
+		repeated := savedDigest == digest
+		if !repeated && (attempt == task.Attempt || task.Attempts[attempt].Brief != "") {
+			earlier, err := attemptBrief(task, attempt)
+			if err != nil {
+				return nil, fmt.Errorf("cannot rule out a repeated brief: %w. Use worker retire and start a replacement", err)
+			}
+			if savedDigest == "" {
+				repeated = sameRecordedInstruction(earlier, prefix, brief, digest)
+			} else {
+				repeated = earlier == strings.TrimSpace(brief)
+			}
 		}
-		if earlier == strings.TrimSpace(brief) {
+		if repeated {
 			return nil, fmt.Errorf("brief is identical to the brief of attempt %d. Use worker wait to check that attempt, or say in the new brief why the work continues", attempt)
 		}
 	}
@@ -172,9 +213,9 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 		return nil, errors.New("verify the previous submission before a follow-up")
 	}
 	observed, inspectErr := c.observe(record)
-	currentRecord := withObservation(task, record, observed, inspectErr)
-	if inspectErr != nil || currentRecord.Status != "idle" || !turnOver(currentRecord.Turn) {
-		saved, err := recordObservation(runID, task, record, observed, inspectErr, "")
+	currentRecord, accepted := observeSample(task, record, observed, inspectErr)
+	if !accepted || inspectErr != nil || currentRecord.Status != "idle" || !turnOver(currentRecord.Turn) {
+		saved, err := c.recordObservation(runID, task, record, observed, inspectErr, "")
 		if err != nil {
 			return nil, err
 		}
@@ -193,13 +234,19 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 		history := current.Attempts[current.Attempt]
 		history.Evidence.Outcome, history.Evidence.Blockers = workerOutcome(current, currentRecord)
 		current.SaveAttempt(current.Attempt, history)
-		if err := run.FollowUp(current, brief, overBudget); err != nil {
+		if err := run.CheckSessionBrief(current, digest); err != nil {
 			return err
 		}
+		if err := run.FollowUp(current, brief, overBudget, attribution...); err != nil {
+			return err
+		}
+		current.SaveInstructionDigest(digest)
+		current.SaveSessionInstructionDigest(digest)
 		entry := current.Attempts[current.Attempt]
 		entry.Evidence.ReservedRevision = revision
 		current.SaveAttempt(current.Attempt, entry)
 		currentRecord.Dispatch, currentRecord.Turn = pending, notStarted
+		currentRecord.DeliveryUncertain = false
 		currentRecord.BaselineState, currentRecord.BaselineSequence = "", ""
 		applyObservation(current, &currentRecord, nil)
 		return storeTerminal(current, currentRecord)
@@ -210,7 +257,7 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 	return run.Tasks[task.ID], nil
 }
 
-func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Task, error) {
+func (c cli) report(runID, taskID, report string, confirmStopped bool, revision ...string) (*runs.Task, error) {
 	previous, err := loadTask(runID, taskID)
 	if err != nil {
 		return nil, err
@@ -224,12 +271,12 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		}
 		if current.Attempt != previous.Attempt || sameSnapshot(current, previous) ||
 			current.Attempts[current.Attempt].Response == nil {
-			return nil, checkErr
+			return nil, sessionDiagnostic(previous, checkErr)
 		}
 		previous = current
 		record, checkErr = c.reportTerminal(previous, confirmStopped)
 		if checkErr != nil {
-			return nil, checkErr
+			return nil, sessionDiagnostic(previous, checkErr)
 		}
 	}
 	if report == "" {
@@ -246,7 +293,8 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		}
 	}
 
-	run, err := runs.Update(runID, func(run *runs.Run) error {
+	checkpoint := runs.ProbeCheckpointRevision(runID, previous)
+	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
 		task := run.Tasks[taskID]
 		if task == nil || !sameSnapshot(task, previous) {
 			return errors.New("worker changed while verifying report eligibility")
@@ -267,6 +315,8 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 			}
 			report = text
 		}
+		before, _ := recordedTerminal(task)
+		record.DeliveryUncertain = record.DeliveryUncertain || before.DeliveryUncertain
 		observeWorkerCompletion(task, record)
 		if err := storeTerminal(task, record); err != nil {
 			return err
@@ -275,20 +325,40 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		if entry.Evidence.Timing.ReportedAt.IsZero() && task.Report == "" {
 			entry.Evidence.Timing.ReportedAt = time.Now().UTC()
 		}
+		task.Checkpoint(checkpoint)
 		entry.Evidence.ReportSource = claimSource
 		task.SaveAttempt(task.Attempt, entry)
+		candidateReport := len(revision) != 0 && revision[0] != ""
+		if candidateReport {
+			if task.State == "reviewed" && strings.EqualFold(task.Reviewed, revision[0]) {
+				return fmt.Errorf("task %q already accepted revision %s", taskID, task.Reviewed)
+			}
+			if err := run.PublishCandidate(task, revision[0]); err != nil {
+				return err
+			}
+		}
+		original := record
+		original.Dispatch = before.Dispatch
+		run.ObserveReviewerLaunch(task, preDeliveryStartupFailure(original, entry))
 		if confirmStopped && task.State == "stale" {
 			applyObservation(task, &record, nil)
 			task.Report = report
+			if candidateReport {
+				task.State, task.Blocker, task.StaleFrom, task.StaleReason = "reported", "", "", ""
+			}
 			return nil
 		}
 		switch task.State {
 		case "active", "blocked", "uncertain", "failed", "reported":
-			task.Report, task.State, task.Blocker = report, "reported", ""
-			return nil
+		case "stale", "reviewed":
+			if !candidateReport || (task.State == "stale" && task.StaleFrom != "reported" && task.StaleFrom != "reviewed") {
+				return fmt.Errorf("cannot report task %q in state %s", taskID, task.State)
+			}
 		default:
 			return fmt.Errorf("cannot report task %q in state %s", taskID, task.State)
 		}
+		task.Report, task.State, task.Blocker, task.StaleFrom, task.StaleReason = report, "reported", "", "", ""
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -305,8 +375,13 @@ func (c cli) reportTerminal(previous *runs.Task, confirmStopped bool) (terminalR
 	if record.Status != "exited" {
 		var observed transport.Terminal
 		observed, inspectErr = c.observe(record)
-		record = withObservation(previous, record, observed, inspectErr)
+		var accepted bool
+		record, accepted = observeSample(previous, record, observed, inspectErr)
+		if !accepted {
+			return record, errors.New("terminal observation is stale")
+		}
 	}
+	c.verifyPendingSessionExit(previous, &record)
 	switch {
 	case confirmStopped:
 		if inspectErr != nil {
@@ -314,6 +389,9 @@ func (c cli) reportTerminal(previous *runs.Task, confirmStopped bool) (terminalR
 		}
 		if record.Status != "exited" {
 			return record, errors.New("recorded terminal has not exited")
+		}
+		if record.Dispatch == sending {
+			record.DeliveryUncertain = true
 		}
 		if record.Dispatch != submitted { // A late answer to a submitted brief is still welcome.
 			record.Dispatch = stopped
@@ -338,8 +416,16 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	set := flags("worker start")
 	file := set.String("brief", "", "worker brief file")
 	tree := set.String("tree", "", "worker Git worktree")
-	name := set.String("profile", "default", "profile name (overrides the category mapping)")
-	category := set.String("category", "", "task category (exploration, mechanical, implementation, review, research, documentation)")
+	var sessionOptions sessionFlags
+	sessionOptions.bind(set)
+	var routeOptions routeFlags
+	routeOptions.bind(set)
+	var attribution runs.AttemptAttribution
+	bindAttemptAttribution(set, &attribution)
+	nonReview := set.Bool("non-review", false, "exclude this objective from review analytics")
+	cooldown := set.String("cooldown-until", "", "manager-confirmed cooldown end and unchanged quota scope for rate_limit_reached (RFC3339)")
+	reconciliation := set.String("reconcile-delivery", "", "evidence reference confirming the original brief's unresolved delivery has been reconciled")
+	token := set.String("route-token", "", "require the same decision as this preview token")
 	var deps []string
 	afterFlag(set, &deps)
 	replaces := set.String("replaces", "", "predecessor task ID or RUN/TASK")
@@ -347,24 +433,18 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	overBudget := set.String("over-budget", "", "reason for an extra review round")
 	pane := set.String("pane", "current", "manager pane")
 	dryRun := set.Bool("dry-run", false, "validate without launching")
-	var invocation, worker profile.Settings
-	settingsFlags(set, "", &invocation)
-	settingsFlags(set, "worker-", &worker)
 	if err := parse(set, args); err != nil {
 		return nil, err
 	}
-	var explicitProfile *string
-	var categoryProvided bool
-	set.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "profile":
-			explicitProfile = name
-		case "category":
-			categoryProvided = true
-		}
-	})
-	if categoryProvided && *category == "" {
-		return nil, errors.New("-category requires a task category")
+	request, err := routeOptions.request(set)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateAttemptAttribution(set, attribution, *reviews != "", false); err != nil {
+		return nil, err
+	}
+	if *nonReview && *reviews != "" {
+		return nil, errors.New("-non-review cannot be combined with -reviews")
 	}
 	if *reviews == "" && *overBudget != "" {
 		return nil, errors.New("-over-budget requires -reviews")
@@ -372,6 +452,16 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	brief, err := readInput("brief", *file)
 	if err != nil {
 		return nil, err
+	}
+	session, err := sessionOptions.admission(runID, *replaces, brief)
+	if err != nil {
+		return nil, err
+	}
+	if session.Predecessor != "" && (*reviews != "" || request.Category == "review") {
+		return nil, runs.SessionReviewIsolation
+	}
+	if session.Predecessor == runID+"/"+taskID {
+		return nil, errors.New("use worker send -next to continue a live task")
 	}
 	run, err := runs.Load(runID)
 	if err != nil {
@@ -391,90 +481,196 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if common != run.Repo {
 		return nil, errors.New("worker tree belongs to a different Git repository")
 	}
-	project := worktree
-	if manager, err := gitRoot("."); err == nil && manager != worktree {
-		if managerCommon, err := gitCommon(manager); err == nil && managerCommon == run.Repo {
-			project = manager
-		}
-	}
-	settings, err := profile.ResolveWorker(project, explicitProfile, *category, invocation, worker)
+	next, err := c.routePredecessor(run, *replaces, attribution.Cause, attribution.Because, *cooldown, *reconciliation, &request, *reviews, brief)
 	if err != nil {
 		return nil, err
 	}
-	if settings.Mode == "exec" {
-		return nil, errors.New("exec mode is unavailable in v0.1.0")
+	project := routeProject(worktree, common)
+	plan, err := profile.ResolveRoute(context.Background(), project, worktree, request)
+	if err != nil {
+		return nil, err
 	}
-	var receiver []string
-	if !*dryRun && (settings.Harness == "codex" || settings.Harness == "claude") {
-		receiver, err = turnReceiver(runID, taskID)
-		if err != nil {
-			return nil, err
+	if session.Predecessor != "" && plan.Category == "review" {
+		return nil, runs.SessionReviewIsolation
+	}
+	if session.Predecessor != "" {
+		session.Resolution = &runs.SessionResolution{
+			Phase: plan.Phase, RequireRoutedTrust: request.RequireRoutedTrust,
+			Invocation: request.Invocation, Worker: request.Worker,
 		}
+	}
+	selection := chooseRoute(plan, next, runID, taskID, worktree)
+	if target := run.Tasks[*reviews]; target != nil {
+		for i := range selection.Decisions {
+			selection.Decisions[i].Objective = target.Objective
+		}
+	}
+	if selection.index < 0 {
+		return routeStop(runID, selection, *dryRun, plan.Routed || (next.previous != nil && next.previous.Route != nil))
+	}
+	if *token != "" && *token != selection.Token {
+		return nil, errors.New("route decision changed. Refresh the routing preview before launching")
+	}
+	reservation := runs.Reservation{
+		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Replaces: *replaces,
+		Reviews: *reviews, OverBudget: *overBudget, Session: session,
+		Attribution: attribution, NonReview: *nonReview,
+	}
+	if err := c.resolveSessionLock(run, &reservation, selection); err != nil {
+		return nil, err
 	}
 	if *dryRun {
-		if _, err := profile.Command(settings, worktree, "", receiver...); err != nil {
-			return nil, err
-		}
-		return struct {
-			DryRun bool `json:"dry_run"`
-			profile.Settings
-			Inherited []string `json:"inherited"`
-		}{true, settings, settings.Inherited()}, nil
+		return c.previewSession(run, reservation, selection)
+	}
+	if task := run.Tasks[taskID]; task != nil && task.Route != nil {
+		return nil, fmt.Errorf("task %q already has a launch claim. Use resume to reconcile its worker", taskID)
 	}
 	dir, cwd, err := runs.PinWorkerDirectory(worktree)
 	if err != nil {
 		return nil, err
 	}
 	defer dir.Close()
-	argv, err := profile.WorkerCommand(settings, worktree, receiver...)
-	if err != nil {
-		return nil, err
-	}
 	targetPane, err := resolvePane(*pane)
 	if err != nil {
 		return nil, err
 	}
-	if settings.Harness == "antigravity" {
-		check := profile.CheckAntigravityModel(context.Background(), cwd, argv[0], settings.Model)
-		if check.Status != "ok" {
-			return nil, errors.New(check.Detail)
-		}
-	}
-	brief = prepareBrief(settings, brief)
-	config, err := json.Marshal(settings)
-	if err != nil {
-		return nil, err
-	}
-	if *reviews == "" {
+	if *reviews == "" && session.Predecessor == "" {
 		if _, err := refreshGit(runID); err != nil {
 			return nil, err
 		}
 	}
-	selectedProfile := *name
-	if settings.Profile != "" {
-		selectedProfile = settings.Profile
+	for {
+		task, startErr := c.startCandidate(runID, reservation, selection, next, targetPane, cwd, dir)
+		if session.Predecessor != "" {
+			return c.finishSessionStart(runID, reservation, selection, next, targetPane, task, startErr)
+		}
+		if task == nil || task.Route == nil || startErr == nil {
+			return task, startErr
+		}
+		if task.State == "failed" && len(task.Terminal) == 0 {
+			return task, startErr // The launch guard already stopped this route.
+		}
+		evidence := c.routeLaunchEvidence(task)
+		outcome := runs.ClassifyRouteOutcome(evidence)
+		if outcome == "" {
+			return task, startErr
+		}
+		remaining := task.Route.AttemptBudget - task.Route.AttemptsUsed
+		action := runs.RouteTransition(task.Route.Policy, task.Route.ExplicitProfile, remaining, evidence, time.Now())
+		reason := string(outcome)
+		if action != "stop" && (next.evidence.DeliveryUncertain || task.Route.UnconfirmedBriefDigests[task.InstructionDigest()]) {
+			action, reason = "stop", string(runs.UnconfirmedDelivery)
+		}
+		if remaining <= 0 && outcome == runs.StartupFailure {
+			reason = "attempt_budget_exhausted"
+		}
+		saved, err := c.recordRouteOutcome(runID, task, evidence, action, reason)
+		if err != nil {
+			return nil, err
+		}
+		if action == "stop" {
+			var result resultError
+			if errors.As(startErr, &result) && result.code == deadlineExit {
+				return taskResult(saved, nil, deadlineExit)
+			}
+			return taskResult(saved, nil, attentionExit)
+		}
+		next = routeContinuation{previous: saved, ref: runID + "/" + task.ID, action: action, evidence: evidence}
+		reservation.ID = routeSuccessorID(taskID, next.ref, saved.Route.AttemptsUsed+1)
+		reservation.Replaces = next.ref
+		reservation.Attribution.Cause, reservation.Attribution.Because = "", ""
+		request.RequireRoutedTrust = true
+		rechecked, err := profile.ResolveRoute(context.Background(), project, worktree, request)
+		if err != nil {
+			return nil, err
+		}
+		if *token != "" && !sameRoutePlan(plan, rechecked) {
+			return nil, errors.New("route plan changed during fallback. Refresh the routing preview before continuing")
+		}
+		plan = rechecked
+		selection = chooseRoute(plan, next, runID, reservation.ID, worktree)
+		if selection.index < 0 {
+			return routeStop(runID, selection, false, true)
+		}
 	}
-	reserved, err := runs.Reserve(runID, runs.Reservation{
-		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Config: config, Limit: settings.Concurrency,
-		Replaces: *replaces, Reviews: *reviews, OverBudget: *overBudget,
-		Producer: runs.AttemptProducer{Kind: "worker", Profile: selectedProfile, Harness: settings.Harness},
-	})
+}
+
+func (c cli) startCandidate(runID string, request runs.Reservation, selection routeSelection, next routeContinuation, pane, cwd string, dir *os.File) (*runs.Task, error) {
+	candidate := selection.Plan.Candidates[selection.index]
+	settings := candidate.Settings
+	var receiver []string
+	if settings.Harness == "codex" || settings.Harness == "claude" {
+		var err error
+		receiver, err = turnReceiver(runID, request.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	argv, err := candidate.WorkerCommand(request.Tree, receiver...)
 	if err != nil {
 		return nil, err
 	}
-	var terminal transport.Terminal
-	launchErr := reserved.Tasks[taskID].VerifyWorkerDirectory(dir)
-	if launchErr == nil {
-		terminal, launchErr = c.terminal.start(workerName(runID, taskID), targetPane, settings.Placement, cwd, settings.Harness, argv)
+	if settings.Harness == "antigravity" && !selection.Plan.Routed {
+		check := candidate.CheckLiveModel(context.Background(), cwd)
+		if check.Status != "ok" {
+			return nil, errors.New(check.Detail)
+		}
 	}
-	task, err := c.recordLaunch(runID, taskID, terminal, launchErr)
+	config, err := json.Marshal(settings)
+	if err != nil {
+		return nil, err
+	}
+	if request.Session != nil {
+		session := *request.Session
+		session.AccountBinding = candidate.SessionBinding()
+		request.Session = &session
+	}
+	if request.Session == nil || request.Session.FallbackFrom == "" {
+		request.Route = routeAdmission(selection, next, runID, request.ID, request.Brief)
+	}
+	request.Brief = prepareBrief(settings, request.Brief)
+	request.Config, request.Limit = config, settings.Concurrency
+	request.Producer = runs.AttemptProducer{
+		Kind: "worker", Profile: candidate.Name, Harness: settings.Harness,
+		Category: selection.Plan.Category, RouteSource: selection.Source,
+	}
+	if request.Route != nil && request.Attribution.Cause == "" {
+		request.Attribution.Cause = request.Route.Record.Cause
+		request.Attribution.Because = request.Route.Record.EvidenceRef
+	}
+	reserved, err := runs.Reserve(runID, request)
+	if err != nil {
+		return nil, err
+	}
+	var task *runs.Task
+	if claimed := reserved.Tasks[request.ID]; isolatedSessionLaunch(claimed) || claimed.Route != nil {
+		task, err = c.launchSessionWorker(runID, request.ID, pane, cwd, dir, candidate, argv, receiver)
+	} else {
+		var terminal transport.Terminal
+		launchErr := reserved.Tasks[request.ID].VerifyWorkerDirectory(dir)
+		if launchErr == nil {
+			terminal, launchErr = c.terminal.start(workerName(runID, request.ID), pane, settings.Placement, cwd, settings.Harness, argv)
+		}
+		task, err = c.recordLaunch(runID, request.ID, terminal, launchErr)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if task.State == "blocked" || task.State == "failed" || task.State == "uncertain" {
 		return taskResult(task, nil, attentionExit)
 	}
-	return c.dispatch(runID, task, brief)
+	return c.dispatchReservedBrief(runID, task)
+}
+
+func (c cli) dispatchReservedBrief(runID string, task *runs.Task) (*runs.Task, error) {
+	content, err := os.ReadFile(task.Brief)
+	if err != nil {
+		return nil, fmt.Errorf("read reserved brief: %w", err)
+	}
+	if task.Route != nil && task.Route.ReservedBriefDigest != runs.BriefContentDigest(content) {
+		return nil, errors.New("brief differs from the reserved brief")
+	}
+	return c.dispatch(runID, task, string(content))
 }
 
 func settingsFlags(set *flag.FlagSet, prefix string, s *profile.Settings) {
@@ -490,6 +686,24 @@ func settingsFlags(set *flag.FlagSet, prefix string, s *profile.Settings) {
 	set.StringVar(&s.Placement, prefix+"placement", "", "terminal placement")
 	set.StringVar(&s.NativeProfile, prefix+"native-profile", "", "harness profile")
 	set.IntVar(&s.Concurrency, prefix+"concurrency", 0, "profile concurrency")
+}
+
+func sameRecordedInstruction(earlier, prefix, prepared, digest string) bool {
+	if earlier == strings.TrimSpace(prepared) {
+		return true
+	}
+	if original, ok := strings.CutPrefix(earlier, prefix); ok {
+		return runs.InstructionDigest(original) == digest
+	}
+	return false
+}
+
+func prepareRecordedBrief(task *runs.Task, brief string) (string, error) {
+	var settings profile.Settings
+	if err := json.Unmarshal(task.Config, &settings); err != nil {
+		return "", fmt.Errorf("read recorded worker settings: %w", err)
+	}
+	return prepareBrief(settings, brief), nil
 }
 
 func prepareBrief(settings profile.Settings, brief string) string {
@@ -540,15 +754,27 @@ func loadTask(runID, taskID string) (*runs.Task, error) {
 }
 
 func updateTask(runID, taskID string, change func(*runs.Task) error) (*runs.Task, error) {
-	return runs.UpdateTask(runID, taskID, func(task *runs.Task) error {
-		previous := task.Terminal
+	run, err := runs.Update(runID, func(run *runs.Run) error {
+		task := run.Tasks[taskID]
+		if task == nil {
+			return fmt.Errorf("unknown task %q in run %q", taskID, runID)
+		}
+		before := *task
+		terminal, _ := recordedTerminal(task)
 		if err := change(task); err != nil {
 			return err
 		}
 		// Ledger indentation and storeTerminal use different JSON formatting.
-		if sameJSON(task.Terminal, previous) {
-			task.Terminal = previous
+		if sameJSON(task.Terminal, before.Terminal) {
+			task.Terminal = before.Terminal
+		}
+		if !observeDispatchAttribution(run, task, terminal) && reflect.DeepEqual(before, *task) {
+			return runs.ErrUnchanged
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return run.Tasks[taskID], nil
 }

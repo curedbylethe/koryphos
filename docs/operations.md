@@ -28,6 +28,45 @@ Start and send check readiness for up to 60 seconds. A harness with no ready rec
 
 Trust and permission dialogs require a person in the worker terminal. Koryphos and the manager must never answer them on their own.
 
+## Supervise a run
+
+Use `run events` to read current actions and committed events. Use
+`run wait` to observe workers and the active command together. Koryphos
+uses the saved `run.json` as authority. It needs no daemon or event consumer.
+
+| Command | Options |
+| --- | --- |
+| `koryphos run events RUN` | `-since CURSOR` reads after a checkpoint. `-limit N` defaults to 512. Koryphos caps positive values at 512. |
+| `koryphos run wait RUN` | `-any` is enabled by default and must stay enabled. `-since CURSOR` continues a feed. `-timeout DURATION` sets a positive deadline, default `30s`. |
+
+Both commands return compact, redacted JSON. `items` shows current actions
+per task, `events` carries committed changes and `hints` suggests actions
+in priority order. A first read without `-since` gives the current items and
+a checkpoint. Without a cursor, wait can return immediately for current
+items. With a cursor, wait returns for new events or a reset. Read the
+items and hints in every batch.
+
+Keep `cursor` as an opaque string in `1.<incarnation>.<sequence>` form.
+Save it after processing a batch. While `has_more` is true, read the
+next page with `koryphos run events RUN -since CURSOR`. On `reset: true`, use the current
+items to rebuild your view and adopt the returned cursor. `reset_reason`
+is `legacy`, `invalid`, `wrong_incarnation` or `expired`. An expired
+cursor falls outside the retained history. Recheck saved task evidence
+before acting after any reset.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Events read or wait batch delivered. A successful wait can contain a worker or command that needs attention. |
+| 1 | CLI error. Read stderr and check saved state. |
+| 3 | Worker attention or a recorded command failure on the corresponding worker or command path. Run-wide wait reports attention in its batch. |
+| 124 | Wait deadline. Run-wide wait returns its current envelope on stdout. |
+| 130 | Run-wide wait interrupted. Resume using the last processed cursor. |
+
+Keep using `worker wait` for one worker and `resume` for reconciliation.
+These commands share the same run state. A replacement manager can continue
+from a saved cursor or bootstrap from current items after taking over the
+run.
+
 ## Take over a run
 
 Use the original state home and cmux instance. Run these commands in order.
@@ -118,6 +157,114 @@ Result reads the stored final response as JSON. Use `-attempt N` to read an earl
 After terminal closure, a plain report requires a finished turn. After a verified exit, check the work yourself and use `koryphos worker report RUN TASK -file FILE -confirm-stopped` even if the turn did not finish. Use the lost-terminal procedure if the terminal is missing and exit could not be verified.
 
 Codex response capture replaces the worker's `notify` setting and is subject to the operating system's argument size limit. Claude Code runs the receiver alongside its Stop hooks. For OpenCode, OpenCode Native, and Antigravity, use inspect to read the current screen or read the answer in the terminal. Screen text can be cut. For a lost Antigravity terminal, check the native conversation history if available. Save a checked response with `worker report RUN TASK -file FILE`. Keep screen text and stored responses private.
+
+## Recover a routing stop
+
+Preview the ordered candidates and read the saved `route_decisions`
+after a stop. A routed start that stops before selection can return the
+decision on stdout with exit 3. Routing requires verified evidence.
+Uncertain delivery or execution takes precedence over a more specific cause.
+
+| Outcome | Policy or manager action |
+| --- | --- |
+| `harness_unavailable` | Policy can skip a candidate after confirmed preflight unavailability. |
+| `startup_failure` | Policy can retry the same candidate or fall back after verified exit before delivery. |
+| `rate_limit_reached` | Policy can fall back after a stopped, reconciled attempt, elapsed manager-confirmed cooldown and verified unchanged quota scope. |
+| `confirmed_defect` | Policy can authorize a manager-requested remediation phase with recorded evidence. |
+| `auth_or_permission_required` | Resolve authentication or permission in the harness with a person. |
+| `unconfirmed_delivery` | Reconcile delivery before any reuse of the brief. |
+| `uncertain_execution` | Establish what ran and verify exit before replacing the worker. |
+| `verification_failure` | Inspect and repair the failed check before proceeding. |
+| `ambiguous_requirements` | Clarify the task with the manager or requester. |
+| `architectural_blocker` | Resolve the design decision before continuing. |
+
+A review escalation uses the separate `review_escalation` cause and
+`on_review_escalation` policy. A phase transition requires `-replaces`,
+`-phase remediation` or `-phase review`, `-cause`, `-because` with a
+recorded evidence reference, and a new bounded brief. A review escalation
+also requires `-reviews`. A rate-limit continuation uses
+`-cooldown-until` with an RFC3339 timestamp to attest to the cooldown and
+unchanged quota scope.
+
+Koryphos records failures and stops when the budget or continuity checks
+block a transition. Automatic substitution currently requires interactive,
+read-only Codex candidates with the same verified explicit account, without
+a native profile. Inherited Codex accounts can continue through compatible
+phase changes only when the saved and current bindings match. Missing or
+different continuity evidence stops selection with
+`account_continuity_unverified`. A binding that changes before launch
+can stop the claimed launch with `account_binding_changed`. Refresh the
+preview after checking the intended account. Keep permissions and account
+scope intact. Never bypass these stops by replaying an uncertain brief.
+
+After interrupted escalation, use `resume RUN` and `status RUN`. Inspect
+the predecessor, recorded launch claim and successor before issuing a
+start. Reconcile any claimed successor in place. If no claim exists,
+preview the proposed start again with the same evidence. Process exit
+alone leaves delivery unresolved. For a routed replacement, use
+`-reconcile-delivery` only with a recorded reference that resolves the
+original instruction's uncertain delivery.
+
+## Continue a native session
+
+| Start option | Effect |
+| --- | --- |
+| `-fresh-session` | Explicitly request the default, a fresh native session. |
+| `-resume-from [RUN/]TASK` | Start a new task using the exact saved native session of a predecessor. Omit `RUN/` for the same run. |
+| `-fallback-fresh` | With `-resume-from`, allow a separate fresh session if reuse is rejected before delivery. |
+
+For a live task, use `worker send -next` after the previous turn ends.
+Use `-fresh-session` by itself or `-resume-from` with optional fallback.
+If you also use `-replaces` for a new task, both predecessor flags must
+identify the same task.
+
+Start from a quiescent `reported` or `retired` predecessor with a valid
+native session receipt and a released worktree reservation. Match the Git repository, worktree path and identity (device and inode),
+branch, checkpoint HEAD, effective session settings, account binding and
+role. Reuse permits two
+continuations per lineage and expires after 30 minutes of predecessor
+inactivity. Preview with `worker start -dry-run` and check `session.mode`
+and `session.reason` before launch.
+
+Use a distinct brief. Koryphos compares instruction digests after trimming
+outer whitespace, across the recorded session lineage and its attempts.
+Editing only outer whitespace cannot make a repeat eligible. This check also
+applies to a fresh fallback. A review always starts fresh. Koryphos rejects
+a review resume or reuse from a review predecessor, even with
+`-fallback-fresh`. It also checks native session IDs across linked
+implementation and review receipts.
+
+| Invalidation | What to check |
+| --- | --- |
+| `worktree_changed` | Repository, worktree path, device or inode changed. |
+| `branch_changed` | Branch differs from the saved checkout. |
+| `revision_changed` | HEAD differs or the checkpoint could not be verified. |
+| `settings_changed` | Effective launch settings or account differ or cannot be verified. |
+| `role_mismatch` | Worker role differs. |
+| `review_isolation` | A review boundary requires an independent fresh session. |
+| `session_missing` | The predecessor, usable receipt, eligibility state or exclusive session access could not be verified. |
+| `harness_unsupported` | The harness cannot resume an exact native session through Koryphos. |
+| `reuse_limit_exceeded` | The lineage already used its two continuations. |
+| `session_expired` | The predecessor exceeded the idle limit. |
+| `context_exhausted` | Koryphos recorded exhausted context for the session. |
+
+A finished Codex turn or saved report can leave the conversation locked.
+Close the prior Codex session and wait for its process to exit before
+reusing it. Koryphos checks recorded holders across runs. When a process
+identity exists, Koryphos verifies process exit. Otherwise only an
+explicitly missing terminal clears the lock check; a legacy terminal
+reporting `exited` without process identity remains unverifiable. A live or
+unverifiable holder blocks reuse with `session_missing`. When the preview can use
+`-fallback-fresh`, it reports `codex_session_running` or
+`codex_session_unverifiable` as the reason and uses a separate conversation.
+An uncertain launch or delivery still needs reconciliation before retry.
+
+Native session IDs stay private. Koryphos redacts known IDs in CLI output,
+including IDs found in sibling receipts, and scrubs attribution identifiers
+and prose. Keep raw ledgers and artifacts private. If a sibling ledger is
+damaged, use the bounded run and error class in the diagnostic to locate it.
+Restore a valid private snapshot or repair its access before relying on
+cross-run checks. Keep incomplete lookup and redacted results unresolved.
 
 ## Inspect attempt evidence
 
@@ -305,17 +452,38 @@ the ledger window. Partial coverage and gaps between saved updates limit
 comparisons. The fraction describes observed execution, with reservation time
 and command capacity outside its scope.
 
-`dependency_wait`, `first_pass_acceptance`, and `usage.tokens`,
-`usage.cached_tokens` and `usage.cost` are `"unavailable"`. The snapshot
-supports comparisons of observed timing and coverage. It cannot establish
-total model use, cost, live load or a causal performance improvement.
+`first_pass_acceptance` counts review objectives originating in this run.
+It follows attributable evidence across replacement runs.
+
+| Field | Meaning |
+| --- | --- |
+| `numerator` | Initial clean candidates accepted in a conclusive full review before another candidate or remediation. |
+| `denominator` | Initial clean candidates with such an acceptance or a full changes-requested decision. |
+| `unknown` | In-scope objectives without qualifying evidence, including legacy acceptance without a qualifying full disposition, infrastructure-only attempts and incomplete sibling history. |
+| `excluded` | Command objectives and worker objectives marked `-non-review`. Reviewer and replacement tasks contribute evidence to their objective without adding objectives. |
+| `rate` | Numerator divided by denominator, or `null` when the denominator is zero. |
+
+`attribution` summarizes candidates, dispositions, confirmed defects,
+infrastructure retries, reviewer launches, exceptions, remediation,
+replacements, escalations, acceptances and post-acceptance checks. Producer
+groups use saved profile, harness, category and route source when available.
+These counts describe observed records. They cannot establish a causal
+performance improvement.
+
+`dependency_wait` remains `"unavailable"`. In analytics and attempt
+results, `usage.tokens`, `usage.cached_tokens` and `usage.cost` remain
+`"unavailable"` for all five interactive harnesses. Read `status`, `basis`,
+`reason` and `coverage` with the values. Interactive usage has no attributed
+receipt, with `status: "unavailable"` and `coverage: "none"`. Account quota
+from `doctor -profile` describes account capacity. It never measures
+attempt spend.
 
 ## Run bounded reviews
 
 Report the implementation first, so that its worktree is free for the reviewer. Start the reviewer in that worktree with read-only access.
 
 ```sh
-koryphos worker start RUN REVIEWER -reviews TASK -tree DIR -sandbox read-only -brief FILE
+koryphos worker start RUN REVIEWER -reviews TASK -tree DIR -sandbox read-only -fresh-session -brief FILE
 ```
 
 Without `-tree` the reviewer starts in your present checkout. `-sandbox read-only` is for Codex. Use `-sandbox plan` for Claude Code. To replace a reviewer, add `-replaces OLD` and keep `-reviews TASK`. `-reviews` always names a task in the same run. If the implementation also moved to a new run, name its replacement there. Further work on a reported task needs a new task with `-replaces TASK`.
@@ -327,6 +495,45 @@ The budget is one full review and up to two targeted reviews per objective. A re
 The manager decides on each finding before remediation. Give targeted reviewers the original findings, the fix diff, affected behavior, criteria and earlier decisions. If a second finding has the same root cause, change the rule behind both findings. If real blockers remain at the budget, keep the verdict at changes required. Simplify the change, narrow scope or escalate. Record a reason with `-over-budget` on a reviewer start or follow-up for any extra round.
 
 Using the budget never approves work. Verify the report, Git state and full commit SHA before running `koryphos worker review RUN TASK -revision SHA`. Check uncommitted work separately. A moved reviewed branch can invalidate dependent evidence.
+
+### Record review dispositions
+
+Use `worker report RUN TASK -revision SHA` to publish a candidate at a
+clean full commit. Verify the writer's saved response and checks first.
+After a verified exit without a finished turn, a manager-checked file can
+support `worker report -file FILE -confirm-stopped`. That flag preserves
+unresolved delivery, even when it lets you record the work.
+
+| Flag on `worker start` or `worker send -next` | Purpose |
+| --- | --- |
+| `-review-scope full\|targeted` | State the scope of a linked reviewer attempt. |
+| `-candidate ID_OR_SHA` | Target the published candidate by ID or full Git SHA. |
+| `-cause` and `-because` | Link remediation or infrastructure retry to recorded evidence. Reviewer escalation can also link its evidence. Routing continuations use the causes described above. |
+
+Use `koryphos worker review RUN TASK -revision SHA` to record the manager's
+decision about the implementation task. Supply the complete 40-character
+SHA. For attributed conclusive decisions, publish the candidate and keep
+its worktree clean at that revision.
+
+| Flag | Purpose |
+| --- | --- |
+| `-decision` | `accept` (legacy default), `changes-requested`, `inconclusive`, `escalate` or `exception`. |
+| `-reviewer TASK` | Link the current attempt of a reviewer for this task. A conclusive decision requires confirmed delivery when you name a reviewer. |
+| `-scope full\|targeted` | Record the review scope. When omitted, use the linked reviewer's saved scope if available. |
+| `-finding ID` | Attach a confirmed finding ID. Repeat for more findings. |
+| `-reason TEXT` | Explain the decision. Required for an exception. |
+| `-rule RULE` | Name the rule covered by an exception. Required for an exception. |
+| `-op-id ID` | Replay the same recorded operation safely. A conflicting payload or target is rejected. |
+
+Record `changes-requested` for confirmed defects, `inconclusive` for
+insufficient evidence, `escalate` for a decision that needs escalation,
+and `exception` for an authorized rule exception. Only `accept` records
+acceptance. A candidate can have only one conclusive disposition per scope.
+After remediation, publish the corrected revision and target that candidate.
+
+Check post-acceptance evidence for `clean`, `changed_head`, `dirty_tree`
+or `unknown`. Drift can make the acceptance stale for dependents. Keep the
+original disposition and recheck the current checkout before using it.
 
 ### Review in a read-only sandbox
 

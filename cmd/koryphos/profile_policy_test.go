@@ -66,6 +66,10 @@ guidance = '''%s'''
 	if code != 0 || out != "[\"default\",\"engineer\",\"manager_only\"]\n" || stderr != "" {
 		t.Fatalf("profiles list = (%d, %q, %q)", code, out, stderr)
 	}
+	code, out, stderr = invoke(f.terminal, "profiles", "list", "-tree", worktree)
+	if code != 0 || out != "[\"default\",\"engineer\",\"manager_only\"]\n" || stderr != "" {
+		t.Fatalf("profiles list -tree = (%d, %q, %q)", code, out, stderr)
+	}
 	assertPolicy := func(settings profile.Settings, policy profile.EffortPolicy, advisory bool) {
 		t.Helper()
 		if settings.Guidance != guidance || settings.Effort != "high" || settings.Sandbox != "read-only" ||
@@ -270,6 +274,28 @@ max_attempts = 2
 		mutate(&next.Candidates[0])
 		if sameRoutePlan(original, next) {
 			t.Fatal("candidate metadata was missing from route plan comparison")
+		}
+	}
+}
+
+func TestExampleTomlValidAsProjectConfig(t *testing.T) {
+	example, err := os.ReadFile("../../example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := fixture(t, 3)
+	writeProfileTestFile(t, ".koryphos.toml", string(example), 0600)
+	summaries, err := profile.InspectAll(f.repo)
+	if err != nil {
+		t.Fatalf("example.toml failed as project config: %v", err)
+	}
+	var names []string
+	for _, s := range summaries {
+		names = append(names, s.Profile)
+	}
+	for _, want := range []string{"default", "engineer", "reviewer", "researcher", "oc-engineer", "oc-reviewer", "neon"} {
+		if !slices.Contains(names, want) {
+			t.Fatalf("example.toml missing profile %q in %v", want, names)
 		}
 	}
 }

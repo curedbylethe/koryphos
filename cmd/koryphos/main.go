@@ -409,14 +409,15 @@ func profilesList(args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !*details {
-		return profile.List(worktree)
-	}
 	repo, err := gitCommon(worktree)
 	if err != nil {
 		return nil, err
 	}
-	return profile.InspectAll(routeProject(worktree, repo))
+	root := routeProject(worktree, repo)
+	if !*details {
+		return profile.List(root)
+	}
+	return profile.InspectAll(root)
 }
 
 func positional(value string) bool {

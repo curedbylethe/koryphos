@@ -44,6 +44,7 @@ var helpTopics = []helpTopic{
 	{"run create", "RUN", "Create a run in the current Git repository.", true},
 	{"status", "RUN", "Show the saved run and its objectives.", false},
 	{"resume", "RUN", "Check the run against Git and the terminal session.", false},
+	{"analytics", "RUN", "Summarize saved run timing and evidence coverage as JSON.", false},
 	{"command", "", "Run and accept authorized verification commands.", false},
 	{"command run", "RUN TASK", "Run a literal absolute program after --. Pass -authorize for this invocation. The environment contains only PATH=/usr/bin:/bin:/usr/sbin:/sbin, LC_ALL=C, and private HOME and TMPDIR. Stdin is closed to input.", true},
 	{"command accept", "RUN TASK", "Accept a successful command result at its current clean revision.", true},
@@ -331,6 +332,14 @@ func (c cli) command(args []string) (any, error) {
 				result.Objectives = &objectives
 			}
 			return result, nil
+		}
+	case "analytics":
+		if len(args) == 2 && positional(args[1]) {
+			run, err := runs.Load(args[1])
+			if err != nil {
+				return nil, err
+			}
+			return run.Analytics(), nil
 		}
 	case "result":
 		if len(args) >= 3 && positional(args[1]) && positional(args[2]) {

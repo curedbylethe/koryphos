@@ -7,9 +7,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -171,6 +173,15 @@ func TestStartReturnsIdentityWithoutWaiting(t *testing.T) {
 
 func TestFindWorker(t *testing.T) {
 	dir := t.TempDir()
+	recordedDir := dir
+	if runtime.GOOS == "darwin" {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stat := info.Sys().(*syscall.Stat_t)
+		recordedDir = fmt.Sprintf("/.vol/%d/%d", uint32(stat.Dev), stat.Ino)
+	}
 	wrongDir := filepath.Join(dir, "nested")
 	if err := os.Mkdir(wrongDir, 0700); err != nil {
 		t.Fatal(err)
@@ -188,7 +199,7 @@ func TestFindWorker(t *testing.T) {
 		name, reason string
 		steps        []fakeStep
 	}{
-		{"one exact match", "", []fakeStep{list(row), details(id, dir, true)}},
+		{"one worktree match", "", []fakeStep{list(row), details(id, recordedDir, true)}},
 		{"no agent rows", "no matching terminal", []fakeStep{list("")}},
 		{"wrong name and harness", "no matching terminal", []fakeStep{list(
 			strings.Replace(row, name, name+"-extra", 1) + "," + strings.Replace(row, "codex", "claude", 1))}},

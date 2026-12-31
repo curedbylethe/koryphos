@@ -295,8 +295,9 @@ func FindWorker(name, dir, harness string) (Terminal, error) {
 			return Terminal{}, fmt.Errorf("cmux show record has no absolute working directory for %q", t.ID)
 		}
 		if details.Cwd != dir {
-			cwd, err := filepath.EvalSymlinks(details.Cwd)
-			if err != nil || cwd != dir {
+			cwd, cwdErr := os.Stat(details.Cwd)
+			want, wantErr := os.Stat(dir)
+			if cwdErr != nil || wantErr != nil || !cwd.IsDir() || !os.SameFile(cwd, want) {
 				continue
 			}
 		}

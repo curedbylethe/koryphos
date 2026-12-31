@@ -340,7 +340,8 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	tree := set.String("tree", "", "worker Git worktree")
 	name := set.String("profile", "default", "profile name (overrides the category mapping)")
 	category := set.String("category", "", "task category (exploration, mechanical, implementation, review, research, documentation)")
-	after := set.String("after", "", "comma-separated dependencies")
+	var deps []string
+	afterFlag(set, &deps)
 	replaces := set.String("replaces", "", "predecessor task ID or RUN/TASK")
 	reviews := set.String("reviews", "", "task ID in this run to review")
 	overBudget := set.String("over-budget", "", "reason for an extra review round")
@@ -371,16 +372,6 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	brief, err := readInput("brief", *file)
 	if err != nil {
 		return nil, err
-	}
-	var deps []string
-	if *after != "" {
-		deps = strings.Split(*after, ",")
-		for i, dep := range deps {
-			deps[i] = strings.TrimSpace(dep)
-			if deps[i] == "" {
-				return nil, errors.New("-after requires nonempty task IDs")
-			}
-		}
 	}
 	run, err := runs.Load(runID)
 	if err != nil {
@@ -420,23 +411,31 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 			return nil, err
 		}
 	}
-	argv, err := profile.Command(settings, worktree, "", receiver...)
-	if err != nil {
-		return nil, err
-	}
 	if *dryRun {
+		if _, err := profile.Command(settings, worktree, "", receiver...); err != nil {
+			return nil, err
+		}
 		return struct {
 			DryRun bool `json:"dry_run"`
 			profile.Settings
 			Inherited []string `json:"inherited"`
 		}{true, settings, settings.Inherited()}, nil
 	}
+	dir, cwd, err := runs.PinWorkerDirectory(worktree)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	argv, err := profile.WorkerCommand(settings, worktree, cwd, receiver...)
+	if err != nil {
+		return nil, err
+	}
 	targetPane, err := resolvePane(*pane)
 	if err != nil {
 		return nil, err
 	}
 	if settings.Harness == "antigravity" {
-		check := profile.CheckAntigravityModel(context.Background(), worktree, argv[0], settings.Model)
+		check := profile.CheckAntigravityModel(context.Background(), cwd, argv[0], settings.Model)
 		if check.Status != "ok" {
 			return nil, errors.New(check.Detail)
 		}
@@ -455,14 +454,19 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if settings.Profile != "" {
 		selectedProfile = settings.Profile
 	}
-	if _, err := runs.Reserve(runID, runs.Reservation{
+	reserved, err := runs.Reserve(runID, runs.Reservation{
 		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Config: config, Limit: settings.Concurrency,
 		Replaces: *replaces, Reviews: *reviews, OverBudget: *overBudget,
 		Producer: runs.AttemptProducer{Kind: "worker", Profile: selectedProfile, Harness: settings.Harness},
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
-	terminal, launchErr := c.terminal.start(workerName(runID, taskID), targetPane, settings.Placement, worktree, settings.Harness, argv)
+	var terminal transport.Terminal
+	launchErr := reserved.Tasks[taskID].VerifyWorkerDirectory(dir)
+	if launchErr == nil {
+		terminal, launchErr = c.terminal.start(workerName(runID, taskID), targetPane, settings.Placement, cwd, settings.Harness, argv)
+	}
 	task, err := c.recordLaunch(runID, taskID, terminal, launchErr)
 	if err != nil {
 		return nil, err
@@ -528,6 +532,9 @@ func loadTask(runID, taskID string) (*runs.Task, error) {
 	task := run.Tasks[taskID]
 	if task == nil {
 		return nil, fmt.Errorf("unknown task %q in run %q", taskID, runID)
+	}
+	if task.Command != nil {
+		return nil, fmt.Errorf("task %q is a command; see result or command help", taskID)
 	}
 	return task, nil
 }

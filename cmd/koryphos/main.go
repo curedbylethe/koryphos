@@ -21,9 +21,10 @@ import (
 const exitHelp = `Exit codes
   0    Command completed. For wait, the turn finished.
   1    Command error.
-  3    Worker needs attention (blocked, failed, uncertain, or turn error or ended).
-  124  Deadline passed with a pending brief or a turn still waiting to finish.
-Exit 3 or 124 includes the task on stdout and the reason and next step on stderr.`
+  3    Worker needs attention or command execution failed.
+  124  A wait or command execution deadline passed.
+  130  Command execution interrupted.
+Worker attention and wait deadlines include the task on stdout. Command execution failures with saved evidence include the result on stdout.`
 
 type helpTopic struct {
 	name, positionals, description string
@@ -43,6 +44,10 @@ var helpTopics = []helpTopic{
 	{"run create", "RUN", "Create a run in the current Git repository.", true},
 	{"status", "RUN", "Show the saved run and its objectives.", false},
 	{"resume", "RUN", "Check the run against Git and the terminal session.", false},
+	{"command", "", "Run and accept authorized verification commands.", false},
+	{"command run", "RUN TASK", "Run a literal absolute program after --. Pass -authorize for this invocation. The environment contains only PATH=/usr/bin:/bin:/usr/sbin:/sbin, LC_ALL=C, and private HOME and TMPDIR. Stdin is closed to input.", true},
+	{"command accept", "RUN TASK", "Accept a successful command result at its current clean revision.", true},
+	{"command recover", "RUN TASK", "Release an unresolved reservation after confirming the command and its descendants stopped.", true},
 	{"result", "RUN TASK", "Export saved evidence for an attempt as versioned JSON.", true},
 	{"worker", "", "Use a worker subcommand to supervise a task.", false},
 	{"worker start", "RUN TASK", "Start a worker and submit its brief when ready.", true},
@@ -63,6 +68,9 @@ func (topic helpTopic) usageLine() string {
 	}
 	if topic.hasFlags {
 		line += " [flags]"
+	}
+	if topic.name == "command run" {
+		line += " -- /absolute/program [args...]"
 	}
 	return line
 }
@@ -163,6 +171,8 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 				_, err = createRun("", helpArgs)
 			case "result":
 				_, err = attemptResult("", "", helpArgs)
+			case "command run", "command accept", "command recover":
+				_, err = nativeCommand(strings.TrimPrefix(topic.name, "command "), "", "", helpArgs)
 			default:
 				_, err = c.worker(strings.TrimPrefix(topic.name, "worker "), "", "", helpArgs)
 			}
@@ -326,6 +336,10 @@ func (c cli) command(args []string) (any, error) {
 		if len(args) >= 3 && positional(args[1]) && positional(args[2]) {
 			return attemptResult(args[1], args[2], args[3:])
 		}
+	case "command":
+		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {
+			return nativeCommand(args[1], args[2], args[3], args[4:])
+		}
 	case "worker":
 		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {
 			return c.worker(args[1], args[2], args[3], args[4:])
@@ -342,6 +356,23 @@ func flags(name string) *flag.FlagSet {
 	set := flag.NewFlagSet(name, flag.ContinueOnError)
 	set.SetOutput(io.Discard)
 	return set
+}
+
+func afterFlag(set *flag.FlagSet, deps *[]string) {
+	set.Func("after", "comma-separated accepted dependencies in this run", func(value string) error {
+		if *deps != nil {
+			return errors.New("-after may only be specified once")
+		}
+		ids := strings.Split(value, ",")
+		for i, id := range ids {
+			ids[i] = strings.TrimSpace(id)
+			if ids[i] == "" {
+				return errors.New("-after requires nonempty task IDs")
+			}
+		}
+		*deps = ids
+		return nil
+	})
 }
 
 func parse(set *flag.FlagSet, args []string) error {

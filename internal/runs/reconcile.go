@@ -47,7 +47,7 @@ func probeReconciliation(snapshot *Run) *gitReconciliation {
 	evidence := newEvidence(snapshot)
 	failures := make(map[string]error)
 	for id, task := range snapshot.Tasks {
-		if task.State == "stale" || task.State == "retired" {
+		if task.State == "stale" || task.State == "retired" || (task.Command != nil && task.State != "reviewed") {
 			continue
 		}
 		var err error

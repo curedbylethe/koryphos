@@ -21,7 +21,7 @@ installed harness and account determine model availability.
 | OpenCode Native | `opencode-native` | `opencode-native` | Read the terminal and save a report from a file. |
 | Antigravity | `antigravity` | `agy` | Read the terminal or conversation and save a report from a file. |
 
-Exec mode is unavailable in v0.1.0. See
+Worker profiles use interactive mode. See
 [response handling](operations.md#read-and-report-a-response) for capture limits.
 For an older saved run, preserve its state directory and keep the matching CLI
 available for recovery. Tasks saved before the CLI recorded a start sequence
@@ -117,6 +117,40 @@ override them.
 Koryphos opens tabs and splits without taking focus. It uses the current cmux
 pane by default. From outside cmux, pass `-pane pane_ID` using the full ID from
 the Nightly CLI.
+
+## Select a profile by category
+
+Add a `[categories]` table to the **user** file. Project files cannot set
+category mappings. Each value names an existing profile. For example, with
+the profiles from [example.toml](../example.toml), use the following mapping.
+
+```toml
+[categories]
+exploration = "researcher"
+mechanical = "engineer"
+implementation = "engineer"
+review = "reviewer"
+research = "researcher"
+documentation = "engineer"
+```
+
+These six names are the supported categories. You can omit any mapping.
+An unmapped category selects `default`. An explicit `-profile`, including
+`-profile default`, takes precedence. An unknown category or selected
+profile stops the launch. The normal settings and permission checks still
+apply. A category does not constrain what the selected profile can do.
+
+With a run and a brief from the [CLI example](examples.md#start-a-read-only-worker),
+preview the choice before launching a worker.
+
+```sh
+koryphos worker start demo inspect -brief "$brief" -category review -dry-run
+```
+
+Check `category`, `profile`, `harness` and `sandbox`. The saved worker
+settings include the category and profile when you use `-category`.
+Use `-reviews TASK` to charge a review to an objective. Selecting the review
+category alone does not link a review.
 
 ## Permissions
 

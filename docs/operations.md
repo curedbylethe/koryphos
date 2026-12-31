@@ -114,6 +114,27 @@ After terminal closure, a plain report requires a finished turn. After a verifie
 
 Codex response capture replaces the worker's `notify` setting and is subject to the operating system's argument size limit. Claude Code runs the receiver alongside its Stop hooks. For OpenCode, OpenCode Native, and Antigravity, use inspect to read the current screen or read the answer in the terminal. Screen text can be cut. For a lost Antigravity terminal, check the native conversation history if available. Save a checked response with `worker report RUN TASK -file FILE`. Keep screen text and stored responses private.
 
+## Inspect attempt evidence
+
+```sh
+koryphos result RUN TASK
+koryphos result RUN TASK -attempt 1
+```
+
+The first command reads the current attempt. The second selects the first
+attempt even after a follow-up. Both read saved evidence without waiting
+for a terminal. The version 1 JSON separates observed state, timing,
+revision and private artifact references from `reported_claims`. A worker
+can report success before a manager verifies it. Check the reviewed SHA
+and current checkout before using the work.
+
+`timing` records first observations in UTC. An elapsed interval is absent
+when an endpoint is missing or the clock moved backward. A late receipt
+can arrive after terminal completion. Older snapshots may lack the profile,
+follow-up revision or timing evidence. An unavailable token count or cost
+does not mean zero. Use `worker result` for the worker's original answer.
+Keep output private because claims and artifact paths may be sensitive.
+
 ## Run bounded reviews
 
 Report the implementation first, so that its worktree is free for the reviewer. Start the reviewer in that worktree with read-only access.

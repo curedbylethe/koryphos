@@ -37,6 +37,10 @@ go install github.com/curedbylethe/koryphos/cmd/koryphos@latest &&
 
 If your shell cannot find `koryphos`, [add Go’s binary directory to your PATH](docs/configuration.md#install-with-go).
 
+Next, [set up the standard engineering tools](docs/engineering.md).
+Preview the changes before applying them. Headroom changes where model
+requests go.
+
 ### Linux and Windows
 
 Koryphos requires cmux Nightly on macOS. It does not support Linux or Windows.
@@ -103,6 +107,8 @@ there. The manager should return the setup steps and flag any gaps.
 ## Learn more
 
 - [Configure profiles, permissions, and other agents](docs/configuration.md)
+- [Select a profile by category](docs/configuration.md#select-a-profile-by-category)
+- [Inspect attempt evidence](docs/operations.md#inspect-attempt-evidence)
 - [Run a worker from the CLI](docs/examples.md#start-a-read-only-worker)
 - [Supervise a change and review it](docs/examples.md#supervise-a-change-and-review-it)
 - [Resume a run or recover a worker](docs/operations.md)

@@ -1,8 +1,8 @@
 # Koryphos
 
-Koryphos lets your coding agent delegate tasks to other agents in visible cmux
-terminals. You can watch each worker, check its answer, and pick up the run
-later with a different agent.
+Koryphos helps coding agents and their operators supervise local workers in
+visible cmux terminals. A run records worker attempts, local verification
+commands and the revisions a manager accepts.
 
 ## Install
 
@@ -37,81 +37,33 @@ go install github.com/curedbylethe/koryphos/cmd/koryphos@latest &&
 
 If your shell cannot find `koryphos`, [add Go’s binary directory to your PATH](docs/configuration.md#install-with-go).
 
-Next, [set up the standard engineering tools](docs/engineering.md).
-Preview the changes before applying them. Headroom changes where model
-requests go.
+Koryphos supports macOS. See [configuration and compatibility](docs/configuration.md)
+for other worker harnesses and [engineering tools](docs/engineering.md) for
+the standard engineering environment.
 
-### Linux and Windows
+## Try a worker in Codex
 
-Koryphos requires cmux Nightly on macOS. It does not support Linux or Windows.
+Open a trusted Git checkout on a branch with a commit and a `README.md`.
+From the checkout in cmux, run `koryphos doctor -profile default` and check
+the executable and login results. See [profile checks](docs/configuration.md#check-a-profile)
+for entries marked `unverified`.
 
-## Configure your workers
-
-Open a trusted Git project on a branch with at least one commit and a
-`README.md`. Create or edit `.koryphos.toml` at the project root.
-
-```toml
-[profiles.reader]
-harness = "codex"
-sandbox = "read-only"
-placement = "right"
-```
-
-The `reader` profile opens a read-only Codex worker in a pane on the right.
-If you also use Claude Code, you can add a second profile to the same file.
-
-```toml
-[profiles.reviewer]
-harness = "claude"
-sandbox = "plan"
-placement = "tab"
-```
-
-OpenCode and OpenCode Native workers also accept per-worker `model`,
-`effort`, and `sandbox` settings:
-
-```toml
-[profiles.oc-reviewer]
-harness = "opencode-native"
-model = "opencode-go/deepseek-v4.1-flash"
-effort = "max"
-sandbox = "read-only"
-```
-
-See [permissions](docs/configuration.md#permissions) for how Koryphos applies
-these settings and where OpenCode's enforcement stops.
-
-From the project root, check the `reader` profile.
-
-```sh
-koryphos doctor -profile reader
-```
-
-Look for `ok` on the executable and login checks. The model, effort, and speed
-can show `unverified` when Codex supplies the defaults.
-See [profile checks](docs/configuration.md#check-a-profile) for details.
-
-## Try the skill in Codex
-
-Start a new Codex session in the same project. Paste this into Codex.
+Start a new Codex session in that checkout and paste this instruction.
 
 ```text
-$koryphos Start one worker with the reader profile. Ask it to list the
-setup steps in README.md. Compare those steps with the project files
-and flag any missing prerequisites. Leave all project files unchanged.
+$koryphos Start one read-only Codex worker. Ask it to summarize the setup
+steps in README.md. Check its answer against the project files and report
+any gaps. Leave project files unchanged.
 ```
 
-Watch the worker in the right pane. Answer any trust or permission prompts
-there. The manager should return the setup steps and flag any gaps.
+Watch the worker in cmux and handle any trust or permission prompts there.
 
-## Learn more
+## Next steps
 
-- [Configure profiles, permissions, and other agents](docs/configuration.md)
-- [Select a profile by category](docs/configuration.md#select-a-profile-by-category)
-- [Inspect attempt evidence](docs/operations.md#inspect-attempt-evidence)
 - [Run a worker from the CLI](docs/examples.md#start-a-read-only-worker)
-- [Supervise a change and review it](docs/examples.md#supervise-a-change-and-review-it)
-- [Resume a run or recover a worker](docs/operations.md)
+- [Run and accept a local Git check](docs/examples.md#run-a-local-verification-command)
+  with a build that lists `command` in `koryphos -h`
+- [Recover a run and interpret its evidence](docs/operations.md)
 - [Check a local build](docs/verification.md)
 
 ## License

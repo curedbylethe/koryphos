@@ -2,7 +2,8 @@
 
 ## Read the state
 
-Read the exit code with the saved task state, delivery (`terminal.dispatch`) and turn (`terminal.turn`). Exit codes 3 and 124 from worker commands include the task as JSON on stdout and the reason and next step on stderr. A dash means the column does not decide the action.
+For agent workers, read the exit code with the saved task state, delivery (`terminal.dispatch`) and turn (`terminal.turn`). Exit codes 3 and 124 from worker commands include the task as JSON on stdout and the reason and next step on stderr. A dash means the column does not decide the action. For native commands, see
+[command outcomes](#read-a-command-outcome).
 
 | Exit code | Task state | Delivery | Turn | What happened | Next step |
 | --- | --- | --- | --- | --- | --- |
@@ -130,7 +131,8 @@ attempt even after a follow-up. Both read saved evidence without waiting
 for a terminal. The version 1 JSON separates observed state, timing,
 revision and private artifact references from `reported_claims`. A worker
 can report success before a manager verifies it. Check the reviewed SHA
-and current checkout before using the work.
+and current checkout before using the work. For a command, inspect the
+[execution evidence](#read-a-command-outcome) in the same result schema.
 
 `timing` records first observations in UTC. An elapsed interval is absent
 when an endpoint is missing or the clock moved backward. A late receipt
@@ -138,6 +140,172 @@ can arrive after terminal completion. Older snapshots may lack the profile,
 follow-up revision or timing evidence. An unavailable token count or cost
 does not mean zero. Use `worker result` for the worker's original answer.
 Keep output private because claims and artifact paths may be sensitive.
+
+## Prepare a local command
+
+Use `command run` for one authorized local verification step. It runs in
+the calling CLI in the foreground and needs no cmux pane or worker profile.
+Review the repository, its local Git configuration, the executable and every
+argument. Pass `-authorize` only with authorization for that exact invocation.
+The CLI supplies the argument vector after `--` directly to an absolute
+executable. Quote arguments in the calling shell to preserve spaces and
+literal characters. The vector can contain up to 1,024 entries including
+the program. Arguments must be UTF-8 without NUL and fit in 64 KiB including
+one separator byte per entry. An explicitly invoked shell, script or subprocess
+can execute further actions under your permissions.
+
+The child starts with stdin closed to input and only
+`PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LC_ALL=C`, and private `HOME` and
+`TMPDIR` pointing to the same temporary directory. Use a command that
+works without your usual profile, tools or login. The minimal environment
+and dedicated checkout provide no filesystem or network confinement. Keep
+secrets out of arguments and output.
+
+Pass an absolute worktree root from the run's repository with an attached
+local branch, a clean index and working tree, and the full lowercase
+commit ID at HEAD. Set an execution timeout from `1ms` to `1h`. Setup and
+finalization can extend the time before the CLI returns. If you pass
+`-after`, each named task must be in the same run with current accepted
+evidence. The requested revision must contain those accepted commits.
+
+Each run has one command slot in addition to the worker slots controlled
+by `run create -limit`. The command exclusively reserves its worktree,
+including against read-only workers in other runs under the same state
+home. Koryphos tracks the directory by device and inode as well as by path,
+so aliases and moves can still conflict. Keep the directory, branch and
+repository identity stable through execution, acceptance and dependent use.
+Use a dedicated worktree and coordinate any processes outside the ledger.
+
+## Read a command outcome
+
+`command run` saves a reservation before launch. The task starts as
+`uncertain` and becomes `active` when the supervisor records the process.
+Use the diagnostic and `koryphos result RUN TASK` to inspect the saved
+attempt. `status RUN` also shows the task and any recorded process ID.
+
+| CLI exit | Meaning |
+| --- | --- |
+| 0 | Run completed successfully. The result still needs explicit acceptance. |
+| 1 | CLI error, such as invalid input, refused admission or failure to save or read evidence. Check for an existing reservation. |
+| 3 | Saved execution failure or unresolved execution. Inspect `outcome.state`, `command.failure_class` and `command.cleanup`. |
+| 124 | Saved execution deadline failure. Check whether cleanup is confirmed. |
+| 130 | Saved execution cancellation, such as an interrupt. Check whether cleanup is confirmed. |
+
+For exits 3, 124 and 130 with saved evidence, stdout contains the result
+JSON and stderr carries the diagnostic. Read the child exit status in
+`command.exit_code` or the signal number in `command.signal` when present.
+A child that exits 124 yields an execution failure (`exit`) and CLI exit 3.
+
+The private run directory holds the authorized argv and captured streams.
+Result JSON references available stream artifacts and records `bytes`,
+`retained` and `truncated` under `command.stdout` and `command.stderr`.
+Each file retains up to the first 1 MiB. Byte counts describe the bytes
+collected. A pipe that fails to close can leave capture incomplete. Inspect
+the files privately before relying on output, especially when it is truncated.
+The argv file is kept separately from the result.
+
+A `completed` result requires child exit 0, confirmed cleanup and matching
+clean `git_before` and `git_after` evidence. Once execution resolves as
+`completed` or `failed`, the slot and worktree reservation are released.
+To accept a completed check, inspect its evidence and run
+`koryphos command accept RUN TASK -revision SHA` with the exact commit ID.
+Acceptance rechecks worktree ownership, identity, clean Git state and
+dependencies. A reviewed command can satisfy `-after` while that evidence
+remains current. Reconciliation can mark the result and dependent evidence
+stale. A failed or recovered command cannot be accepted.
+
+Clean Git snapshots cover the state visible to Git at the probes. Ignored
+files, transient changes and effects outside the worktree can escape that
+evidence. Command acceptance records the verification result. The manager
+still reviews the change under the [objective review rules](#run-bounded-reviews).
+
+## Recover a command
+
+1. Use the original state home. Read `status`, the diagnostic and the saved
+   `result`. If a supervisor still owns the task, let it finish or interrupt
+   the foreground invocation where authorized. The supervisor cleans up its
+   process group and tries to drain both output pipes. Descendants can leave
+   that group. A missing PID or an unavailable result leaves execution unknown.
+2. For an unresolved reservation, independently verify that the command
+   and all descendants have stopped. Then run
+   `koryphos command recover RUN TASK -confirm-stopped -reason "how I verified exit"`.
+   Recovery refuses an active supervisor lock or a recorded process group
+   that still exists or cannot be verified. It records `failed` with
+   `operator_confirmed` cleanup and releases the reservation. It sends
+   no signals and restores no files. The supervisor attempts to remove its
+   temporary environment after process and pipe cleanup. An interrupted or
+   unresolved execution can leave that directory and orphan files behind.
+   Preserve them until you have reconciled the run.
+3. If you cannot verify exit, retain the reservation and preserve evidence.
+   If a new check is needed after resolution, inspect and preserve any
+   changed files, verify the intended clean checkout and dependencies, and
+   authorize a new invocation with a new task ID. A saved task is never
+   replayed. `resume` checks saved evidence but cannot recover an unresolved
+   command reservation.
+
+### Troubleshoot command evidence
+
+- **Checkout refused.** Check the worktree root, attached branch, exact HEAD
+  and staged, unstaged and unignored untracked files. Command probes also
+  reject replacement refs, configured filters or promisor remotes, and
+  submodule, skip-worktree or assume-unchanged index entries. On macOS,
+  launch requires a verified volume path. Use a supported checkout and
+  preserve the original evidence.
+- **Slot or identity refused.** Check the holding task and its run. A legacy
+  active worker without persistent directory identity in the same repository
+  can block command admission. Resolve the holder through its own lifecycle.
+  A different state home cannot account for reservations in the original one.
+- **Zero child exit but failed command.** Check `git_after`, `failure_class`
+  and cleanup. A dirty checkout or failed Git or dependency check can cause
+  `postflight`. Artifact publication can also fail. Preserve the result and
+  investigate before authorizing another check.
+- **Acceptance or dependency refused.** Verify the current worktree, branch,
+  revision, cleanliness and previously accepted dependencies. A removed or
+  moved worktree or branch can invalidate the saved result. Use fresh,
+  explicitly accepted evidence when the old result is stale.
+
+## Interpret run analytics
+
+Run `koryphos analytics RUN` to read one saved ledger snapshot as
+`schema_version: 1` JSON. It reads no artifact contents and performs no
+reconciliation. It exports the run ID and available profile and harness
+identifiers, so review those identifiers before sharing the summary.
+
+| Field | What it summarizes |
+| --- | --- |
+| `creation_to_last_update` | Wall time between the ledger's saved creation and update timestamps. |
+| `workers.execution` | Estimated time from observed delivery to saved finished turn. If there is no completion observation, the first response receipt can supply the end. Delivery proved only by a receipt has no usable start. |
+| `verification.execution` | Measured command elapsed time from the supervisor, including its process cleanup. It can include failed executions with recorded elapsed time. |
+| `execution` | Combined worker estimates and measured command spans. |
+| `workers` | Also includes `reservation_to_dispatch`, `dispatch_to_delivery`, `report_to_acceptance`, `turn_end_to_follow_up_reservation` and counts for `review_rounds_used`, `follow_ups` and `replacements`. |
+| `verification` | Also includes `start_to_finalized` and `finalized_to_acceptance`. Finalization covers work after the measured execution. |
+| `groups` | Worker summaries by recorded profile and harness. An omitted dimension is unknown. The current attempt can fall back to the saved terminal harness. The configured harness can also supply a fallback. |
+| `worker_utilization` | Observed worker duration divided by available worker slot time. The denominator is the positive ledger window times `run_limit`, exposed as `available_slot_ms`. Command time is excluded. |
+
+Read `samples`, `missing` and `invalid` alongside `sum_ms`. Missing timing
+endpoints, including legacy gaps, reduce coverage. A reversed wall span
+counts as invalid. `null` can indicate no usable samples or an unrepresentable
+aggregate. Zero is a numeric summary of usable timing. Worker counts describe saved attempts
+in this run. Use `status` for objective review budgets across runs.
+
+Execution summaries label their `elapsed_basis` and `overlap_basis`.
+`sum_ms` adds durations, `union_ms` counts overlapping time once and
+`peak_concurrency` is the maximum number of overlapping observed intervals.
+Overlap uses estimated half-open UTC wall intervals. Command intervals
+project the measured elapsed time from the saved start timestamp. Estimates
+depend on observation timing and the wall clock.
+
+Read `worker_utilization.intervals_outside_window` before using
+`observed_fraction`. The fraction is `null` when usable worker timing or a
+positive denominator is unavailable, or a worker interval falls outside
+the ledger window. Partial coverage and gaps between saved updates limit
+comparisons. The fraction describes observed execution, with reservation time
+and command capacity outside its scope.
+
+`dependency_wait`, `first_pass_acceptance`, and `usage.tokens`,
+`usage.cached_tokens` and `usage.cost` are `"unavailable"`. The snapshot
+supports comparisons of observed timing and coverage. It cannot establish
+total model use, cost, live load or a causal performance improvement.
 
 ## Run bounded reviews
 
@@ -164,3 +332,9 @@ Give the reviewer the manager's gate results for the exact commit. Ask it to ins
 ## Keep the run ledger private
 
 The ledger and briefs live in `$XDG_STATE_HOME/koryphos/RUN` or `~/.local/state/koryphos/RUN`. Keep them outside the checkout. The ledger records the Git repository, worktrees, task state, brief paths, terminal identity, report and reviewed commit. Keep old run directories while their objectives are open so review rounds remain visible. Leave the ledger files to Koryphos. Preserve orphan files after a crash until the run is reconciled.
+
+Use the matching CLI for active runs. Newer builds can read older snapshots
+with missing evidence. Older binaries may discard newer fields or reject a
+command ledger while scanning other runs. Follow the
+[upgrade and state isolation procedure](engineering.md#upgrade-repair-or-remove)
+before mixing versions.

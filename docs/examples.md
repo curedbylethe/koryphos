@@ -39,6 +39,55 @@ the response, run `koryphos worker report demo reader` to save it as the report
 and free the slot and worktree reservation. Close the idle worker tab when you
 are done with it.
 
+## Run a local verification command
+
+Use a build that lists `command` and `analytics` in `koryphos -h`. From the
+root of a trusted Git checkout, choose a commit with a parent whose patch
+you want to check. This example uses `HEAD` and compares it with its first
+parent. It creates a clean, attached worktree and a new run. Keep the
+[state directory](operations.md#keep-the-run-ledger-private) outside the
+execution worktree.
+
+```sh
+revision=$(/usr/bin/git rev-parse --verify HEAD) &&
+  parent=$(/usr/bin/git rev-parse --verify HEAD^1) &&
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/koryphos-check.XXXXXXXX") &&
+  scratch=$(cd "$scratch" && pwd -P) &&
+  run=${scratch##*/} &&
+  tree="$scratch/worktree" &&
+  /usr/bin/git worktree add -b "$run" "$tree" "$revision" &&
+  koryphos run create "$run" -limit 1
+```
+
+Review the program, arguments and worktree before passing `-authorize`.
+This authorizes one execution of the specified argument vector. The
+program runs with your local permissions. See
+[command requirements](operations.md#prepare-a-local-command) for the trust
+boundary and checkout restrictions.
+
+```sh
+koryphos command run "$run" whitespace -tree "$tree" -revision "$revision" \
+  -timeout 10s -authorize -- /usr/bin/git diff --check "$parent" "$revision"
+```
+
+On exit 0, `outcome.state` is `completed`. Check the result and its
+`stdout` and `stderr` artifact files. On any failure, use
+[command recovery](operations.md#recover-a-command) before continuing.
+When you have verified the successful check and the worktree remains at
+the same clean revision, accept it.
+
+```sh
+koryphos result "$run" whitespace
+koryphos command accept "$run" whitespace -revision "$revision"
+koryphos analytics "$run"
+```
+
+Acceptance sets `outcome.state` to `reviewed` and records `revision.accepted`.
+Keep the checkout and branch in place while another task relies on the
+accepted result. When the run no longer needs current acceptance, verify the
+worktree is clean before removing it with Git. Keep the saved run as evidence.
+See [analytics interpretation](operations.md#interpret-run-analytics).
+
 ## Supervise a change and review it
 
 This example gives a Codex worker a separate worktree for a documentation change,

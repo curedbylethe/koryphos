@@ -14,6 +14,51 @@ koryphos worker wait parser-run parser -timeout 60s
 
 Choose the profile with `-profile`. Set an explicit `-pane` when running outside cmux. Start independent tasks in parallel only within capacity and with separate writer worktrees. Wait for dependent tasks to be accepted and check their commits are in the next worker's base. Use `-after` to record the dependencies. OpenCode and OpenCode Native profiles accept per-worker `model`, `effort`, and `sandbox`; Koryphos applies them through the harness's own configuration, and a requested model variant the harness does not offer fails at launch instead of falling back silently.
 
+## Run a local check
+
+Use a CLI that lists `command` in `koryphos -h`. From a trusted repository,
+create or select a run and prepare a dedicated worktree on a local branch.
+Confirm it is clean at the exact revision in that run's repository. In this
+example `RUN` is the run ID, `DIR` is the absolute worktree root and `SHA`
+is the full commit ID. Use an unused task ID and replace `PARENT` with the
+full ID of the parent commit to check against.
+
+```sh
+koryphos command run RUN whitespace -tree DIR -revision SHA -timeout 10s \
+  -authorize -- /usr/bin/git diff --check PARENT SHA
+```
+
+Review the executable, arguments and repository before authorizing execution. Koryphos passes the argv directly, with stdin closed
+to input, a system `PATH`, `LC_ALL=C`, and private `HOME` and `TMPDIR`.
+The program has the local user's permissions. Keep credentials out of argv
+and artifacts.
+
+Keep the command worktree free of all worker reservations, including readers.
+A run has one command slot in addition to its worker slots. Check `result`
+for child status, cleanup, Git evidence and private stream references.
+Inspect the capture counts and truncation flags. Each stream retains up
+to 1 MiB. A zero child exit can still be followed by a failed checkout
+check. Preserve any changes for inspection.
+
+After verifying a completed check and its current clean revision, use
+`koryphos command accept RUN whitespace -revision SHA`. A dependent task
+can use `-after whitespace` while that acceptance remains current. Keep the
+worktree identity, branch, revision and accepted dependencies intact. Use
+`status` and the diagnostic to investigate stale evidence.
+
+An unresolved command retains its reservation. Check the supervisor, any
+recorded process group and descendants. Only after independently verifying
+they stopped, run `koryphos command recover RUN whitespace -confirm-stopped -reason "how I verified exit"`.
+Recovery records failure and releases the reservation without signalling
+processes. Preserve the reservation if exit is unknown. Use a new task ID
+and explicit authorization for any new execution.
+
+`koryphos analytics RUN` reads saved timing and coverage without reconciling
+the run. Check missing and invalid samples before comparing worker estimates
+with measured command durations. An unavailable value is unknown. Keep
+the matching CLI for active runs and isolate newer command ledgers from
+older binaries.
+
 ## Read the state
 
 Use `koryphos worker inspect parser-run parser` to check the terminal. Retry a pending brief with send, the original brief file and no attempt flag. If submission is uncertain, reconcile the worker without replaying the brief. If delivery is submitted and the turn is `not_started`, check the terminal. Never resend. For a running turn, wait again. When Codex has a queued question, inspect the terminal and have a person answer it there. Then wait for the same turn.
@@ -49,7 +94,7 @@ koryphos worker result parser-run parser
 koryphos worker report parser-run parser
 ```
 
-Result waits up to five seconds for a response after a finished Codex or Claude Code turn. Use inspect for OpenCode and OpenCode Native screen text. Verify the result against the actual work. Report can use a checked file via `-file`. After a verified exit, use `koryphos worker report RUN TASK -file FILE -confirm-stopped` for work the manager checked after an unfinished turn.
+Result waits up to five seconds for a response after a finished Codex or Claude Code turn. Use inspect for OpenCode and OpenCode Native screen text. For Antigravity, inspect the screen or check the native conversation. Verify the result against the actual work. Report can use a checked file via `-file`. After a verified exit, use `koryphos worker report RUN TASK -file FILE -confirm-stopped` for work the manager checked after an unfinished turn.
 
 After the report, start the reviewer in the same worktree with read-only access. `-reviews` links it to the task.
 

@@ -34,6 +34,10 @@ func sessionFixture(t *testing.T, sandbox string) testFixture {
 		t.Setenv(name, "")
 	}
 	f.terminal.start = isolatedTestWorker
+	f.terminal.process = func(string) transport.ProcessIdentity {
+		return transport.ProcessIdentity{PID: 42, StartTime: "fixture"}
+	}
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return true, nil }
 	f.terminal.inspect = sample{state: "done", seq: "10"}.observe
 	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
 		return terminal, nil
@@ -121,111 +125,151 @@ func TestSessionResumeNewReceiverAndRedaction(t *testing.T) {
 	}
 }
 
-func TestSessionResumePredecessorProcess(t *testing.T) {
-	const blocker = "session_missing: predecessor Codex process is still running; close it before -resume-from or use -fallback-fresh"
+func TestSessionResumeHolderProbes(t *testing.T) {
 	for _, test := range []struct {
-		name     string
-		gone     bool
-		probeErr error
-		fallback bool
-		empty    bool
+		name      string
+		legacy    bool
+		status    string
+		probeErr  error
+		nilProbe  bool
+		malformed bool
+		blocker   string
 	}{
-		{name: "running"},
-		{name: "running with fallback", fallback: true},
-		{name: "probe failed", probeErr: errors.New("probe failed")},
-		{name: "probe failed with fallback", probeErr: errors.New("probe failed"), fallback: true},
-		{name: "stopped", gone: true},
-		{name: "empty identity", empty: true},
+		{name: "live process", blocker: codexSessionRunningBlocker},
+		{name: "process probe error", probeErr: errors.New("probe failed"), blocker: codexSessionUnverifiableBlocker},
+		{name: "no process probe", nilProbe: true, blocker: codexSessionUnverifiableBlocker},
+		{name: "malformed terminal", malformed: true, blocker: codexSessionUnverifiableBlocker},
+		{name: "live legacy tab", legacy: true, status: "idle", blocker: codexSessionRunningBlocker},
+		{name: "missing legacy tab", legacy: true, probeErr: transport.ErrTerminalMissing},
+		{name: "exited legacy tab", legacy: true, status: "exited"},
+		{name: "no legacy tab probe", legacy: true, nilProbe: true, blocker: codexSessionUnverifiableBlocker},
+		{name: "legacy tab probe error", legacy: true, probeErr: errors.New("inspect failed"), blocker: codexSessionUnverifiableBlocker},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := sessionFixture(t, "read-only")
-			identity := transport.ProcessIdentity{PID: 123, StartTime: "recorded start"}
-			if test.empty {
-				identity = transport.ProcessIdentity{}
-			}
-			if _, err := updateTask("run", "task", func(task *runs.Task) error {
-				record, err := recordedTerminal(task)
-				if err != nil {
-					return err
-				}
-				record.ProcessIdentity = identity
-				return storeTerminal(task, record)
-			}); err != nil {
-				t.Fatal(err)
-			}
-			probes := 0
 			f.terminal.processGone = func(got transport.ProcessIdentity) (bool, error) {
-				probes++
-				if got != identity || test.empty {
+				if test.legacy || got != (transport.ProcessIdentity{PID: 42, StartTime: "fixture"}) {
 					t.Fatalf("unexpected process probe: %+v", got)
 				}
-				return test.gone, test.probeErr
+				return false, test.probeErr
 			}
-			var launches [][]string
-			f.terminal.start = func(name, pane, placement, cwd, harness string, argv []string) (transport.Terminal, error) {
-				launches = append(launches, slices.Clone(argv))
-				return isolatedTestWorker(name, pane, placement, cwd, harness, argv)
-			}
-			runID := "run"
-			if !test.gone {
-				runID = "other"
-				mustInvoke(t, f.terminal, "run", "create", runID)
-			}
-			args := []string{"worker", "start", runID, "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "run/task"}
-			if test.fallback {
-				args = append(args, "-fallback-fresh")
-			}
-			code, out, stderr := invoke(f.terminal, append(slices.Clone(args), "-dry-run")...)
-			wantMode := runs.SessionResumed
-			switch {
-			case test.fallback:
-				wantMode = runs.SessionFallbackFresh
-				if !strings.Contains(out, `"invalidated_reason":"session_missing"`) ||
-					!strings.Contains(out, `"reason":"predecessor_codex_process_running"`) {
-					t.Fatalf("fallback preview = %s", out)
-				}
-			case !test.gone && !test.empty:
-				if code != 1 || strings.TrimSpace(stderr) != blocker {
-					t.Fatalf("blocked preview = (%d, %q, %q)", code, out, stderr)
-				}
-				code, out, stderr = invoke(f.terminal, args...)
-				if code != attentionExit || strings.TrimSpace(stderr) != blocker {
-					t.Fatalf("blocked start = (%d, %q, %q)", code, out, stderr)
-				}
-				task, err := loadTask(runID, "new")
+			if test.legacy {
+				record, err := recordedTerminal(mustTask(t, "task"))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if task.State != "failed" || task.Session.InvalidatedReason != runs.SessionMissing ||
-					len(task.Terminal) != 0 || len(launches) != 0 || probes != 2 {
-					t.Fatalf("blocked launch = %s, %+v, terminal %s, launches %q, probes %d",
-						task.State, task.Session, task.Terminal, launches, probes)
+				record.ProcessIdentity = transport.ProcessIdentity{}
+				if _, err := updateTask("run", "task", func(task *runs.Task) error {
+					return storeTerminal(task, record)
+				}); err != nil {
+					t.Fatal(err)
 				}
-				return
-			}
-			mode := `"mode":"` + wantMode + `"`
-			if code != 0 || stderr != "" || !strings.Contains(out, mode) || len(launches) != 0 {
-				t.Fatalf("preview = (%d, %q, %q), launches %q", code, out, stderr, launches)
-			}
-			code, out, stderr = invoke(f.terminal, args...)
-			if code != 0 || stderr != "" || !strings.Contains(out, mode) || len(launches) != 1 {
-				t.Fatalf("start = (%d, %q, %q), launches %q", code, out, stderr, launches)
-			}
-			argv := launches[0]
-			if test.fallback {
-				if slices.Contains(argv, "resume") || slices.Contains(argv, privateSession) {
-					t.Fatalf("fresh fallback argv = %q", argv)
+				inspect := f.terminal.inspect
+				f.terminal.inspect = func(terminal transport.Terminal, read bool) (transport.Terminal, error) {
+					if terminal.ID == record.ID {
+						terminal.Status = test.status
+						return terminal, test.probeErr
+					}
+					return inspect(terminal, read)
 				}
-			} else {
-				index := slices.Index(argv, "resume")
-				if index < 1 || filepath.Base(argv[index-1]) != "codex" || argv[len(argv)-1] != privateSession {
-					t.Fatalf("resume argv = %q", argv)
+				if test.nilProbe {
+					// The CLI wraps inspect for routed exits. Exercise the missing adapter directly.
+					f.terminal.inspect = nil
+					_, err := (cli{terminal: f.terminal}).start("run", "new", []string{"-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task"})
+					if err == nil || err.Error() != test.blocker {
+						t.Fatalf("missing inspect blocker = %v", err)
+					}
+					return
+				}
+			} else if test.nilProbe {
+				f.terminal.processGone = nil
+			} else if test.malformed {
+				if _, err := updateTask("run", "task", func(task *runs.Task) error {
+					task.Terminal = json.RawMessage(`{"pid":"invalid"}`)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
 				}
 			}
-			if !test.empty && probes != 2 {
-				t.Fatalf("process probes = %d, want 2", probes)
+			launches := 0
+			f.terminal.start = func(name, pane, placement, cwd, harness string, argv []string) (transport.Terminal, error) {
+				launches++
+				return isolatedTestWorker(name, pane, placement, cwd, harness, argv)
+			}
+			args := []string{"worker", "start", "run", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task"}
+			for _, flags := range [][]string{{"-dry-run"}, nil} {
+				code, out, stderr := invoke(f.terminal, append(slices.Clone(args), flags...)...)
+				if test.blocker != "" {
+					if code != 1 || strings.TrimSpace(stderr) != test.blocker || launches != 0 {
+						t.Fatalf("blocked start = (%d, %q, %q), launches %d", code, out, stderr, launches)
+					}
+				} else if code != 0 || stderr != "" || !strings.Contains(out, `"mode":"resumed"`) {
+					t.Fatalf("resumed start = (%d, %q, %q)", code, out, stderr)
+				}
+			}
+			if test.blocker == "" && launches != 1 {
+				t.Fatalf("launches = %d, want 1", launches)
 			}
 		})
+	}
+}
+
+func TestSessionResumeReportedCrossRunHolder(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	mustInvoke(t, f.terminal, "run", "create", "other")
+	f.terminal.process = func(string) transport.ProcessIdentity {
+		return transport.ProcessIdentity{PID: 43, StartTime: "branch"}
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "other", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "run/task")
+	code, out, stderr := invoke(terminalAPI{}, "turn", os.Getenv("XDG_STATE_HOME"), "other", "new", codexPayload(t, privateSession, "second", "completed branch", "new follow-up instruction"))
+	if code != 0 || out != "" || stderr != "" {
+		t.Fatalf("branch receiver = (%d, %q, %q)", code, out, stderr)
+	}
+	mustInvoke(t, f.terminal, "worker", "report", "other", "new")
+	if err := os.WriteFile(f.brief, []byte("another distinct branch instruction\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.terminal.processGone = func(identity transport.ProcessIdentity) (bool, error) { return identity.PID != 43, nil }
+	launches := 0
+	f.terminal.start = func(name, pane, placement, cwd, harness string, argv []string) (transport.Terminal, error) {
+		launches++
+		return isolatedTestWorker(name, pane, placement, cwd, harness, argv)
+	}
+	// Both runs use task ID "new". Only the task in the destination run is excluded.
+	args := []string{"worker", "start", "run", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task"}
+	code, out, stderr = invoke(f.terminal, args...)
+	if code != 1 || !strings.Contains(stderr, "still holding this session") || launches != 0 {
+		t.Fatalf("blocked branch = (%d, %q, %q), launches %d", code, out, stderr, launches)
+	}
+	ledger, err := runs.Load("run")
+	if err != nil || len(ledger.Tasks) != 1 {
+		t.Fatalf("blocked branch changed the ledger: %+v, %v", ledger, err)
+	}
+
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return true, nil }
+	mustInvoke(t, f.terminal, args...)
+	task := mustTask(t, "new")
+	if launches != 1 || task.Session.Mode != runs.SessionResumed || task.Session.ReuseCount != runs.SessionMaxContinuations {
+		t.Fatalf("retry launches = %d, affinity = %+v", launches, task.Session)
+	}
+}
+
+func TestSessionResumeRechecksHolderBeforeLaunch(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	probes := 0
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) {
+		probes++
+		return probes == 1, nil
+	}
+	f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
+		t.Fatal("resumed despite a new lock at launch time")
+		return transport.Terminal{}, nil
+	}
+	code, _, stderr := invoke(f.terminal, "worker", "start", "run", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task")
+	task := mustTask(t, "new")
+	if code != attentionExit || strings.TrimSpace(stderr) != codexSessionRunningBlocker || probes != 2 ||
+		task.State != "failed" || task.Session.InvalidatedReason != runs.SessionMissing || len(task.Terminal) != 0 {
+		t.Fatalf("launch recheck = (%d, %q), probes %d, task %+v", code, stderr, probes, task)
 	}
 }
 
@@ -645,6 +689,10 @@ func TestSessionPendingProfileModelChange(t *testing.T) {
 				overrides = []string{"-model", "pinned-model"}
 			}
 			f.terminal.start = isolatedTestWorker
+			f.terminal.process = func(string) transport.ProcessIdentity {
+				return transport.ProcessIdentity{PID: 42, StartTime: "fixture"}
+			}
+			f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return true, nil }
 			f.terminal.inspect = sample{state: "done", seq: "10"}.observe
 			sends := 0
 			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
@@ -766,6 +814,64 @@ func TestSessionDeferredSendFallsBackAfterDrift(t *testing.T) {
 	}
 }
 
+func TestSessionRoutedLockFallbackUsesOneAttempt(t *testing.T) {
+	for _, budget := range []int{1, 2} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			f := fixture(t, 3)
+			writeRouteFixture(t, "on_startup_failure = 'stop'", "")
+			path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "koryphos", "config.toml")
+			config, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(strings.Replace(string(config), "max_attempts = 2", fmt.Sprintf("max_attempts = %d", budget), 1)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f.terminal.start = isolatedTestWorker
+			f.terminal.inspect = sample{state: "done", seq: "10"}.observe
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				return terminal, nil
+			}
+			f.terminal.process = func(string) transport.ProcessIdentity {
+				return transport.ProcessIdentity{PID: 42, StartTime: "fixture"}
+			}
+			f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return false, nil }
+			mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+			deliverTurn(t, codexPayload(t, privateSession, "first", "completed implementation", "secret prompt"))
+			mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+			if err := os.WriteFile(f.brief, []byte("a distinct routed brief\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			launches := 0
+			f.terminal.start = func(name, pane, placement, cwd, harness string, argv []string) (transport.Terminal, error) {
+				launches++
+				if slices.Contains(argv, "resume") || slices.Contains(argv, privateSession) {
+					t.Fatalf("fresh fallback argv = %q", argv)
+				}
+				return isolatedTestWorker(name, pane, placement, cwd, harness, argv)
+			}
+			args := []string{"worker", "start", "run", "new", "-brief", f.brief, "-category", "implementation", "-resume-from", "task", "-fallback-fresh"}
+			for i, flags := range [][]string{{"-dry-run"}, nil} {
+				code, out, stderr := invoke(f.terminal, append(slices.Clone(args), flags...)...)
+				if code != 0 || stderr != "" || launches != i || !strings.Contains(out, `"mode":"fallback_fresh"`) ||
+					!strings.Contains(out, `"reason":"codex_session_running"`) || !strings.Contains(out, `"invalidated_reason":"session_missing"`) {
+					t.Fatalf("fallback = (%d, %q, %q), launches %d", code, out, stderr, launches)
+				}
+				ledger, err := runs.Load("run")
+				if err != nil || len(ledger.Tasks) != i+1 {
+					t.Fatalf("fallback ledger = %+v, %v", ledger, err)
+				}
+			}
+			task := mustTask(t, "new")
+			if task.Route == nil || task.Route.AttemptsUsed != 1 || task.Route.AttemptBudget != budget ||
+				task.Session.SessionID != "" || task.Session.ReuseCount != 0 || !task.Session.ExpiresAt.IsZero() {
+				t.Fatalf("fallback route = %+v, affinity = %+v", task.Route, task.Session)
+			}
+		})
+	}
+}
+
 func TestSessionRoutedResumeWithReplacement(t *testing.T) {
 	for _, budget := range []int{0, 2, 3} {
 		t.Run(fmt.Sprintf("budget-%d", budget), func(t *testing.T) {
@@ -790,6 +896,10 @@ func testSessionRoutedResumeWithReplacement(t *testing.T, budget int) {
 	}
 	f.terminal.start = isolatedTestWorker
 	f.terminal.inspect = sample{state: "done", seq: "10"}.observe
+	f.terminal.process = func(string) transport.ProcessIdentity {
+		return transport.ProcessIdentity{PID: 9000, StartTime: "confirmed"}
+	}
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return true, nil }
 	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
 		return terminal, nil
 	}
@@ -802,10 +912,6 @@ func testSessionRoutedResumeWithReplacement(t *testing.T, budget int) {
 	args := []string{"worker", "start", "run", "new", "-brief", f.brief, "-profile", "first", "-replaces", "task", "-resume-from", "run/task"}
 	if budget != 0 {
 		args = append(args, "-fallback-fresh")
-		f.terminal.process = func(string) transport.ProcessIdentity {
-			return transport.ProcessIdentity{PID: 9000, StartTime: "confirmed"}
-		}
-		f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return true, nil }
 	}
 	launches := 0
 	f.terminal.start = func(name, _, _, _, _ string, argv []string) (transport.Terminal, error) {

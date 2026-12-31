@@ -516,6 +516,9 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		Reviews: *reviews, OverBudget: *overBudget, Session: session,
 		Attribution: attribution, NonReview: *nonReview,
 	}
+	if err := c.resolveSessionLock(run, &reservation, selection); err != nil {
+		return nil, err
+	}
 	if *dryRun {
 		return c.previewSession(run, reservation, selection)
 	}

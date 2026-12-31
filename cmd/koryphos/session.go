@@ -14,6 +14,7 @@ import (
 
 	"github.com/curedbylethe/koryphos/internal/profile"
 	"github.com/curedbylethe/koryphos/internal/runs"
+	"github.com/curedbylethe/koryphos/internal/transport"
 )
 
 type sessionFlags struct {
@@ -47,51 +48,105 @@ func (s *sessionFlags) admission(runID, replaces, brief string) (*runs.SessionAd
 	return &runs.SessionAdmission{Predecessor: ref, FallbackFresh: s.fallback, InstructionDigest: runs.InstructionDigest(brief)}, nil
 }
 
-const codexPredecessorBlocker = "session_missing: predecessor Codex process is still running; close it before -resume-from or use -fallback-fresh"
+const (
+	codexSessionRunningBlocker      = "session_missing: another Codex process is still holding this session; close it before -resume-from or use -fallback-fresh"
+	codexSessionUnverifiableBlocker = "session_missing: could not verify whether another Codex process holds this session; close prior sessions or use -fallback-fresh"
+)
 
-func (c cli) codexPredecessorRunning(run *runs.Run, predecessorRef string) bool {
-	refRunID, taskID, qualified := strings.Cut(predecessorRef, "/")
-	if _, err := runs.NormalizeTaskRef(run.ID, predecessorRef); !qualified || err != nil {
-		return true
+func (c cli) codexSessionLock(run *runs.Run, excludeTaskID, sessionID string) (state, reason, blocker string) {
+	if sessionID == "" {
+		return "", "", ""
 	}
-	if refRunID != run.ID {
-		other, err := runs.Load(refRunID)
-		if err != nil {
-			return true
+	holders, err := run.CodexSessionHolders(excludeTaskID, sessionID)
+	if err != nil {
+		return "unverifiable", "codex_session_unverifiable", codexSessionUnverifiableBlocker
+	}
+	unverifiable := false
+	for _, holder := range holders {
+		if len(holder.Terminal) == 0 || string(holder.Terminal) == "null" {
+			continue
 		}
-		run = other
+		record, err := recordedTerminal(holder)
+		if err != nil {
+			unverifiable = true
+			continue
+		}
+		if record.ProcessIdentity != (transport.ProcessIdentity{}) {
+			if c.terminal.processGone == nil {
+				unverifiable = true
+				continue
+			}
+			gone, err := c.terminal.processGone(record.ProcessIdentity)
+			if err != nil {
+				unverifiable = true
+				continue
+			}
+			if gone {
+				continue
+			}
+		} else {
+			if record.Status == "exited" {
+				continue
+			}
+			if c.terminal.inspect == nil {
+				unverifiable = true
+				continue
+			}
+			observed, err := c.terminal.inspect(record.Terminal, false)
+			if errors.Is(err, transport.ErrTerminalMissing) || (err == nil && observed.Status == "exited") {
+				continue
+			}
+			if err != nil {
+				unverifiable = true
+				continue
+			}
+		}
+		return "running", "codex_session_running", codexSessionRunningBlocker
 	}
-	prior := run.Tasks[taskID]
-	if prior == nil || prior.ConfiguredHarness() != "codex" {
-		return false
+	if unverifiable {
+		return "unverifiable", "codex_session_unverifiable", codexSessionUnverifiableBlocker
 	}
-	record, err := recordedTerminal(prior)
-	if err != nil || (record.PID == 0 && record.StartTime == "") || c.terminal.processGone == nil {
-		return false
-	}
-	gone, err := c.terminal.processGone(record.ProcessIdentity)
-	return err != nil || !gone
+	return "", "", ""
 }
 
-func (c cli) previewSession(run *runs.Run, request runs.Reservation, selection routeSelection) (any, error) {
+func (c cli) resolveSessionLock(run *runs.Run, request *runs.Reservation, selection routeSelection) error {
+	if request.Session == nil || request.Session.Predecessor == "" || request.Session.FallbackFrom != "" {
+		return nil
+	}
+	plan, err := previewSessionPlan(run, *request, selection)
+	if err != nil || plan.Mode != runs.SessionResumed || plan.Binding.Harness != "codex" {
+		return nil
+	}
+	state, reason, blocker := c.codexSessionLock(run, request.ID, plan.SessionID)
+	if state == "" {
+		return nil
+	}
+	if !request.Session.FallbackFresh {
+		return errors.New(blocker)
+	}
+	session := *request.Session
+	session.LockReason = reason
+	request.Session = &session
+	return nil
+}
+
+func previewSessionPlan(run *runs.Run, request runs.Reservation, selection routeSelection) (*runs.SessionAffinity, error) {
 	candidate := selection.Plan.Candidates[selection.index]
 	config, err := json.Marshal(candidate.Settings)
 	if err != nil {
 		return nil, err
 	}
 	request.Config = config
-	request.Session.AccountBinding = candidate.SessionBinding()
-	plan, err := run.PreviewSession(request)
+	session := *request.Session
+	session.AccountBinding = candidate.SessionBinding()
+	request.Session = &session
+	return run.PreviewSession(request)
+}
+
+func (c cli) previewSession(run *runs.Run, request runs.Reservation, selection routeSelection) (any, error) {
+	plan, err := previewSessionPlan(run, request, selection)
 	if err != nil {
 		return nil, err
-	}
-	if plan.Mode == runs.SessionResumed && c.codexPredecessorRunning(run, plan.Predecessor) {
-		if !request.Session.FallbackFresh {
-			return nil, errors.New(codexPredecessorBlocker)
-		}
-		plan.Mode, plan.InvalidatedReason = runs.SessionFallbackFresh, runs.SessionMissing
-		plan.Reason = "predecessor_codex_process_running"
-		plan.ReuseCount, plan.ExpiresAt = 0, time.Time{}
 	}
 	type preview struct {
 		Predecessor       string                   `json:"predecessor,omitempty"`
@@ -133,8 +188,11 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 				reason = runs.SessionWorktreeChanged
 			case candidate.SessionBinding() != task.Session.Binding.AccountBinding:
 				reason = runs.SessionSettingsChanged
-			case task.Session != nil && task.Session.Mode == runs.SessionResumed && c.codexPredecessorRunning(run, task.Session.Predecessor):
-				reason, blocker = runs.SessionMissing, codexPredecessorBlocker
+			}
+			if reason == "" && task.Session != nil && task.Session.Mode == runs.SessionResumed && task.Session.Binding.Harness == "codex" {
+				if state, _, lockBlocker := c.codexSessionLock(run, task.ID, task.Session.SessionID); state != "" {
+					reason, blocker = runs.SessionMissing, lockBlocker
+				}
 			}
 			if reason == "" {
 				argv, err = candidate.WorkerCommandWithSession(task.Tree, task.Session.SessionID, receiver...)

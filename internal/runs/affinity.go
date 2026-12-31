@@ -97,6 +97,7 @@ type SessionAdmission struct {
 	AccountBinding    string
 	InstructionDigest string
 	FallbackFrom      string
+	LockReason        string
 	Resolution        *SessionResolution
 }
 
@@ -228,6 +229,21 @@ func (task *Task) nativeSessions(match func(string) bool) bool {
 	return false
 }
 
+// CodexSessionHolders finds tasks that recorded this native session in any run.
+func (r *Run) CodexSessionHolders(excludeTaskID, sessionID string) ([]*Task, error) {
+	var holders []*Task
+	err := r.eachRun(func(otherRun *Run) {
+		for _, other := range otherRun.Tasks {
+			if !(otherRun.ID == r.ID && other.ID == excludeTaskID) &&
+				other.ConfiguredHarness() == "codex" &&
+				other.nativeSessions(func(s string) bool { return s == sessionID }) {
+				holders = append(holders, other)
+			}
+		}
+	})
+	return holders, err
+}
+
 func (r *Run) competingSession(task *Task, id string) (bool, error) {
 	conflict := false
 	err := r.eachRun(func(run *Run) {
@@ -283,6 +299,10 @@ func (r *Run) planSession(task *Task, request SessionAdmission, now time.Time) (
 	if err != nil {
 		return nil, nil, err
 	}
+	fallbackReason := "resume_ineligible"
+	if reason == "" && request.LockReason != "" {
+		reason, fallbackReason = SessionMissing, request.LockReason
+	}
 	if reason != "" && (!request.FallbackFresh || reason == SessionReviewIsolation) {
 		return nil, nil, reason
 	}
@@ -295,7 +315,7 @@ func (r *Run) planSession(task *Task, request SessionAdmission, now time.Time) (
 		plan.LineageRoot = sessionRoot(loc)
 	}
 	if reason != "" {
-		plan.Mode, plan.Reason, plan.InvalidatedReason = SessionFallbackFresh, "resume_ineligible", reason
+		plan.Mode, plan.Reason, plan.InvalidatedReason = SessionFallbackFresh, fallbackReason, reason
 		return plan, loc.task, nil
 	}
 	plan.Mode, plan.Reason = SessionResumed, "eligible"

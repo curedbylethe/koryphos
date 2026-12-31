@@ -1496,8 +1496,141 @@ max_attempts = 2
 		t.Fatal(err)
 	}
 	task := saved.Tasks["other"]
-	if task.Route.Settings.Guidance != guidance || !sameJSON(task.Config, stored.Tasks["other"].Config) ||
-		saved.RouteDecisions[0].Profile.Settings.Guidance != guidance {
-		t.Fatal("public output changed the stored guidance")
+	wantStored := fmt.Sprintf("Advisory: use [redacted account path], [redacted account path], [redacted account path] with %s", privateSession)
+	if task.Route.Settings.Guidance != wantStored || !sameJSON(task.Config, stored.Tasks["other"].Config) ||
+		saved.RouteDecisions[0].Profile.Settings.Guidance != wantStored ||
+		strings.Contains(string(task.Config), alias) || strings.Contains(string(task.Config), canonical) {
+		t.Fatalf("stored guidance exposed account path or drifted: %q", task.Route.Settings.Guidance)
+	}
+
+	// Moving a populated sibling run's ledger aside must trigger incomplete-lookup suppression.
+	if err := os.WriteFile(filepath.Join(dir, "task-1.brief"), []byte("brief"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ledger); err != nil {
+		t.Fatal(err)
+	}
+	assertRedacted("[redacted: incomplete session lookup]")
+	// Restore the damaged sibling so we can verify historical account paths stay absent after config removal.
+	writeProfileTestFile(t, ledger, string(original), 0600)
+	if err := os.Remove(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "koryphos", "config.toml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"status", "sibling"}, {"worker", "inspect", "sibling", "other"}} {
+		code, out, stderr := invoke(f.terminal, args...)
+		if code != 0 || stderr != "" || strings.Contains(out, alias) || strings.Contains(out, canonical) ||
+			strings.Contains(out, privateSession) {
+			t.Fatalf("%v after config/symlink removal = (%d, %s, %q)", args, code, out, stderr)
+		}
+	}
+}
+
+func TestSessionDeferredFallbackRejectsCategoryRemapping(t *testing.T) {
+	f := sessionFixtureWithProfile(t, "read-only", `[profiles.engineer]
+sandbox = "read-only"
+effort = "high"
+[profiles.replacement]
+sandbox = "read-only"
+effort = "high"
+[categories]
+implementation = "engineer"
+`)
+	// Report a predecessor started via the legacy category mapping.
+	prevBrief := filepath.Join(filepath.Dir(f.brief), "prev.md")
+	writeProfileTestFile(t, prevBrief, "initial category brief\n", 0600)
+	mustInvoke(t, f.terminal, "worker", "start", "run", "prev", "-brief", prevBrief, "-category", "implementation", "-sandbox", "read-only")
+	payload := codexPayload(t, privateSession, "prev", "done", "initial category brief")
+	if err := receiveTurn([]string{os.Getenv("XDG_STATE_HOME"), "run", "prev", payload}, strings.NewReader("")); err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, f.terminal, "worker", "report", "run", "prev")
+	nextBrief := filepath.Join(filepath.Dir(f.brief), "deferred.md")
+	writeProfileTestFile(t, nextBrief, "distinct deferred brief\n", 0600)
+
+	launches := 0
+	sends := 0
+	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		launches++
+		return transport.Terminal{ID: name, Name: name, Status: "blocked", Kind: "startup/trust"}, nil
+	}
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		sends++
+		return terminal, nil
+	}
+	code, _, stderr := invoke(f.terminal, "worker", "start", "run", "new", "-brief", nextBrief, "-category", "implementation", "-sandbox", "read-only",
+		"-resume-from", "prev", "-fallback-fresh")
+	if code != attentionExit || launches != 1 {
+		t.Fatalf("blocked deferred start = (%d, %q), launches=%d", code, stderr, launches)
+	}
+	// Remap the category while retaining engineer unchanged, then advance HEAD.
+	writeProfileConfig(t, `[profiles.engineer]
+sandbox = "read-only"
+effort = "high"
+[profiles.replacement]
+sandbox = "read-only"
+effort = "high"
+[categories]
+implementation = "replacement"
+`)
+	f.git(t, "commit", "--allow-empty", "-m", "Drift after category remapping")
+	f.terminal.inspect = sample{state: "idle", seq: "11"}.observe
+	code, _, stderr = invoke(f.terminal, "worker", "send", "run", "new", "-brief", nextBrief)
+	if code != 1 || !strings.Contains(stderr, "settings_changed") || launches != 1 || sends != 0 {
+		t.Fatalf("deferred fallback after category remap = (%d, %q), launches=%d, sends=%d", code, stderr, launches, sends)
+	}
+}
+
+func TestSessionAdmissionLockFallbackRejectsMidCheckRouteChange(t *testing.T) {
+	f := fixture(t, 3)
+	writeRouteFixture(t, "on_startup_failure = 'stop'", "")
+	path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "koryphos", "config.toml")
+	baseConfig, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.terminal.start = isolatedTestWorker
+	f.terminal.inspect = sample{state: "done", seq: "10"}.observe
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, nil
+	}
+	f.terminal.process = func(string) transport.ProcessIdentity {
+		return transport.ProcessIdentity{PID: 42, StartTime: "fixture"}
+	}
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return false, nil }
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+	deliverTurn(t, codexPayload(t, privateSession, "first", "completed implementation", "secret prompt"))
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+	writeProfileTestFile(t, f.brief, "distinct lock fallback brief\n", 0600)
+
+	args := []string{"worker", "start", "run", "new", "-brief", f.brief, "-category", "implementation", "-resume-from", "task", "-fallback-fresh"}
+	preview := readRoutePreview(t, f.terminal, append(slices.Clone(args), "-dry-run")...)
+	launches, sends := 0, 0
+	f.terminal.start = func(name, pane, placement, cwd, harness string, argv []string) (transport.Terminal, error) {
+		launches++
+		return isolatedTestWorker(name, pane, placement, cwd, harness, argv)
+	}
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		sends++
+		return terminal, nil
+	}
+	mutated := false
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) {
+		if !mutated {
+			mutated = true
+			updated := strings.Replace(string(baseConfig), "model = 'first-model'", "model = 'first-model'\nguidance = 'Changed during lock check'", 1)
+			if err := os.WriteFile(path, []byte(updated), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false, nil
+	}
+	code, _, stderr := invoke(f.terminal, append(args, "-route-token", preview.Route.Token)...)
+	task := mustTask(t, "new")
+	if code != attentionExit || launches != 0 || sends != 0 || task.State != "failed" ||
+		!strings.Contains(task.Blocker, "settings_changed") || !strings.Contains(stderr, "settings_changed") {
+		t.Fatalf("admission fallback after route change = (%d, %q), launches=%d, sends=%d, task=%+v", code, stderr, launches, sends, task)
 	}
 }

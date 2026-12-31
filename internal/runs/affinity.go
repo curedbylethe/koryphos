@@ -83,12 +83,17 @@ type SessionAffinity struct {
 	Resolution        *SessionResolution  `json:"resolution,omitempty"`
 }
 
-// SessionResolution preserves the explicit overrides used to resolve a resumed worker.
+// SessionResolution preserves the explicit selection, overrides, and route plan
+// fingerprint used to resolve a resumed or fallback worker.
 type SessionResolution struct {
+	ExplicitProfile    bool             `json:"explicit_profile,omitempty"`
+	Profile            string           `json:"profile,omitempty"`
+	Category           string           `json:"category,omitempty"`
 	Phase              string           `json:"phase,omitempty"`
 	RequireRoutedTrust bool             `json:"require_routed_trust,omitempty"`
 	Invocation         profile.Settings `json:"invocation,omitzero"`
 	Worker             profile.Settings `json:"worker,omitzero"`
+	PlanFingerprint    string           `json:"plan_fingerprint,omitempty"`
 }
 
 // SessionAdmission carries launch intent. Reserve computes the binding from the
@@ -317,13 +322,13 @@ func (r *Run) planSession(task *Task, request SessionAdmission, now time.Time) (
 	if loc.task != nil && loc.task.Command == nil {
 		plan.LineageRoot = sessionRoot(loc)
 	}
+	plan.Resolution = request.Resolution
 	if reason != "" {
 		plan.Mode, plan.Reason, plan.InvalidatedReason = SessionFallbackFresh, fallbackReason, reason
 		return plan, loc.task, nil
 	}
 	plan.Mode, plan.Reason = SessionResumed, "eligible"
 	plan.SessionID = loc.task.Attempts[loc.task.Attempt].Response.Session
-	plan.Resolution = request.Resolution
 	plan.ReuseCount = r.sessionReuseCount(history, plan.LineageRoot, plan.SessionID) + 1
 	plan.ExpiresAt = sessionActivity(loc.task).Add(SessionIdleTTL)
 	return plan, loc.task, nil
@@ -636,7 +641,7 @@ func (source *Task) freshFallback(r *Run, task *Task, admission SessionAdmission
 	return &SessionAffinity{
 		Mode: SessionFallbackFresh, Predecessor: r.ID + "/" + source.ID, Reason: "resume_failed",
 		LineageRoot: r.ID + "/" + task.ID, InvalidatedReason: source.Session.InvalidatedReason,
-		Binding: sessionBinding(r.Repo, task, admission.AccountBinding),
+		Binding: sessionBinding(r.Repo, task, admission.AccountBinding), Resolution: source.Session.Resolution,
 	}
 }
 

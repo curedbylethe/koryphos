@@ -327,6 +327,74 @@ func TestRunCreateWithBoundOnlyDefaultProfile(t *testing.T) {
 	if dry.Effort != "medium" || dry.Concurrency != 5 {
 		t.Fatalf("dry run settings = %+v", dry.Settings)
 	}
+
+	// Merged static conflicts on the default profile must still fail run create.
+	writeProfileConfig(t, "[profiles.default]\nsandbox = 'read-only'\n")
+	writeProfileTestFile(t, ".koryphos.toml", "[profiles.default]\nsandbox = 'workspace-write'\n", 0600)
+	if _, err := profile.DefaultConcurrency(f.repo); err == nil || !strings.Contains(err.Error(), "weakens the user sandbox") {
+		t.Fatalf("DefaultConcurrency with weakened sandbox = %v", err)
+	}
+	if code, _, _ := invoke(f.terminal, "run", "create", "bad-sandbox"); code != 1 {
+		t.Fatalf("run create with weakened sandbox = %d, want 1", code)
+	}
+	if _, err := runs.Load("bad-sandbox"); err == nil {
+		t.Fatal("bad-sandbox run was created despite merged conflict")
+	}
+	writeProfileConfig(t, "[profiles.default]\nmaximum_effort = 'medium'\n")
+	writeProfileTestFile(t, ".koryphos.toml", "[profiles.default]\neffort = 'high'\n", 0600)
+	if _, err := profile.DefaultConcurrency(f.repo); err == nil || !strings.Contains(err.Error(), "above maximum_effort") {
+		t.Fatalf("DefaultConcurrency with project effort above user maximum = %v", err)
+	}
+	if code, _, _ := invoke(f.terminal, "run", "create", "bad-effort"); code != 1 {
+		t.Fatalf("run create with project effort above user maximum = %d, want 1", code)
+	}
+	if _, err := runs.Load("bad-effort"); err == nil {
+		t.Fatal("bad-effort run was created despite merged conflict")
+	}
+}
+
+func TestLegacyWorkerWithoutProfileProvenanceChecksNamedBounds(t *testing.T) {
+	f := fixture(t, 3)
+	f.terminal.start = isolatedTestWorker
+	f.terminal.inspect = sample{state: "idle", seq: "10"}.observe
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, nil
+	}
+	writeProfileConfig(t, "[profiles.engineer]\neffort = 'high'\n")
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-profile", "engineer", "-brief", f.brief)
+	// Strip post-v0.1.1 profile provenance so the ledger mirrors a v0.1.1 worker.
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		task.Route = nil
+		entry := task.Attempts[1]
+		entry.Evidence.Producer = runs.AttemptProducer{}
+		task.SaveAttempt(1, entry)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nextBrief := filepath.Join(filepath.Dir(f.brief), "next.md")
+	writeProfileTestFile(t, nextBrief, "follow-up instruction\n", 0600)
+	sends := 0
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		sends++
+		return terminal, nil
+	}
+	// With no bounds configured anywhere, the legacy worker still functions.
+	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+	mustInvoke(t, f.terminal, "worker", "send", "run", "task", "-next", "2", "-brief", nextBrief)
+	if sends != 1 {
+		t.Fatalf("unbounded legacy sends = %d, want 1", sends)
+	}
+	// Tightening bounds on named profile engineer (leaving default unbounded) must block follow-up.
+	writeProfileConfig(t, "[profiles.engineer]\neffort = 'medium'\nmaximum_effort = 'medium'\n")
+	thirdBrief := filepath.Join(filepath.Dir(f.brief), "third.md")
+	writeProfileTestFile(t, thirdBrief, "third instruction\n", 0600)
+	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
+	code, out, stderr := invoke(f.terminal, "worker", "send", "run", "task", "-next", "3", "-brief", thirdBrief)
+	if code != 1 || out != "" || sends != 1 || !strings.Contains(stderr, "legacy worker has no recorded profile name") ||
+		!strings.Contains(stderr, "engineer") {
+		t.Fatalf("bounded legacy send = (%d, %q, %q), sends=%d", code, out, stderr, sends)
+	}
 }
 
 func TestRouteTokenBindsEffortPolicyAndGuidance(t *testing.T) {

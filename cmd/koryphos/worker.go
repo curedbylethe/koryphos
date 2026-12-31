@@ -500,10 +500,19 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		return nil, runs.SessionReviewIsolation
 	}
 	if session.Predecessor != "" {
-		session.Resolution = &runs.SessionResolution{
-			Phase: plan.Phase, RequireRoutedTrust: request.RequireRoutedTrust,
-			Invocation: request.Invocation, Worker: request.Worker,
+		res := &runs.SessionResolution{
+			ExplicitProfile:    request.Profile != nil,
+			Category:           request.Category,
+			Phase:              plan.Phase,
+			RequireRoutedTrust: request.RequireRoutedTrust,
+			Invocation:         request.Invocation,
+			Worker:             request.Worker,
+			PlanFingerprint:    routePlanFingerprint(plan),
 		}
+		if request.Profile != nil {
+			res.Profile = *request.Profile
+		}
+		session.Resolution = res
 	}
 	selection := chooseRoute(plan, next, runID, taskID, worktree)
 	if target := run.Tasks[*reviews]; target != nil {
@@ -624,7 +633,7 @@ func (c cli) startCandidate(runID string, request runs.Reservation, selection ro
 			return nil, errors.New(check.Detail)
 		}
 	}
-	config, err := json.Marshal(settings)
+	config, err := json.Marshal(sanitizeStoredSettings(settings))
 	if err != nil {
 		return nil, err
 	}
@@ -715,15 +724,18 @@ func prepareRecordedBrief(task *runs.Task, brief string) (string, error) {
 }
 
 func validateTaskEffortBounds(task *runs.Task) error {
-	name := task.Attempts[1].Evidence.Producer.Profile
-	if task.Route != nil && task.Route.SelectedProfile != "" {
-		name = task.Route.SelectedProfile
-	}
 	var recorded profile.Settings
 	if len(task.Config) != 0 {
 		if err := json.Unmarshal(task.Config, &recorded); err != nil {
 			return fmt.Errorf("read recorded worker settings: %w", err)
 		}
+	}
+	name := recorded.Profile
+	if producer := task.Attempts[1].Evidence.Producer.Profile; producer != "" {
+		name = producer
+	}
+	if task.Route != nil && task.Route.SelectedProfile != "" {
+		name = task.Route.SelectedProfile
 	}
 	return profile.ValidateCurrentEffortBounds(name, recorded)
 }

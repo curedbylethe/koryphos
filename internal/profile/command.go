@@ -65,6 +65,9 @@ func (s Settings) EffortPolicy() EffortPolicy {
 // ErrEffortBounds identifies a configuration that cannot meet the effort bounds.
 var ErrEffortBounds = errors.New("invalid effort bounds")
 
+// ErrEffortInherited identifies configured effort bounds with an omitted (inherited) effort.
+var ErrEffortInherited = fmt.Errorf("%w: inherited harness effort cannot satisfy configured effort bounds. Set an explicit effort within the permitted range", ErrEffortBounds)
+
 func (s Settings) validateEffortBounds() error {
 	if s.MinimumEffort == "" && s.MaximumEffort == "" {
 		return nil
@@ -95,7 +98,7 @@ func (s Settings) validateEffortBounds() error {
 
 func (s Settings) requireExplicitEffort() error {
 	if (s.MinimumEffort != "" || s.MaximumEffort != "") && s.Effort == "" {
-		return fmt.Errorf("%w: inherited harness effort cannot satisfy configured effort bounds. Set an explicit effort within the permitted range", ErrEffortBounds)
+		return ErrEffortInherited
 	}
 	return nil
 }

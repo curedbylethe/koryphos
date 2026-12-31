@@ -206,6 +206,11 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 			case candidate.SessionBinding() != task.Session.Binding.AccountBinding:
 				reason = runs.SessionSettingsChanged
 			}
+			if reason == "" && task.Session != nil && (task.Session.Mode == runs.SessionResumed || task.Session.Mode == runs.SessionFallbackFresh) {
+				if _, err := resolveSessionRoute(task); err != nil {
+					reason = runs.SessionSettingsChanged
+				}
+			}
 			if reason == "" && task.Session != nil && task.Session.Mode == runs.SessionResumed && task.Session.Binding.Harness == "codex" {
 				if state, _, lockBlocker := c.codexSessionLock(run, task.ID, task.Session.SessionID); state != "" {
 					reason, blocker = runs.SessionMissing, lockBlocker
@@ -398,6 +403,9 @@ func (c cli) dispatchSessionBrief(runID string, task *runs.Task, instruction str
 	if !canFallbackSession(saved) {
 		return saved, dispatchErr
 	}
+	if saved.Session == nil || saved.Session.Resolution == nil || saved.Session.Resolution.PlanFingerprint == "" {
+		return nil, fmt.Errorf("%w: original route fingerprint unavailable for deferred fresh session fallback", runs.SessionSettingsChanged)
+	}
 	plan, err := resolveSessionRoute(saved)
 	if err != nil {
 		return nil, err
@@ -418,7 +426,10 @@ func (c cli) dispatchSessionBrief(runID string, task *runs.Task, instruction str
 	}
 	request := runs.Reservation{
 		ID: saved.ID, Tree: saved.Tree, Brief: instruction, Deps: saved.Deps,
-		Session: &runs.SessionAdmission{InstructionDigest: runs.InstructionDigest(instruction)},
+		Session: &runs.SessionAdmission{
+			InstructionDigest: runs.InstructionDigest(instruction),
+			Resolution:        saved.Session.Resolution,
+		},
 	}
 	return c.finishSessionStart(runID, request, selection, next, pane, saved, dispatchErr, func() (profile.RoutePlan, error) {
 		return resolveSessionRoute(saved)
@@ -470,20 +481,51 @@ func resolveSessionRoute(task *runs.Task) (profile.RoutePlan, error) {
 		return profile.RoutePlan{}, runs.SessionSettingsChanged
 	}
 	name := task.Attempts[1].Evidence.Producer.Profile
-	request := profile.RouteRequest{Profile: &name, Category: settings.Category}
+	if task.Route != nil && task.Route.SelectedProfile != "" {
+		name = task.Route.SelectedProfile
+	}
+	request := profile.RouteRequest{Category: settings.Category}
 	if task.Route != nil {
 		request.Phase = task.Route.Phase
+		if task.Route.Category != "" {
+			request.Category = task.Route.Category
+		}
 	}
 	if resolution := task.Session.Resolution; resolution != nil {
+		request.Category = resolution.Category
 		request.Phase, request.Invocation, request.Worker = resolution.Phase, resolution.Invocation, resolution.Worker
 		request.RequireRoutedTrust = resolution.RequireRoutedTrust
+		if resolution.ExplicitProfile {
+			profileName := resolution.Profile
+			request.Profile = &profileName
+		}
+	} else {
+		request.Profile = &name
 	}
 	plan, err := profile.ResolveRoute(context.Background(), routeProject(task.Tree, binding.Repo), task.Tree, request)
-	if err != nil || len(plan.Candidates) != 1 {
+	if err != nil || len(plan.Candidates) == 0 {
 		return profile.RoutePlan{}, runs.SessionSettingsChanged
 	}
-	candidate := plan.Candidates[0]
-	if candidate.Status != "eligible" || !binding.MatchesSettings(candidate.Settings, candidate.SessionBinding()) {
+	if resolution := task.Session.Resolution; resolution != nil && resolution.PlanFingerprint != "" {
+		if routePlanFingerprint(plan) != resolution.PlanFingerprint {
+			return profile.RoutePlan{}, runs.SessionSettingsChanged
+		}
+	}
+	var candidate profile.Candidate
+	found := false
+	switch {
+	case len(plan.Candidates) == 1:
+		candidate, found = plan.Candidates[0], true
+	case task.Route != nil && task.Route.CandidateIndex >= 0 && task.Route.CandidateIndex < len(plan.Candidates):
+		candidate, found = plan.Candidates[task.Route.CandidateIndex], true
+	default:
+		selection := chooseRoute(plan, routeContinuation{}, "", "", task.Tree)
+		if selection.index >= 0 {
+			candidate, found = plan.Candidates[selection.index], true
+		}
+	}
+	if !found || (name != "" && candidate.Name != name) ||
+		candidate.Status != "eligible" || !binding.MatchesSettings(candidate.Settings, candidate.SessionBinding()) {
 		return profile.RoutePlan{}, runs.SessionSettingsChanged
 	}
 	return plan, nil
@@ -545,6 +587,33 @@ func sessionOutputRedactor(private map[string]bool, lookupErr error) func(string
 		}
 		return "[redacted: incomplete session lookup]"
 	}
+}
+
+func sanitizeStoredGuidance(value string) string {
+	if value == "" {
+		return ""
+	}
+	homes, err := profile.AccountHomes()
+	if err != nil {
+		return "[redacted: incomplete account lookup]"
+	}
+	if len(homes) == 0 {
+		return value
+	}
+	pairs := make([]string, 0, 2*len(homes))
+	for _, path := range homes {
+		pairs = append(pairs, path, "[redacted account path]")
+	}
+	return strings.NewReplacer(pairs...).Replace(value)
+}
+
+func sanitizeStoredSettings(settings profile.Settings) profile.Settings {
+	settings.Guidance = sanitizeStoredGuidance(settings.Guidance)
+	return settings
+}
+
+func sanitizeStoredRouteDecisions(decisions []runs.RouteDecision) []runs.RouteDecision {
+	return publicRouteDecisions(decisions, sanitizeStoredGuidance)
 }
 
 func guidanceRedactor(private map[string]bool, lookupErr error) func(string) string {

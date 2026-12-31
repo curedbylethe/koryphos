@@ -2,6 +2,7 @@
 package profile
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -86,22 +87,22 @@ func ResolveWorker(root string, explicitProfile *string, category string, invoca
 	return route.Candidates[0].Settings, nil
 }
 
-// DefaultConcurrency resolves the run limit without requiring launch settings.
+// DefaultConcurrency resolves the run limit while still rejecting merged
+// default-profile conflicts; only an omitted effort under configured bounds
+// is deferred to worker launch.
 func DefaultConcurrency(root string) (int, error) {
 	user, project, err := readConfigs(root)
 	if err != nil {
 		return 0, err
 	}
-	limit := defaultConcurrency
-	for _, concurrency := range []int{
-		user.Concurrency, user.Profiles[defaultName].Concurrency,
-		project.Concurrency, project.Profiles[defaultName].Concurrency,
-	} {
-		if concurrency != 0 {
-			limit = concurrency
-		}
+	s, err := resolveSettings(defaultName, user, project, Settings{}, Settings{}, nil)
+	if err != nil && !errors.Is(err, ErrEffortInherited) {
+		return 0, err
 	}
-	return limit, nil
+	if _, err := user.accountHome(s.Account); err != nil {
+		return 0, err
+	}
+	return s.Concurrency, nil
 }
 
 // ValidateCurrentEffortBounds checks the worker's launch effort against current user policy.
@@ -110,23 +111,32 @@ func ValidateCurrentEffortBounds(name string, recorded Settings) error {
 	if err != nil {
 		return err
 	}
-	if name == "" {
-		name = defaultName
+	checkProfile := func(profileName string, current Settings) error {
+		if current.MinimumEffort == "" && current.MaximumEffort == "" {
+			return nil
+		}
+		candidate := recorded.withHarnessDefaults()
+		candidate.MinimumEffort, candidate.MaximumEffort = current.MinimumEffort, current.MaximumEffort
+		err := candidate.validateEffortBounds()
+		if err == nil && len(candidate.orderedEfforts()) == 0 {
+			err = fmt.Errorf("harness %q does not support ordered effort bounds", candidate.Harness)
+		}
+		if err != nil {
+			return fmt.Errorf("profile %q: %w: %w", profileName, ErrEffortBounds, err)
+		}
+		return candidate.requireExplicitEffort()
 	}
-	current := user.Profiles[name]
-	if current.MinimumEffort == "" && current.MaximumEffort == "" {
-		return nil
+	if name != "" {
+		return checkProfile(name, user.Profiles[name])
 	}
-	recorded = recorded.withHarnessDefaults()
-	recorded.MinimumEffort, recorded.MaximumEffort = current.MinimumEffort, current.MaximumEffort
-	err = recorded.validateEffortBounds()
-	if err == nil && len(recorded.orderedEfforts()) == 0 {
-		err = fmt.Errorf("harness %q does not support ordered effort bounds", recorded.Harness)
+	// Historical ledgers without recorded profile provenance cannot be checked
+	// against default alone if any named user profile enforces effort bounds.
+	for _, profileName := range profileNames(user) {
+		if err := checkProfile(profileName, user.Profiles[profileName]); err != nil {
+			return fmt.Errorf("legacy worker has no recorded profile name and cannot be verified against %w; retire it and start a replacement worker", err)
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("profile %q: %w: %w", name, ErrEffortBounds, err)
-	}
-	return recorded.requireExplicitEffort()
+	return nil
 }
 
 func resolve(name string, user, project config, invocation, worker Settings) (Settings, error) {

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,8 +41,8 @@ func sessionFixture(t *testing.T, sandbox string) testFixture {
 	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-sandbox", sandbox)
 	deliverTurn(t, codexPayload(t, privateSession, "first", "completed implementation", "secret prompt"))
 	mustInvoke(t, f.terminal, "worker", "report", "run", "task")
-	if checkpoint := mustTask(t, "task").CheckpointRevision; checkpoint != f.revision {
-		t.Fatalf("report checkpoint = %q", checkpoint)
+	if task := mustTask(t, "task"); task.CheckpointRevision != f.revision || task.CheckpointUnverified {
+		t.Fatalf("report checkpoint = %q, unverified=%t", task.CheckpointRevision, task.CheckpointUnverified)
 	}
 	if err := os.WriteFile(f.brief, []byte("new follow-up instruction\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -73,6 +75,21 @@ func TestSessionFlags(t *testing.T) {
 
 func TestSessionResumeNewReceiverAndRedaction(t *testing.T) {
 	f := sessionFixture(t, "read-only")
+	deliverTurn(t, codexPayload(t, privateSession, "first", "completed "+privateSession, "secret prompt"))
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		task.Blocker = "diagnostic " + privateSession
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	results := [][]string{{"result", "run", "task"}, {"worker", "result", "run", "task"}}
+	for _, output := range results {
+		code, out, stderr := invoke(f.terminal, output...)
+		if code != 0 || stderr != "" || !strings.Contains(out, `"session":"`+privateSession+`"`) {
+			t.Fatalf("unclaimed %v = %d, %s, %q", output, code, out, stderr)
+		}
+	}
 	mustInvoke(t, f.terminal, "run", "create", "other")
 	args := []string{"worker", "start", "other", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "run/task"}
 	code, out, stderr := invoke(f.terminal, append(slices.Clone(args), "-dry-run")...)
@@ -90,7 +107,7 @@ func TestSessionResumeNewReceiverAndRedaction(t *testing.T) {
 		return transport.Terminal{ID: "different-terminal", Name: name, Status: "idle"}, nil
 	}
 	mustInvoke(t, f.terminal, args...)
-	for _, output := range [][]string{{"status", "other"}, {"run", "events", "other"}, {"analytics", "other"}, {"worker", "result", "run", "task"}} {
+	for _, output := range append(results, []string{"status", "run"}, []string{"status", "other"}, []string{"run", "events", "other"}, []string{"analytics", "other"}) {
 		code, out, stderr := invoke(f.terminal, output...)
 		if code != 0 || stderr != "" || strings.Contains(out, privateSession) || strings.Contains(out, "session_id") {
 			t.Fatalf("%v = %d, %s, %q", output, code, out, stderr)
@@ -99,6 +116,32 @@ func TestSessionResumeNewReceiverAndRedaction(t *testing.T) {
 	task, err := loadTask("other", "new")
 	if err != nil || task.Session.SessionID != privateSession || task.Session.Predecessor != "run/task" {
 		t.Fatalf("saved affinity = %+v, %v", task, err)
+	}
+}
+
+func TestSessionRunProbeRedactsPrivateDiagnostics(t *testing.T) {
+	for _, probeErr := range []error{transport.ErrProtocol, errors.New("temporary probe failure")} {
+		t.Run(probeErr.Error(), func(t *testing.T) {
+			f := sessionFixture(t, "read-only")
+			mustInvoke(t, f.terminal, "worker", "start", "run", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task")
+			f.terminal.inspectContext = func(context.Context, transport.Terminal, bool) (transport.Terminal, error) {
+				return transport.Terminal{}, fmt.Errorf("probe mentioned %s: %w", privateSession, probeErr)
+			}
+			run, err := runs.Load("run")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cursor := run.EventPage(nil, 1).Cursor
+			_, err = (cli{terminal: f.terminal}).waitRun(context.Background(), "run", &cursor, 3*time.Second)
+			if err == nil || strings.Contains(err.Error(), privateSession) || !strings.Contains(err.Error(), "[redacted session]") {
+				t.Fatalf("raw probe error = %v", err)
+			}
+			code, out, stderr := invoke(f.terminal, "run", "wait", "run", "-since", cursor, "-timeout", "3s")
+			if code != 1 || out != "" || strings.Contains(stderr, privateSession) ||
+				!strings.Contains(stderr, "[redacted session]") || !strings.Contains(stderr, probeErr.Error()) {
+				t.Fatalf("probe diagnostic = %d, %s, %q", code, out, stderr)
+			}
+		})
 	}
 }
 
@@ -161,6 +204,90 @@ func TestSessionUncertainDeliveryNoFallback(t *testing.T) {
 	if code != attentionExit || sends != 1 || launches != 1 || err != nil || record.Dispatch != sending ||
 		task.State != "uncertain" || task.Session.InvalidatedReason != "" {
 		t.Fatalf("uncertain delivery = %d, launches %d, sends %d, %s, %+v", code, launches, sends, task.State, record)
+	}
+	code, _, stderr := invoke(f.terminal, "worker", "start", "run", "sibling", "-brief", f.brief, "-sandbox", "read-only",
+		"-resume-from", "task", "-fallback-fresh")
+	ledger, err := runs.Load("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 1 || !strings.Contains(stderr, "identical") || launches != 1 || sends != 1 || ledger.Tasks["sibling"] != nil ||
+		!slices.Equal(task.Terminal, ledger.Tasks["new"].Terminal) || ledger.Tasks["new"].Attempts[1].Evidence.Timing.DispatchAt.IsZero() {
+		t.Fatalf("sibling fallback = %d, %q, launches %d, sends %d", code, stderr, launches, sends)
+	}
+}
+
+func TestSessionPendingResumeRevalidatesBeforeDelivery(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		routed bool
+		final  bool
+		want   runs.SessionInvalidation
+	}{
+		{"auth.json", false, false, runs.SessionSettingsChanged},
+		{"config.toml", true, true, runs.SessionSettingsChanged},
+		{"context exhausted", false, false, runs.SessionContextExhausted},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := sessionFixture(t, "read-only")
+			home := os.Getenv("CODEX_HOME")
+			var routeFlags, priorFlags []string
+			predecessor := "task"
+			if test.routed {
+				home = writeRouteFixture(t, "", "")
+				priorFlags = []string{"-category", "implementation", "-profile", "first"}
+				predecessor = "routed"
+				mustInvoke(t, f.terminal, append([]string{"worker", "start", "run", predecessor, "-brief", f.brief}, priorFlags...)...)
+				payload := codexPayload(t, privateSession, "routed", "done", "new follow-up instruction")
+				if err := receiveTurn([]string{os.Getenv("XDG_STATE_HOME"), "run", predecessor, payload}, strings.NewReader("")); err != nil {
+					t.Fatal(err)
+				}
+				mustInvoke(t, f.terminal, "worker", "report", "run", predecessor)
+				if err := os.WriteFile(f.brief, []byte("distinct routed follow-up\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				routeFlags = []string{"-profile", "first", "-replaces", predecessor}
+			}
+			f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+				return transport.Terminal{ID: name, Name: name, Status: "blocked", Kind: "startup/trust"}, nil
+			}
+			args := []string{"worker", "start", "run", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", predecessor}
+			if code, _, stderr := invoke(f.terminal, append(args, routeFlags...)...); code != attentionExit {
+				t.Fatalf("startup dialog = %d, %q", code, stderr)
+			}
+			mutate := func() {
+				if test.want == runs.SessionContextExhausted {
+					if _, err := updateTask("run", "new", func(task *runs.Task) error {
+						task.MarkSessionContextExhausted()
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(filepath.Join(home, test.name), []byte("changed = true\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !test.final {
+				mutate()
+			}
+			f.terminal.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+				if test.final {
+					mutate()
+				}
+				return doneTerminal(terminal, true)
+			}
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				t.Fatal("submitted a brief with an invalid session binding")
+				return terminal, nil
+			}
+			code, _, stderr := invoke(f.terminal, "worker", "send", "run", "new", "-brief", f.brief)
+			task := mustTask(t, "new")
+			record, err := recordedTerminal(task)
+			if code != 1 || !strings.Contains(stderr, test.want.Error()) || task.Session.InvalidatedReason != test.want ||
+				err != nil || record.Dispatch != pending || !task.Attempts[1].Evidence.Timing.DispatchAt.IsZero() {
+				t.Fatalf("pending resume = %d, %q, dispatch=%s, invalidation=%s", code, stderr, record.Dispatch, task.Session.InvalidatedReason)
+			}
+		})
 	}
 }
 
@@ -242,8 +369,27 @@ func TestSessionDeferredSendFallsBackAfterDrift(t *testing.T) {
 }
 
 func TestSessionRoutedResumeWithReplacement(t *testing.T) {
+	for _, budget := range []int{0, 2, 3} {
+		t.Run(fmt.Sprintf("budget-%d", budget), func(t *testing.T) {
+			testSessionRoutedResumeWithReplacement(t, budget)
+		})
+	}
+}
+
+func testSessionRoutedResumeWithReplacement(t *testing.T, budget int) {
+	t.Helper()
 	f := fixture(t, 3)
 	writeRouteFixture(t, "on_startup_failure = 'stop'", "")
+	if budget == 3 {
+		path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "koryphos", "config.toml")
+		config, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(strings.Replace(string(config), "max_attempts = 2", "max_attempts = 3", 1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f.terminal.start = isolatedTestWorker
 	f.terminal.inspect = sample{state: "done", seq: "10"}.observe
 	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
@@ -255,12 +401,51 @@ func TestSessionRoutedResumeWithReplacement(t *testing.T) {
 	if err := os.WriteFile(f.brief, []byte("a distinct routed brief\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	mustInvoke(t, f.terminal, "worker", "start", "run", "new", "-brief", f.brief, "-profile", "first",
-		"-replaces", "task", "-resume-from", "run/task")
+	args := []string{"worker", "start", "run", "new", "-brief", f.brief, "-profile", "first", "-replaces", "task", "-resume-from", "run/task"}
+	if budget != 0 {
+		args = append(args, "-fallback-fresh")
+		f.terminal.process = func(string) transport.ProcessIdentity {
+			return transport.ProcessIdentity{PID: 9000, StartTime: "confirmed"}
+		}
+		f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return true, nil }
+	}
+	launches := 0
+	f.terminal.start = func(name, _, _, _, _ string, argv []string) (transport.Terminal, error) {
+		launches++
+		status := "idle"
+		if budget != 0 && slices.Contains(argv, privateSession) {
+			status = "exited"
+		}
+		return transport.Terminal{ID: name, Name: name, Status: status}, nil
+	}
+	code, _, stderr := invoke(f.terminal, args...)
 	task := mustTask(t, "new")
 	if task.Replaces != "run/task" || task.Session.Mode != runs.SessionResumed || task.Route == nil ||
 		task.Route.AttemptsUsed != 2 || task.Route.SelectedProfile != "first" {
 		t.Fatalf("routed replacement = %+v", task)
+	}
+	ledger, err := runs.Load("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	successorID := routeSuccessorID("new", "run/new", 1)
+	successor := ledger.Tasks[successorID]
+	switch budget {
+	case 0:
+		if code != 0 || launches != 1 || successor != nil {
+			t.Fatalf("resume = %d, %q, launches %d", code, stderr, launches)
+		}
+	case 2:
+		if code != 1 || !strings.Contains(stderr, "route attempt budget exhausted") || launches != 1 || successor != nil {
+			t.Fatalf("exhausted fallback = %d, %q, launches %d", code, stderr, launches)
+		}
+	case 3:
+		decision := ledger.RouteDecisions[len(ledger.RouteDecisions)-1]
+		if code != 0 || launches != 2 || successor == nil || successor.Route.AttemptsUsed != 3 ||
+			successor.Replaces != "run/new" || successor.Route.LaunchClaimID != "run/"+successorID ||
+			decision.Action != "launch_claimed" || decision.Successor != successor.Route.LaunchClaimID || decision.Remaining != 0 {
+			t.Fatalf("authorized fallback = %d, %q, launches %d, decision %+v", code, stderr, launches, decision)
+		}
 	}
 }
 
@@ -281,5 +466,85 @@ func TestSessionResumeRejectsReusedTerminal(t *testing.T) {
 	code, _, stderr = invoke(f.terminal, "worker", "start", "run", "reviewer", "-brief", f.brief, "-sandbox", "read-only", "-reviews", "task")
 	if code != attentionExit || !strings.Contains(stderr, "review_isolation") || len(mustTask(t, "reviewer").Terminal) != 0 {
 		t.Fatalf("reused review terminal = %d, %q", code, stderr)
+	}
+}
+
+func TestSessionFreshLaunchAndRecoveryRejectReusedTerminal(t *testing.T) {
+	for _, kind := range []string{"ordinary", "routed", "recovery"} {
+		t.Run(kind, func(t *testing.T) {
+			f := sessionFixture(t, "read-only")
+			mustInvoke(t, f.terminal, "run", "create", "other")
+			owner := mustTask(t, "task")
+			record, err := recordedTerminal(owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.terminal.start = func(_, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+				if kind == "recovery" {
+					return transport.Terminal{}, errors.New("launch interrupted")
+				}
+				return record.Terminal, nil
+			}
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				t.Fatal("submitted a brief to the existing terminal owner")
+				return terminal, nil
+			}
+			args := []string{"worker", "start", "other", "new", "-brief", f.brief, "-sandbox", "read-only"}
+			if kind == "routed" {
+				writeRouteFixture(t, "", "")
+				args = append(args, "-category", "implementation", "-profile", "first")
+			}
+			if code, _, stderr := invoke(f.terminal, args...); code != attentionExit {
+				t.Fatalf("launch = %d, %q", code, stderr)
+			}
+			if kind == "recovery" {
+				f.terminal.findWorker = func(_, _, _ string) (transport.Terminal, error) { return record.Terminal, nil }
+				mustInvoke(t, f.terminal, "resume", "other")
+			}
+			task, err := loadTask("other", "new")
+			if err != nil || task.State != "uncertain" || len(task.Terminal) != 0 || !strings.Contains(task.Blocker, "new terminal") ||
+				!task.Attempts[1].Evidence.Timing.DispatchAt.IsZero() {
+				t.Fatalf("terminal collision = %+v, %v", task, err)
+			}
+			if current := mustTask(t, "task"); !slices.Equal(owner.Terminal, current.Terminal) || owner.UpdatedAt != current.UpdatedAt {
+				t.Fatal("terminal collision changed the existing owner's evidence")
+			}
+		})
+	}
+}
+
+func TestSessionUnverifiedReportCheckpointFailsClosed(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	gitDir, parked := filepath.Join(f.repo, ".git"), filepath.Join(t.TempDir(), "git")
+	if err := os.Rename(gitDir, parked); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := invoke(f.terminal, "worker", "report", "run", "task")
+	if err := os.Rename(parked, gitDir); err != nil {
+		t.Fatal(err)
+	}
+	task := mustTask(t, "task")
+	if code != 0 || task.CheckpointRevision != "" || !task.CheckpointUnverified {
+		t.Fatalf("failed probe checkpoint = %d, %q, %q, unverified=%t", code, stderr, task.CheckpointRevision, task.CheckpointUnverified)
+	}
+	code, _, stderr = invoke(f.terminal, "worker", "start", "run", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task")
+	if code != 1 || !strings.Contains(stderr, string(runs.SessionRevisionChanged)) {
+		t.Fatalf("resume from unverified checkpoint = %d, %q", code, stderr)
+	}
+}
+
+func TestSessionRetireRecordsVerifiedCheckpoint(t *testing.T) {
+	f := fixture(t, 1)
+	f.terminal.start = func(_, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		return transport.Terminal{}, errors.New("launch interrupted")
+	}
+	if code, _, stderr := invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief); code != attentionExit {
+		t.Fatalf("launch = %d, %q", code, stderr)
+	}
+	f.git(t, "commit", "--allow-empty", "-m", "Change during worker attempt")
+	head := f.git(t, "rev-parse", "HEAD")
+	mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "worker stopped", "-confirm-stopped")
+	if task := mustTask(t, "task"); task.State != "retired" || task.CheckpointRevision != head || task.CheckpointUnverified {
+		t.Fatalf("retirement checkpoint = %+v", task)
 	}
 }

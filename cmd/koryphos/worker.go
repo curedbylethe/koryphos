@@ -585,10 +585,8 @@ func (c cli) startCandidate(runID string, request runs.Reservation, selection ro
 		return nil, err
 	}
 	var task *runs.Task
-	if isolatedSessionLaunch(reserved.Tasks[request.ID]) {
-		task, err = c.launchSessionWorker(runID, request.ID, pane, cwd, dir, candidate, receiver)
-	} else if reserved.Tasks[request.ID].Route != nil {
-		task, err = c.launchClaimedWorker(runID, request.ID, pane, cwd, dir, candidate, argv)
+	if claimed := reserved.Tasks[request.ID]; isolatedSessionLaunch(claimed) || claimed.Route != nil {
+		task, err = c.launchSessionWorker(runID, request.ID, pane, cwd, dir, candidate, argv, receiver)
 	} else {
 		var terminal transport.Terminal
 		launchErr := reserved.Tasks[request.ID].VerifyWorkerDirectory(dir)

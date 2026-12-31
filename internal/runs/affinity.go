@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -153,16 +154,16 @@ func readSessionCheckout(tree string) (checkout, error) {
 }
 
 func (task *Task) Checkpoint(head string) {
-	if head != "" {
-		task.CheckpointRevision = head
-	} else if task.CheckpointRevision == "" {
-		task.CheckpointRevision = task.sessionRevision()
-	}
+	task.CheckpointRevision = head
+	task.CheckpointUnverified = head == ""
 }
 
 func (task *Task) sessionRevision() string {
 	if task.CheckpointRevision != "" {
 		return task.CheckpointRevision
+	}
+	if task.CheckpointUnverified {
+		return ""
 	}
 	if task.Reviewed != "" {
 		return task.Reviewed
@@ -253,6 +254,9 @@ func (r *Run) planSession(task *Task, request SessionAdmission, now time.Time) (
 		return nil, nil, err
 	}
 	loc := history[ref]
+	if loc.task != nil && loc.task.IsReview() {
+		return nil, nil, SessionReviewIsolation
+	}
 	reason, err := r.resumeEligibility(task, plan, loc, history, now)
 	if err != nil {
 		return nil, nil, err
@@ -261,7 +265,7 @@ func (r *Run) planSession(task *Task, request SessionAdmission, now time.Time) (
 		return nil, nil, reason
 	}
 	if loc.task != nil && loc.task.Command == nil && request.InstructionDigest != "" {
-		if err := distinctSessionBrief(history, ref, request.InstructionDigest); err != nil {
+		if err := distinctSessionBrief(history, ref, request.InstructionDigest, ""); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -330,6 +334,9 @@ func (r *Run) resumeEligibility(task *Task, plan *SessionAffinity, loc taskLocat
 		return SessionHarnessUnsupported, nil
 	}
 	previous.Head = prior.sessionRevision()
+	if prior.CheckpointUnverified && previous.Head == "" {
+		return SessionRevisionChanged, nil
+	}
 	if reason := compareSessionCheckout(plan.Binding, previous); reason != "" {
 		return reason, nil
 	}
@@ -386,6 +393,9 @@ func (r *Run) CheckSessionDispatch(task *Task, now time.Time) (SessionInvalidati
 	if task.IsReview() {
 		return SessionReviewIsolation, nil
 	}
+	if session.ContextExhausted {
+		return SessionContextExhausted, nil
+	}
 	if !profile.ValidSessionID(session.SessionID) {
 		return SessionMissing, nil
 	}
@@ -432,15 +442,26 @@ func (r *Run) PreviewSession(request Reservation) (*SessionAffinity, error) {
 	return plan, err
 }
 
-func distinctSessionBrief(history map[string]taskLocation, ref, digest string) error {
-	seen := make(map[string]bool)
-	for ref != "" {
+func distinctSessionBrief(history map[string]taskLocation, ref, digest, exclude string) error {
+	anchor := history[ref]
+	if anchor.task == nil {
+		return errors.New("cannot verify session brief lineage")
+	}
+	root := sessionRoot(anchor)
+	var sessionID string
+	if anchor.task.Session != nil {
+		sessionID = anchor.task.Session.SessionID
+	}
+	if response := anchor.task.Attempts[anchor.task.Attempt].Response; sessionID == "" && response != nil {
+		sessionID = response.Session
+	}
+	for _, ref := range slices.Sorted(maps.Keys(history)) {
 		loc := history[ref]
-		if seen[ref] || loc.task == nil {
-			return errors.New("cannot verify session brief lineage")
-		}
-		seen[ref] = true
 		task := loc.task
+		if ref == exclude || task.Command != nil || (sessionRoot(loc) != root &&
+			!task.nativeSessions(func(id string) bool { return id == sessionID })) {
+			continue
+		}
 		for attempt := 1; attempt <= task.Attempt; attempt++ {
 			previous := task.InstructionDigestForAttempt(attempt)
 			if task.Session != nil && task.Session.BriefDigests[attempt] != "" {
@@ -470,10 +491,6 @@ func distinctSessionBrief(history map[string]taskLocation, ref, digest string) e
 				return fmt.Errorf("brief is identical to the brief of %s attempt %d in the session lineage", ref, attempt)
 			}
 		}
-		ref = ""
-		if task.Session != nil && task.Session.Mode == SessionResumed {
-			ref = task.Session.Predecessor
-		}
 	}
 	return nil
 }
@@ -486,7 +503,7 @@ func (r *Run) CheckSessionBrief(task *Task, digest string) error {
 	if err != nil {
 		return err
 	}
-	return distinctSessionBrief(history, task.Session.Predecessor, digest)
+	return distinctSessionBrief(history, r.ID+"/"+task.ID, digest, "")
 }
 
 func reservationIsReview(request Reservation) bool {
@@ -520,6 +537,14 @@ func (r *Run) sessionFallbackSource(request Reservation) (*Task, error) {
 			!(len(source.Terminal) == 0 && (source.State == "failed" || source.State == "uncertain"))) {
 		return nil, errors.New("session fallback requires verified absence of delivery")
 	}
+	history, err := r.sessionHistory()
+	if err != nil {
+		return nil, err
+	}
+	ref := r.ID + "/" + source.ID
+	if err := distinctSessionBrief(history, ref, admission.InstructionDigest, ref); err != nil {
+		return nil, err
+	}
 	for _, existing := range r.Tasks {
 		if existing.Replaces == r.ID+"/"+source.ID && existing.Session != nil &&
 			existing.Session.Mode == SessionFallbackFresh {
@@ -540,16 +565,9 @@ func (source *Task) freshFallback(r *Run, task *Task, admission SessionAdmission
 // CheckReviewSession enforces the review boundary across objective links in both
 // directions. Read historical responses as well as native IDs claimed at launch.
 func (r *Run) CheckReviewSession(task *Task, id string) error {
-	if !task.IsReview() {
-		return nil
-	}
 	history, err := r.reviewHistory()
 	if err != nil {
 		return err
-	}
-	target := r.ID + "/" + task.ID
-	if task.Reviews != "" {
-		target = r.ID + "/" + task.Reviews
 	}
 	links := make(map[string][]string)
 	connect := func(left, right string) {
@@ -563,6 +581,9 @@ func (r *Run) CheckReviewSession(task *Task, id string) error {
 		if loc.task.Objective != "" {
 			connect(ref, "objective:"+loc.task.Objective)
 		}
+		if loc.task.Reviews != "" {
+			connect(ref, loc.run.ID+"/"+loc.task.Reviews)
+		}
 		if replacement, err := NormalizeTaskRef(loc.run.ID, loc.task.Replaces); err == nil {
 			connect(ref, replacement)
 		}
@@ -572,7 +593,8 @@ func (r *Run) CheckReviewSession(task *Task, id string) error {
 			}
 		}
 	}
-	queue := []string{target, r.ID + "/" + task.ID}
+	queue := []string{r.ID + "/" + task.ID}
+	review := task.IsReview()
 	seen := make(map[string]bool)
 	for len(queue) > 0 {
 		ref := queue[len(queue)-1]
@@ -581,7 +603,7 @@ func (r *Run) CheckReviewSession(task *Task, id string) error {
 			continue
 		}
 		seen[ref] = true
-		if loc := history[ref]; loc.task != nil && !loc.task.IsReview() &&
+		if loc := history[ref]; loc.task != nil && loc.task.IsReview() != review &&
 			loc.task.nativeSessions(func(session string) bool { return session == id }) {
 			return SessionReviewIsolation
 		}
@@ -678,21 +700,17 @@ func (r *Run) SessionTerminalClaimed(taskID, terminalID string) (bool, error) {
 	return claimed, err
 }
 
-// PrivateSessionID recognizes an ID recorded as a private continuation claim,
-// including when an older predecessor exposes the same ID in a response.
-func PrivateSessionID(runID, id string) (bool, error) {
-	if id == "" {
-		return false, nil
-	}
+// PrivateSessionIDs includes claims made by continuations in other runs.
+func PrivateSessionIDs(runID string) (map[string]bool, error) {
 	run, err := Load(runID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	private := false
+	private := make(map[string]bool)
 	err = run.eachRun(func(run *Run) {
 		for _, task := range run.Tasks {
-			if task.Session != nil && task.Session.SessionID == id {
-				private = true
+			if task.Session != nil && task.Session.SessionID != "" {
+				private[task.Session.SessionID] = true
 			}
 		}
 	})

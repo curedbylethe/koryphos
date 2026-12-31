@@ -104,7 +104,7 @@ func (c cli) waitRun(parent context.Context, runID string, since *string, timeou
 	collect := func(sample runProbe) error {
 		id := sample.task.ID
 		if errors.Is(sample.err, transport.ErrExecutable) || errors.Is(sample.err, transport.ErrProtocol) {
-			return sample.err
+			return sessionDiagnostic(sample.task, sample.err)
 		}
 		if sample.record.ID != "" {
 			pending = append(pending, sample)
@@ -224,7 +224,7 @@ func (c cli) startRunProbes(ctx context.Context, run *runs.Run, inFlight, probed
 			case !failure.sample.matches(run, task):
 				delete(failures, id)
 			case failure.count >= runProbeFailures:
-				exhausted = fmt.Errorf("observe worker %q after %d attempts: %w", id, failure.count, failure.sample.err)
+				exhausted = fmt.Errorf("observe worker %q after %d attempts: %w", id, failure.count, sessionDiagnostic(task, failure.sample.err))
 				continue
 			}
 		}

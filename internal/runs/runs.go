@@ -55,8 +55,9 @@ type Task struct {
 
 	TreeIdentity worktreeIdentity `json:"tree_identity,omitzero"`
 
-	Session            *SessionAffinity `json:"session,omitempty"`
-	CheckpointRevision string           `json:"checkpoint_revision,omitempty"`
+	Session              *SessionAffinity `json:"session,omitempty"`
+	CheckpointRevision   string           `json:"checkpoint_revision,omitempty"`
+	CheckpointUnverified bool             `json:"checkpoint_unverified,omitempty"`
 
 	Route *RouteRecord `json:"route,omitempty"`
 
@@ -104,9 +105,6 @@ func Reserve(runID string, request Reservation) (*Run, error) {
 		}
 	}()
 	return UpdateWithStateLock(runID, func(r *Run) error {
-		if request.Session != nil && (request.Session.Predecessor != "" || request.Session.FallbackFrom != "") && reservationIsReview(request) {
-			return SessionReviewIsolation
-		}
 		claimRoute := func() error {
 			var err error
 			release, err = r.checkRouteAdmission(request)
@@ -136,20 +134,36 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation, cl
 	if len(config) > 0 && !json.Valid(config) {
 		return fmt.Errorf("invalid JSON configuration for task %q", id)
 	}
-	var replaces, inheritedObjective string
-	var handoff *Handoff
+	replaces, inheritedObjective, handoff, err := r.readHandoff(request.Replaces, request.Reviews)
+	if err != nil {
+		return err
+	}
+	if replaces != "" && request.Session != nil && request.Session.Predecessor != "" {
+		predecessor, err := NormalizeTaskRef(r.ID, request.Session.Predecessor)
+		if err != nil || predecessor != replaces {
+			return errors.New("-replaces and -resume-from must refer to the same task")
+		}
+	}
+	if request.Session != nil && (request.Session.Predecessor != "" || request.Session.FallbackFrom != "") && reservationIsReview(request) {
+		return SessionReviewIsolation
+	}
 	var fallbackSource *Task
-	var err error
 	if request.Session != nil && request.Session.FallbackFrom != "" {
 		fallbackSource, err = r.sessionFallbackSource(request)
 		if err != nil {
 			return err
 		}
 		replaces, inheritedObjective = r.ID+"/"+fallbackSource.ID, fallbackSource.Objective
-	} else if request.Session == nil || request.Session.Predecessor == "" {
-		replaces, inheritedObjective, handoff, err = r.readHandoff(request.Replaces, request.Reviews)
-		if err != nil {
-			return err
+		if fallbackSource.Route != nil {
+			route := *fallbackSource.Route
+			route.SelectionSource = "session_fallback"
+			request.Replaces = replaces
+			request.Route = &RouteAdmission{Record: route, Previous: fallbackSource}
+			release, err := r.checkRouteAdmission(request)
+			if err != nil {
+				return err
+			}
+			defer release()
 		}
 	}
 	objective, err := r.taskObjective(id, request.Reviews, replaces, inheritedObjective)
@@ -231,26 +245,7 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation, cl
 				return err
 			}
 		}
-		if request.Replaces != "" && admission.Predecessor != "" && fallbackSource == nil {
-			replacement, err := NormalizeTaskRef(r.ID, request.Replaces)
-			if err != nil || replacement != task.Session.Predecessor {
-				return errors.New("-replaces and -resume-from must refer to the same task")
-			}
-			if task.Session.Mode == SessionResumed {
-				task.Replaces, task.Objective, task.Handoff, err = r.readHandoff(replacement, request.Reviews)
-				if err != nil {
-					return err
-				}
-			} else if predecessor != nil && predecessor.Command == nil && !predecessor.holdsWorktree() {
-				task.Replaces, task.Objective = replacement, predecessor.Objective
-				task.Handoff, err = snapshotHandoff(task.Tree, r.Repo)
-				if err != nil {
-					return err
-				}
-			} else if request.Route != nil {
-				return errors.New("routed replacement requires a quiescent predecessor")
-			}
-		} else if predecessor != nil && predecessor.Command == nil {
+		if task.Replaces == "" && predecessor != nil && predecessor.Command == nil {
 			task.Objective = predecessor.Objective
 		}
 		if task.Session.Mode == SessionFallbackFresh {
@@ -271,12 +266,7 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation, cl
 		Timing:           AttemptTiming{ReservedAt: now},
 		ReservedRevision: actual.head,
 	}})
-	if fallbackSource != nil && fallbackSource.Route != nil {
-		route := *fallbackSource.Route
-		route.Predecessor, route.LaunchClaimID = task.Replaces, r.ID+"/"+task.ID
-		route.ReservedBriefDigest = BriefContentDigest([]byte(brief))
-		task.Route = &route
-	} else if request.Route != nil {
+	if request.Route != nil {
 		if err := r.claimRoute(task, request.Route); err != nil {
 			return err
 		}
@@ -358,7 +348,6 @@ func (r *Run) Retire(id, reason string) error {
 	default:
 		return fmt.Errorf("cannot retire task %q in state %s", id, task.State)
 	}
-	task.Checkpoint("")
 	task.State, task.Blocker = "retired", reason
 	task.UpdatedAt = time.Now().UTC()
 	return nil

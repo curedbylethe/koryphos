@@ -166,15 +166,22 @@ func (c cli) observe(record terminalRecord) (transport.Terminal, error) {
 
 func (c cli) recordLaunch(runID, taskID string, terminal transport.Terminal, launchErr error) (*runs.Task, error) {
 	record := terminalRecord{Terminal: terminal, Dispatch: pending, Turn: notStarted}
-	if terminal.ID != "" && c.terminal.process != nil {
-		record.ProcessIdentity = c.terminal.process(terminal.ID)
-	}
-	return updateTask(runID, taskID, func(task *runs.Task) error {
+	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
+		task := run.Tasks[taskID]
+		if task == nil {
+			return fmt.Errorf("unknown task %q in run %q", taskID, runID)
+		}
 		if task.State == "retired" {
 			return errors.New("worker retired during launch")
 		}
 		if len(task.Terminal) != 0 {
 			return errors.New("worker already has a recorded terminal")
+		}
+		if !claimWorkerTerminal(run, task, terminal.ID) {
+			return nil
+		}
+		if terminal.ID != "" && c.terminal.process != nil {
+			record.ProcessIdentity = c.terminal.process(terminal.ID)
 		}
 		if task.State == "reserved" || task.State == "uncertain" {
 			cause := ""
@@ -195,6 +202,10 @@ func (c cli) recordLaunch(runID, taskID string, terminal transport.Terminal, lau
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return run.Tasks[taskID], nil
 }
 
 func (c cli) dispatch(runID string, task *runs.Task, brief string) (*runs.Task, error) {
@@ -245,7 +256,7 @@ func (c cli) submit(runID string, task *runs.Task, record terminalRecord, ready 
 		}
 		if pendingResume(current, prior) {
 			var err error
-			invalidated, err = run.CheckSessionDispatch(current, time.Now().UTC())
+			invalidated, err = checkSessionDispatch(run, current)
 			if err != nil {
 				return err
 			}
@@ -860,15 +871,8 @@ func (c cli) recoverLaunch(runID string, previous *runs.Task) error {
 		recoveryErr = errors.New("terminal lookup is unavailable")
 	default:
 		record.Terminal, recoveryErr = c.terminal.findWorker(name, previous.Tree, harness)
-		if recoveryErr == nil && c.terminal.process != nil {
-			record.ProcessIdentity = c.terminal.process(record.ID)
-		}
 	}
-	update := runs.Update
-	if isolatedSessionLaunch(previous) {
-		update = runs.UpdateWithStateLock
-	}
-	_, err := update(runID, func(run *runs.Run) error {
+	_, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
 		task := run.Tasks[previous.ID]
 		if task == nil || !sameSnapshot(task, previous) || task.Tree != previous.Tree || !sameJSON(task.Config, previous.Config) {
 			return errObservationConflict
@@ -879,15 +883,11 @@ func (c cli) recoverLaunch(runID string, previous *runs.Task) error {
 			task.Blocker = "launch has no verifiable terminal identity for " + name + ": " + cause + ". Locate the worker or use a separate worktree for a replacement"
 			return nil
 		}
-		if isolatedSessionLaunch(task) {
-			claimed, err := run.SessionTerminalClaimed(task.ID, record.ID)
-			if err != nil {
-				return err
-			}
-			if claimed {
-				task.State, task.Blocker = "uncertain", "recovered terminal is already bound to another task"
-				return nil
-			}
+		if !claimWorkerTerminal(run, task, record.ID) {
+			return nil
+		}
+		if c.terminal.process != nil {
+			record.ProcessIdentity = c.terminal.process(record.ID)
 		}
 		c.verifyPendingSessionExit(task, &record)
 		return saveTerminalObservation(task, record, nil, "")

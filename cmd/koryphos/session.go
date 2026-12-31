@@ -76,55 +76,72 @@ func previewSession(run *runs.Run, request runs.Reservation, selection routeSele
 
 // launchSessionWorker holds the launch claim through startup. Do not retain
 // transport errors containing arguments from a native launch.
-func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, candidate profile.Candidate, receiver []string) (*runs.Task, error) {
+func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, candidate profile.Candidate, argv, receiver []string) (*runs.Task, error) {
 	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
 		task := run.Tasks[taskID]
 		if task == nil || task.State != "reserved" || len(task.Terminal) != 0 ||
-			task.Session == nil || !isolatedSessionLaunch(task) ||
+			(task.Route == nil && !isolatedSessionLaunch(task)) ||
 			(task.Route != nil && task.Route.LaunchClaimID != runID+"/"+taskID) {
-			return errors.New("session launch claim changed")
+			return errors.New("worker launch claim changed. Use resume to reconcile the worker")
 		}
-		reason, err := run.CheckSessionDispatch(task, time.Now().UTC())
-		if err != nil {
-			return err
-		}
-		switch {
-		case reason != "":
-		case task.VerifyWorkerDirectory(dir) != nil:
-			reason = runs.SessionWorktreeChanged
-		case candidate.SessionBinding() != task.Session.Binding.AccountBinding:
-			reason = runs.SessionSettingsChanged
-		}
-		var argv []string
-		if reason == "" {
-			argv, err = candidate.WorkerCommandWithSession(task.Tree, task.Session.SessionID, receiver...)
+		isolated := isolatedSessionLaunch(task)
+		if isolated {
+			reason, err := run.CheckSessionDispatch(task, time.Now().UTC())
 			if err != nil {
+				return err
+			}
+			switch {
+			case reason != "":
+			case task.VerifyWorkerDirectory(dir) != nil:
+				reason = runs.SessionWorktreeChanged
+			case candidate.SessionBinding() != task.Session.Binding.AccountBinding:
 				reason = runs.SessionSettingsChanged
 			}
-		}
-		if reason != "" {
-			if task.Session.Mode == runs.SessionResumed {
-				task.InvalidateSession(reason)
+			if reason == "" {
+				argv, err = candidate.WorkerCommandWithSession(task.Tree, task.Session.SessionID, receiver...)
+				if err != nil {
+					reason = runs.SessionSettingsChanged
+				}
 			}
-			task.State, task.Blocker = "failed", reason.Error()
+			if reason != "" {
+				if task.Session.Mode == runs.SessionResumed {
+					task.InvalidateSession(reason)
+				}
+				task.State, task.Blocker = "failed", reason.Error()
+				return nil
+			}
+		} else if err := task.VerifyWorkerDirectory(dir); err != nil {
+			task.State, task.Blocker = "failed", "worktree verification failed before launch"
+			run.AddRouteOutcome(task, runs.RouteEvidence{Outcome: runs.VerificationFailure, Confirmed: true}, "stop", "worktree_changed")
+			return nil
+		} else if err := candidate.VerifyBinding(); err != nil {
+			task.State, task.Blocker = "failed", "account binding changed before launch"
+			run.AddRouteOutcome(task, runs.RouteEvidence{Outcome: runs.AuthPermissionRequired, Confirmed: true}, "stop", "account_binding_changed")
 			return nil
 		}
 		settings := candidate.Settings
 		terminal, launchErr := c.terminal.start(workerName(runID, taskID), pane, settings.Placement, cwd, settings.Harness, argv)
-		claimed, claimErr := run.SessionTerminalClaimed(taskID, terminal.ID)
-		if claimed || claimErr != nil {
-			task.State, task.Blocker = "uncertain", "could not verify a new terminal for the worker"
-			if claimed && task.IsReview() {
-				task.Blocker = runs.SessionReviewIsolation.Error()
-			}
+		if !claimWorkerTerminal(run, task, terminal.ID) {
 			return nil
 		}
-		terminal.Kind = redactSessionText(terminal.Kind, task.Session.SessionID)
+		if task.Session != nil {
+			terminal.Kind = redactSessionText(terminal.Kind, task.Session.SessionID)
+		}
 		record := terminalRecord{Terminal: terminal, Dispatch: pending, Turn: notStarted}
 		if terminal.ID != "" && c.terminal.process != nil {
 			record.ProcessIdentity = c.terminal.process(terminal.ID)
 		}
 		switch {
+		case !isolated:
+			switch {
+			case terminal.ID != "" && terminal.Status == "exited" && !c.routeWorkerStopped(record):
+				record.Status = "unknown"
+				task.State, task.Blocker = "uncertain", routeProcessExitUnverified+". Run resume to reconcile the worker"
+			case launchErr != nil || terminal.ID == "":
+				task.State, task.Blocker = "uncertain", "launch could not be verified. Run resume to reconcile the worker"
+			default:
+				applyObservation(task, &record, nil)
+			}
 		case record.Status == "exited" && c.routeWorkerStopped(record):
 			record.ExitVerified = true
 			applyObservation(task, &record, nil)
@@ -151,6 +168,18 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 		return nil, err
 	}
 	return run.Tasks[taskID], nil
+}
+
+func claimWorkerTerminal(run *runs.Run, task *runs.Task, id string) bool {
+	claimed, err := run.SessionTerminalClaimed(task.ID, id)
+	if !claimed && err == nil {
+		return true
+	}
+	task.State, task.Blocker = "uncertain", "could not verify a new terminal for the worker"
+	if claimed && task.IsReview() {
+		task.Blocker = runs.SessionReviewIsolation.Error()
+	}
+	return false
 }
 
 func (c cli) fallbackSession(runID string, request runs.Reservation, selection routeSelection, next routeContinuation, pane string, task *runs.Task) (*runs.Task, error) {
@@ -292,6 +321,28 @@ func pendingResume(task *runs.Task, record terminalRecord) bool {
 		task.Session.Mode == runs.SessionResumed
 }
 
+func checkSessionDispatch(run *runs.Run, task *runs.Task) (runs.SessionInvalidation, error) {
+	reason, err := run.CheckSessionDispatch(task, time.Now().UTC())
+	if reason != "" || err != nil || task.Session.Binding.Harness != "codex" {
+		return reason, err
+	}
+	var settings profile.Settings
+	if err := json.Unmarshal(task.Config, &settings); err != nil || settings.Account != task.Session.Binding.Account {
+		return runs.SessionSettingsChanged, nil
+	}
+	name := task.Attempts[1].Evidence.Producer.Profile
+	phase := ""
+	if task.Route != nil {
+		phase = task.Route.Phase
+	}
+	plan, err := profile.ResolveRoute(context.Background(), routeProject(task.Tree, run.Repo), task.Tree,
+		profile.RouteRequest{Profile: &name, Phase: phase, Category: settings.Category, Worker: settings})
+	if err != nil || len(plan.Candidates) != 1 || plan.Candidates[0].SessionBinding() != task.Session.Binding.AccountBinding {
+		return runs.SessionSettingsChanged, nil
+	}
+	return "", nil
+}
+
 func checkPendingResume(runID string, task *runs.Task) (*runs.Task, error) {
 	var reason runs.SessionInvalidation
 	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
@@ -300,7 +351,7 @@ func checkPendingResume(runID string, task *runs.Task) (*runs.Task, error) {
 			return errObservationConflict
 		}
 		var err error
-		reason, err = run.CheckSessionDispatch(current, time.Now().UTC())
+		reason, err = checkSessionDispatch(run, current)
 		if err != nil {
 			return err
 		}
@@ -324,60 +375,120 @@ type workerInspection struct {
 	Screen string     `json:"screen"`
 }
 
-func redactSessionOutput(value any) any {
+func privateSessionRedactor(ids map[string]bool) *strings.Replacer {
+	ordered := slices.Sorted(maps.Keys(ids))
+	slices.SortStableFunc(ordered, func(a, b string) int { return len(b) - len(a) })
+	var pairs []string
+	for _, id := range ordered {
+		pairs = append(pairs, id, "[redacted session]")
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+func redactSessionOutput(value any, private map[string]bool, lookupErr error) any {
+	redact := privateSessionRedactor(private).Replace
 	switch v := value.(type) {
 	case *runs.Task:
-		return publicSessionTask(v)
+		return publicSessionTask(v, redact)
 	case *runs.Run:
-		return publicSessionRun(v)
+		return publicSessionRun(v, redact)
 	case struct {
 		*runs.Run
 		Objectives      *[]runs.ObjectiveStatus `json:"objectives,omitempty"`
 		ObjectivesError string                  `json:"objectives_error,omitempty"`
 	}:
-		v.Run = publicSessionRun(v.Run)
+		v.Run = publicSessionRun(v.Run, redact)
+		v.ObjectivesError = redact(v.ObjectivesError)
+		if v.Objectives != nil {
+			objectives := slices.Clone(*v.Objectives)
+			for i := range objectives {
+				objectives[i].CurrentError = redact(objectives[i].CurrentError)
+			}
+			v.Objectives = &objectives
+		}
 		return v
 	case workerInspection:
-		if v.Task.Session != nil {
-			v.Screen = redactSessionText(v.Screen, v.Task.Session.SessionID)
-		}
-		v.Task = publicSessionTask(v.Task)
+		v.Screen = redact(v.Screen)
+		v.Task = publicSessionTask(v.Task, redact)
 		return v
 	case workerResponse:
-		// A continuation claim may bind the ID of an older response.
-		if private, err := runs.PrivateSessionID(v.Run, v.Session); private || err != nil {
+		if private[v.Session] || lookupErr != nil {
 			v.Text = redactSessionText(v.Text, v.Session)
 			v.Session = ""
 		}
+		v.Text = redact(v.Text)
+		return v
+	case resultEvidence:
+		if v.Response != nil && (private[v.Response.Session] || lookupErr != nil) {
+			response := *v.Response
+			if lookupErr != nil && !private[response.Session] {
+				redactPrivate, id := redact, response.Session
+				redact = func(text string) string { return redactSessionText(redactPrivate(text), id) }
+			}
+			response.Session = ""
+			v.Response = &response
+		}
+		if v.ReportedClaims != nil {
+			claims := *v.ReportedClaims
+			claims.Text = redact(claims.Text)
+			v.ReportedClaims = &claims
+		}
+		v.Blockers.Message = redact(v.Blockers.Message)
+		v.Blockers.StaleReason = redact(v.Blockers.StaleReason)
 		return v
 	default:
 		return value
 	}
 }
 
-func publicSessionRun(run *runs.Run) *runs.Run {
+func sessionOutputRun(args []string) string {
+	if len(args) < 2 {
+		return ""
+	}
+	switch args[0] {
+	case "status", "resume", "result", "analytics":
+		return args[1]
+	case "worker", "run", "command":
+		if len(args) >= 3 {
+			return args[2]
+		}
+	}
+	return ""
+}
+
+func publicSessionRun(run *runs.Run, redact func(string) string) *runs.Run {
 	if run == nil {
 		return nil
 	}
 	public := *run
 	public.Tasks = make(map[string]*runs.Task, len(run.Tasks))
 	for id, task := range run.Tasks {
-		public.Tasks[id] = publicSessionTask(task)
+		public.Tasks[id] = publicSessionTask(task, redact)
 	}
 	return &public
 }
 
-func publicSessionTask(task *runs.Task) *runs.Task {
+func publicSessionTask(task *runs.Task, redact func(string) string) *runs.Task {
 	if task == nil {
 		return nil
 	}
 	public := *task
 	if task.Session != nil {
 		session := *task.Session
-		public.Blocker = redactSessionText(public.Blocker, session.SessionID)
-		public.Report = redactSessionText(public.Report, session.SessionID)
+		redactPrivate := redact
+		redact = func(text string) string { return redactPrivate(redactSessionText(text, task.Session.SessionID)) }
 		session.SessionID = ""
 		public.Session = &session
+	}
+	public.Blocker = redact(public.Blocker)
+	public.Report = redact(public.Report)
+	public.StaleReason = redact(public.StaleReason)
+	if record, err := recordedTerminal(task); err == nil {
+		kind, reply := redact(record.Kind), redact(record.Reply)
+		if kind != record.Kind || reply != record.Reply {
+			record.Kind, record.Reply = kind, reply
+			_ = storeTerminal(&public, record)
+		}
 	}
 	public.Attempts = maps.Clone(task.Attempts)
 	for number, entry := range public.Attempts {
@@ -387,6 +498,8 @@ func publicSessionTask(task *runs.Task) *runs.Task {
 			entry.Response = &response
 		}
 		entry.PriorTurns = slices.Clone(entry.PriorTurns)
+		entry.Evidence.Blockers.Message = redact(entry.Evidence.Blockers.Message)
+		entry.Evidence.Blockers.StaleReason = redact(entry.Evidence.Blockers.StaleReason)
 		for index := range entry.PriorTurns {
 			entry.PriorTurns[index].Session = ""
 		}

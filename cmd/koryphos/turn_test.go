@@ -779,3 +779,52 @@ func TestTurnReviewIsolationAcrossObjectiveFamily(t *testing.T) {
 		t.Fatalf("independent receipt = %v", err)
 	}
 }
+
+func TestTurnReviewIsolationWithDelayedAndConcurrentReceipts(t *testing.T) {
+	for _, concurrent := range []bool{false, true} {
+		name := "review first"
+		if concurrent {
+			name = "concurrent"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := sessionFixture(t, "read-only")
+			mustInvoke(t, f.terminal, "run", "create", "linked")
+			mustInvoke(t, f.terminal, "worker", "start", "linked", "implementation", "-brief", f.brief,
+				"-sandbox", "read-only", "-replaces", "run/task")
+			mustInvoke(t, f.terminal, "worker", "start", "run", "reviewer", "-brief", f.brief,
+				"-sandbox", "read-only", "-reviews", "task")
+			stateHome := os.Getenv("XDG_STATE_HOME")
+			payload := codexPayload(t, "shared-receipt-session", "first", "completed", "new follow-up instruction")
+			review := []string{stateHome, "run", "reviewer", payload}
+			implementation := []string{stateHome, "linked", "implementation", payload}
+			var accepted, rejected error
+			if concurrent {
+				start := make(chan struct{})
+				results := make(chan error, 2)
+				for _, args := range [][]string{review, implementation} {
+					go func() {
+						<-start
+						results <- receiveTurn(args, strings.NewReader(""))
+					}()
+				}
+				close(start)
+				accepted, rejected = <-results, <-results
+				if rejected == nil {
+					accepted, rejected = rejected, accepted
+				}
+			} else {
+				accepted = receiveTurn(review, strings.NewReader(""))
+				rejected = receiveTurn(implementation, strings.NewReader(""))
+			}
+			impl, err := loadTask("linked", "implementation")
+			if err != nil {
+				t.Fatal(err)
+			}
+			reviewStored := mustTask(t, "reviewer").Attempts[1].Response != nil
+			implStored := impl.Attempts[1].Response != nil
+			if accepted != nil || !errors.Is(rejected, runs.SessionReviewIsolation) || reviewStored == implStored || (!concurrent && !reviewStored) {
+				t.Fatalf("review stored=%t, implementation stored=%t; receipts: %v, %v", reviewStored, implStored, accepted, rejected)
+			}
+		})
+	}
+}

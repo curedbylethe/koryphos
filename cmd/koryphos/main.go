@@ -216,11 +216,16 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 	if errors.As(err, &result) {
 		value, code = result.value, result.code
 	}
+	var private map[string]bool
+	var lookupErr error
+	if runID := sessionOutputRun(args); positional(runID) {
+		private, lookupErr = runs.PrivateSessionIDs(runID)
+	}
 	if err == nil || result.value != nil {
-		err = errors.Join(err, json.NewEncoder(stdout).Encode(redactSessionOutput(value)))
+		err = errors.Join(err, json.NewEncoder(stdout).Encode(redactSessionOutput(value, private, lookupErr)))
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		fmt.Fprintln(stderr, privateSessionRedactor(private).Replace(err.Error()))
 		return code
 	}
 	return 0

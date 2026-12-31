@@ -58,6 +58,7 @@ func TestSessionAffinityInvalidations(t *testing.T) {
 		{"inode", SessionWorktreeChanged, func(old *Task, _ *Reservation) { old.Session.Binding.Identity.Inode++ }},
 		{"branch", SessionBranchChanged, func(old *Task, _ *Reservation) { old.Session.Binding.Branch += "-changed" }},
 		{"revision", SessionRevisionChanged, func(old *Task, _ *Reservation) { old.CheckpointRevision = "other" }},
+		{"unverified checkpoint", SessionRevisionChanged, func(old *Task, _ *Reservation) { old.Checkpoint("") }},
 		{"settings", SessionSettingsChanged, func(old *Task, _ *Reservation) { old.Session.Binding.Model = "other" }},
 		{"role", SessionRoleMismatch, func(old *Task, _ *Reservation) { old.Session.Binding.Role = "review" }},
 		{"review", SessionReviewIsolation, func(_ *Task, request *Reservation) { request.Config = affinityConfig("claude", "review") }},
@@ -194,6 +195,73 @@ func TestSessionResumeCrossRunClaim(t *testing.T) {
 	if !errors.Is(a, SessionMissing) || b != nil {
 		t.Fatalf("concurrent claims = %v, %v", a, b)
 	}
+}
+
+func TestSessionBranchingBriefLineage(t *testing.T) {
+	run, tree, request := makeAffinitySource(t)
+	other, err := Create("other", tree, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Session.Predecessor = run.ID + "/source"
+	if _, err := Reserve(other.ID, request); err != nil {
+		t.Fatal(err)
+	}
+	setAffinityResponse(t, other.ID, request.ID)
+	request.ID = "sibling"
+	if _, err := Reserve(run.ID, request); err == nil || !strings.Contains(err.Error(), "other/next") {
+		t.Fatalf("sibling admission = %v", err)
+	}
+	digest := InstructionDigest(request.Brief)
+	request.Brief = "A distinct sibling brief"
+	if _, err := Reserve(run.ID, request); err != nil {
+		t.Fatal(err)
+	}
+	updateRun(t, run.ID, func(r *Run) error {
+		if err := r.CheckSessionBrief(r.Tasks[request.ID], digest); err == nil || !strings.Contains(err.Error(), "other/next") {
+			t.Fatalf("sibling follow-up = %v", err)
+		}
+		return ErrUnchanged
+	})
+}
+
+func TestSessionReplacementFallbackKeepsHandoffChecks(t *testing.T) {
+	t.Run("reviewer retention", func(t *testing.T) {
+		run, tree, request := makeAffinitySource(t)
+		review := Reservation{ID: "reviewer", Tree: tree, Brief: "Review the changes", Reviews: "source",
+			Config: affinityConfig("claude", ""), Session: &SessionAdmission{}}
+		if _, err := Reserve(run.ID, review); err != nil {
+			t.Fatal(err)
+		}
+		setAffinityResponse(t, run.ID, review.ID)
+		request.Replaces = review.ID
+		request.Session.Predecessor, request.Session.FallbackFresh = run.ID+"/"+review.ID, true
+		if _, err := Reserve(run.ID, request); err == nil || !strings.Contains(err.Error(), "-reviews") {
+			t.Fatalf("reviewer replacement = %v", err)
+		}
+	})
+	t.Run("active predecessor on a different worktree", func(t *testing.T) {
+		run, tree, request := makeAffinitySource(t)
+		other := filepath.Join(t.TempDir(), "other")
+		testGit(t, tree, "worktree", "add", "-b", "other", other)
+		updateRun(t, run.ID, func(r *Run) error {
+			r.Tasks["source"].State = "active"
+			return nil
+		})
+		request.Tree, request.Replaces, request.Session.FallbackFresh = other, "source", true
+		if _, err := Reserve(run.ID, request); err == nil || !strings.Contains(err.Error(), "holds its worktree") {
+			t.Fatalf("active replacement = %v", err)
+		}
+		setAffinityResponse(t, run.ID, "source")
+		saved, err := Reserve(run.ID, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := saved.Tasks[request.ID]
+		if task.Replaces != run.ID+"/source" || task.Session.Mode != SessionFallbackFresh || task.Handoff == nil {
+			t.Fatalf("replacement fallback lost handoff: %+v", task)
+		}
+	})
 }
 
 func TestSessionIsolationPreservesReviewBudget(t *testing.T) {

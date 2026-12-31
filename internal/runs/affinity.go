@@ -1,0 +1,700 @@
+package runs
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/curedbylethe/koryphos/internal/profile"
+)
+
+const (
+	SessionMaxContinuations = 2
+	SessionIdleTTL          = 30 * time.Minute
+)
+
+type SessionInvalidation string
+
+const (
+	SessionWorktreeChanged    SessionInvalidation = "worktree_changed"
+	SessionBranchChanged      SessionInvalidation = "branch_changed"
+	SessionRevisionChanged    SessionInvalidation = "revision_changed"
+	SessionSettingsChanged    SessionInvalidation = "settings_changed"
+	SessionRoleMismatch       SessionInvalidation = "role_mismatch"
+	SessionReviewIsolation    SessionInvalidation = "review_isolation"
+	SessionMissing            SessionInvalidation = "session_missing"
+	SessionHarnessUnsupported SessionInvalidation = "harness_unsupported"
+	SessionReuseLimitExceeded SessionInvalidation = "reuse_limit_exceeded"
+	SessionExpired            SessionInvalidation = "session_expired"
+	SessionContextExhausted   SessionInvalidation = "context_exhausted"
+)
+
+func (reason SessionInvalidation) Error() string { return string(reason) }
+
+const (
+	SessionFresh         = "fresh"
+	SessionResumed       = "resumed"
+	SessionFallbackFresh = "fallback_fresh"
+)
+
+type SessionBinding struct {
+	Repo           string           `json:"repo"`
+	Tree           string           `json:"tree"`
+	Identity       worktreeIdentity `json:"tree_identity"`
+	Branch         string           `json:"branch"`
+	Head           string           `json:"expected_head"`
+	Harness        string           `json:"harness"`
+	Account        string           `json:"account,omitempty"`
+	AccountBinding string           `json:"account_binding,omitempty"`
+	Model          string           `json:"model,omitempty"`
+	Effort         string           `json:"effort,omitempty"`
+	Speed          string           `json:"speed,omitempty"`
+	Sandbox        string           `json:"sandbox,omitempty"`
+	NativeProfile  string           `json:"native_profile,omitempty"`
+	Mode           string           `json:"mode,omitempty"`
+	Skill          string           `json:"skill,omitempty"`
+	Workflow       string           `json:"workflow,omitempty"`
+	Role           string           `json:"role"`
+}
+
+type SessionAffinity struct {
+	Predecessor       string              `json:"predecessor,omitempty"`
+	Mode              string              `json:"mode"`
+	SessionID         string              `json:"session_id,omitempty"`
+	LineageRoot       string              `json:"lineage_root,omitempty"`
+	ReuseCount        int                 `json:"reuse_count"`
+	ExpiresAt         time.Time           `json:"expires_at,omitzero"`
+	Reason            string              `json:"reason,omitempty"`
+	InvalidatedReason SessionInvalidation `json:"invalidated_reason,omitempty"`
+	FallbackFresh     bool                `json:"fallback_fresh,omitempty"`
+	ContextExhausted  bool                `json:"context_exhausted,omitempty"`
+	Binding           SessionBinding      `json:"binding"`
+	BriefDigests      map[int]string      `json:"instruction_digests,omitempty"`
+}
+
+// SessionAdmission carries launch intent. Reserve computes the binding from the
+// selected configuration and the checkout it verifies under the state lock.
+type SessionAdmission struct {
+	Predecessor       string
+	FallbackFresh     bool
+	AccountBinding    string
+	InstructionDigest string
+	FallbackFrom      string
+}
+
+// NormalizeTaskRef makes a local task reference explicit before comparison.
+func NormalizeTaskRef(run, ref string) (string, error) {
+	if ref == "" {
+		return "", nil
+	}
+	if source, task, qualified := strings.Cut(ref, "/"); qualified {
+		run, ref = source, task
+	}
+	if checkName(run) != nil || checkName(ref) != nil {
+		return "", errors.New("expected a task reference in [RUN/]TASK form")
+	}
+	return run + "/" + ref, nil
+}
+
+func (task *Task) IsReview() bool {
+	if task.Reviews != "" || (task.Route != nil && task.Route.Category == "review") {
+		return true
+	}
+	var settings profile.Settings
+	return json.Unmarshal(task.Config, &settings) == nil && settings.Category == "review"
+}
+
+func sessionBinding(repo string, task *Task, account string) SessionBinding {
+	var s profile.Settings
+	_ = json.Unmarshal(task.Config, &s)
+	role := "worker"
+	if task.IsReview() {
+		role = "review"
+	}
+	return SessionBinding{
+		Repo: repo, Tree: task.Tree, Identity: task.TreeIdentity, Branch: task.Branch, Head: task.Start,
+		Harness: s.Harness, Account: s.Account, AccountBinding: account, Model: s.Model,
+		Effort: s.Effort, Speed: s.Speed, Sandbox: s.Sandbox, NativeProfile: s.NativeProfile,
+		Mode: s.Mode, Skill: s.Skill, Workflow: s.Workflow, Role: role,
+	}
+}
+
+// ProbeCheckpointRevision verifies a report or retirement with bounded Git
+// probes. Run it before taking a ledger lock.
+func ProbeCheckpointRevision(runID string, task *Task) string {
+	run, err := Load(runID)
+	if err != nil {
+		return ""
+	}
+	actual, err := readSessionCheckout(task.Tree)
+	if err != nil || actual.root != task.Tree || actual.common != run.Repo || actual.branch != task.Branch {
+		return ""
+	}
+	identity, err := identifyWorktree(actual.root)
+	if err != nil || (task.TreeIdentity != (worktreeIdentity{}) && identity != task.TreeIdentity) {
+		return ""
+	}
+	return actual.head
+}
+
+func readSessionCheckout(tree string) (checkout, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), commandGitTimeout)
+	defer cancel()
+	return readCheckoutWithGit(tree, func(dir string, args ...string) (string, error) {
+		return commandGit(ctx, dir, args...)
+	})
+}
+
+func (task *Task) Checkpoint(head string) {
+	if head != "" {
+		task.CheckpointRevision = head
+	} else if task.CheckpointRevision == "" {
+		task.CheckpointRevision = task.sessionRevision()
+	}
+}
+
+func (task *Task) sessionRevision() string {
+	if task.CheckpointRevision != "" {
+		return task.CheckpointRevision
+	}
+	if task.Reviewed != "" {
+		return task.Reviewed
+	}
+	return task.Start
+}
+
+func (task *Task) SaveSessionInstructionDigest(digest string) {
+	if task.Session == nil || digest == "" {
+		return
+	}
+	session := *task.Session
+	session.BriefDigests = maps.Clone(session.BriefDigests)
+	if session.BriefDigests == nil {
+		session.BriefDigests = make(map[int]string)
+	}
+	session.BriefDigests[task.Attempt] = digest
+	task.Session = &session
+}
+
+func (task *Task) InvalidateSession(reason SessionInvalidation) {
+	session := *task.Session
+	session.InvalidatedReason = reason
+	task.Session = &session
+}
+
+func (task *Task) nativeSessions(match func(string) bool) bool {
+	if task.Session != nil && task.Session.SessionID != "" && match(task.Session.SessionID) {
+		return true
+	}
+	for _, attempt := range task.Attempts {
+		if attempt.Response != nil && attempt.Response.Session != "" && match(attempt.Response.Session) {
+			return true
+		}
+		for _, turn := range attempt.PriorTurns {
+			if turn.Session != "" && match(turn.Session) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *Run) competingSession(task *Task, id string) (bool, error) {
+	conflict := false
+	err := r.eachRun(func(run *Run) {
+		for _, other := range run.Tasks {
+			if !(run.ID == r.ID && other.ID == task.ID) && other.holdsWorktree() &&
+				other.nativeSessions(func(session string) bool { return session == id }) {
+				conflict = true
+			}
+		}
+	})
+	return conflict, err
+}
+
+func (r *Run) sessionHistory() (map[string]taskLocation, error) {
+	history := make(map[string]taskLocation)
+	err := r.eachRun(func(run *Run) {
+		if samePath(r.Repo, run.Repo) {
+			for _, task := range run.Tasks {
+				loc := taskLocation{run, task}
+				history[loc.ref()] = loc
+			}
+		}
+	})
+	return history, err
+}
+
+func (r *Run) planSession(task *Task, request SessionAdmission, now time.Time) (*SessionAffinity, *Task, error) {
+	ref, err := NormalizeTaskRef(r.ID, request.Predecessor)
+	if err != nil {
+		return nil, nil, err
+	}
+	plan := &SessionAffinity{
+		Mode: SessionFresh, Reason: "fresh", Predecessor: ref, LineageRoot: r.ID + "/" + task.ID,
+		FallbackFresh: request.FallbackFresh, Binding: sessionBinding(r.Repo, task, request.AccountBinding),
+	}
+	if ref == "" {
+		return plan, nil, nil
+	}
+	if task.IsReview() {
+		// All review resumes are prohibited, including aliases into the objective family.
+		return nil, nil, SessionReviewIsolation
+	}
+	history, err := r.sessionHistory()
+	if err != nil {
+		return nil, nil, err
+	}
+	loc := history[ref]
+	reason, err := r.resumeEligibility(task, plan, loc, history, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	if reason != "" && (!request.FallbackFresh || reason == SessionReviewIsolation) {
+		return nil, nil, reason
+	}
+	if loc.task != nil && loc.task.Command == nil && request.InstructionDigest != "" {
+		if err := distinctSessionBrief(history, ref, request.InstructionDigest); err != nil {
+			return nil, nil, err
+		}
+	}
+	if reason != "" {
+		plan.Mode, plan.Reason, plan.InvalidatedReason = SessionFallbackFresh, "resume_ineligible", reason
+		return plan, loc.task, nil
+	}
+	plan.Mode, plan.Reason = SessionResumed, "eligible"
+	plan.SessionID = loc.task.Attempts[loc.task.Attempt].Response.Session
+	plan.LineageRoot = sessionRoot(loc)
+	plan.ReuseCount = sessionReuseCount(history, plan.LineageRoot, plan.SessionID) + 1
+	plan.ExpiresAt = sessionActivity(loc.task).Add(SessionIdleTTL)
+	return plan, loc.task, nil
+}
+
+func sessionRoot(loc taskLocation) string {
+	if loc.task.Session != nil && loc.task.Session.LineageRoot != "" {
+		return loc.task.Session.LineageRoot
+	}
+	return loc.ref()
+}
+
+func sessionReuseCount(history map[string]taskLocation, root, id string) int {
+	count := 0
+	for _, loc := range history {
+		s := loc.task.Session
+		if s != nil && s.Mode == SessionResumed && (s.LineageRoot == root || s.SessionID == id) {
+			count++
+		}
+	}
+	return count
+}
+
+func sessionActivity(task *Task) time.Time {
+	entry := task.Attempts[task.Attempt]
+	latest := entry.Evidence.Timing.ReportedAt
+	if at := entry.Evidence.Timing.ResponseAt; at.After(latest) {
+		latest = at
+	}
+	if entry.Response != nil && entry.Response.ReceivedAt.After(latest) {
+		latest = entry.Response.ReceivedAt
+	}
+	if !latest.IsZero() {
+		return latest
+	}
+	return task.UpdatedAt
+}
+
+func (r *Run) resumeEligibility(task *Task, plan *SessionAffinity, loc taskLocation, history map[string]taskLocation, now time.Time) (SessionInvalidation, error) {
+	prior := loc.task
+	if !profile.SupportsSessionResume(plan.Binding.Harness) {
+		return SessionHarnessUnsupported, nil
+	}
+	if prior == nil || prior.Command != nil || prior.holdsWorktree() ||
+		(prior.State != "reported" && prior.State != "retired") {
+		return SessionMissing, nil
+	}
+	previous := sessionBinding(loc.run.Repo, prior, "")
+	if prior.Route != nil {
+		previous.AccountBinding = prior.Route.AccountBinding
+	}
+	if prior.Session != nil {
+		previous = prior.Session.Binding
+	}
+	if !profile.SupportsSessionResume(previous.Harness) {
+		return SessionHarnessUnsupported, nil
+	}
+	previous.Head = prior.sessionRevision()
+	if reason := compareSessionCheckout(plan.Binding, previous); reason != "" {
+		return reason, nil
+	}
+	if plan.Binding.Role != previous.Role {
+		return SessionRoleMismatch, nil
+	}
+	if plan.Binding != previous || (previous.Harness == "codex" && previous.AccountBinding == "") ||
+		plan.Binding.Mode == "exec" {
+		return SessionSettingsChanged, nil
+	}
+	if prior.Session != nil && prior.Session.ContextExhausted {
+		return SessionContextExhausted, nil
+	}
+	response := prior.Attempts[prior.Attempt].Response
+	if response == nil || !profile.ValidSessionID(response.Session) ||
+		(prior.Session != nil && prior.Session.Mode == SessionResumed && response.Session != prior.Session.SessionID) {
+		return SessionMissing, nil
+	}
+	if sessionReuseCount(history, sessionRoot(loc), response.Session) >= SessionMaxContinuations {
+		return SessionReuseLimitExceeded, nil
+	}
+	if now.After(sessionActivity(prior).Add(SessionIdleTTL)) {
+		return SessionExpired, nil
+	}
+	conflict, err := r.competingSession(task, response.Session)
+	if conflict {
+		return SessionMissing, err
+	}
+	return "", err
+}
+
+func compareSessionCheckout(current, previous SessionBinding) SessionInvalidation {
+	switch {
+	case current.Repo != previous.Repo, current.Tree != previous.Tree,
+		current.Identity != previous.Identity, current.Identity == (worktreeIdentity{}):
+		return SessionWorktreeChanged
+	case current.Branch != previous.Branch:
+		return SessionBranchChanged
+	case current.Head == "", current.Head != previous.Head:
+		return SessionRevisionChanged
+	}
+	return ""
+}
+
+// CheckSessionDispatch must run under the state lock, before recording send intent.
+func (r *Run) CheckSessionDispatch(task *Task, now time.Time) (SessionInvalidation, error) {
+	session := task.Session
+	if session == nil || session.Mode != SessionResumed || task.Attempt != 1 {
+		return "", nil
+	}
+	if session.InvalidatedReason != "" {
+		return session.InvalidatedReason, nil
+	}
+	if task.IsReview() {
+		return SessionReviewIsolation, nil
+	}
+	if !profile.ValidSessionID(session.SessionID) {
+		return SessionMissing, nil
+	}
+	if now.After(session.ExpiresAt) {
+		return SessionExpired, nil
+	}
+	actual, err := readSessionCheckout(task.Tree)
+	if actual.root != session.Binding.Tree || actual.common != session.Binding.Repo {
+		return SessionWorktreeChanged, nil
+	}
+	identity, statErr := identifyWorktree(actual.root)
+	if statErr != nil || identity != session.Binding.Identity {
+		return SessionWorktreeChanged, nil
+	}
+	if actual.branch != session.Binding.Branch {
+		return SessionBranchChanged, nil
+	}
+	if err != nil || actual.head != session.Binding.Head {
+		return SessionRevisionChanged, nil
+	}
+	conflict, err := r.competingSession(task, session.SessionID)
+	if conflict {
+		return SessionMissing, err
+	}
+	return "", err
+}
+
+// PreviewSession runs the same affinity checks on a read-only ledger snapshot.
+func (r *Run) PreviewSession(request Reservation) (*SessionAffinity, error) {
+	actual, err := newEvidence(r).checkout(request.Tree)
+	if err != nil {
+		return nil, err
+	}
+	identity, err := identifyWorktree(actual.root)
+	if err != nil {
+		return nil, err
+	}
+	if request.Session == nil {
+		return nil, errors.New("session preview requires an admission")
+	}
+	task := &Task{ID: request.ID, Tree: actual.root, TreeIdentity: identity, Branch: actual.branch,
+		Start: actual.head, Config: request.Config, Reviews: request.Reviews}
+	plan, _, err := r.planSession(task, *request.Session, time.Now().UTC())
+	return plan, err
+}
+
+func distinctSessionBrief(history map[string]taskLocation, ref, digest string) error {
+	seen := make(map[string]bool)
+	for ref != "" {
+		loc := history[ref]
+		if seen[ref] || loc.task == nil {
+			return errors.New("cannot verify session brief lineage")
+		}
+		seen[ref] = true
+		task := loc.task
+		for attempt := 1; attempt <= task.Attempt; attempt++ {
+			previous := task.InstructionDigestForAttempt(attempt)
+			if task.Session != nil && task.Session.BriefDigests[attempt] != "" {
+				previous = task.Session.BriefDigests[attempt]
+			}
+			if previous == "" {
+				path := task.Attempts[attempt].Brief
+				if attempt == task.Attempt {
+					path = task.Brief
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return fmt.Errorf("cannot verify prior brief for %s attempt %d", ref, attempt)
+				}
+				brief := string(data)
+				var s profile.Settings
+				_ = json.Unmarshal(task.Config, &s)
+				if s.Skill != "" {
+					brief = strings.TrimPrefix(brief, "Use the "+s.Skill+" skill.\n")
+				}
+				if s.Workflow != "" {
+					brief = strings.TrimPrefix(brief, "Follow the "+s.Workflow+" workflow.\n")
+				}
+				previous = InstructionDigest(brief)
+			}
+			if previous == digest {
+				return fmt.Errorf("brief is identical to the brief of %s attempt %d in the session lineage", ref, attempt)
+			}
+		}
+		ref = ""
+		if task.Session != nil && task.Session.Mode == SessionResumed {
+			ref = task.Session.Predecessor
+		}
+	}
+	return nil
+}
+
+func (r *Run) CheckSessionBrief(task *Task, digest string) error {
+	if task.Session == nil || task.Session.Mode != SessionResumed {
+		return nil
+	}
+	history, err := r.sessionHistory()
+	if err != nil {
+		return err
+	}
+	return distinctSessionBrief(history, task.Session.Predecessor, digest)
+}
+
+func reservationIsReview(request Reservation) bool {
+	task := Task{Config: request.Config, Reviews: request.Reviews}
+	if request.Route != nil {
+		task.Route = &request.Route.Record
+	}
+	return task.IsReview()
+}
+
+func sameSessionConfig(left, right json.RawMessage) bool {
+	var a, b bytes.Buffer
+	return json.Compact(&a, left) == nil && json.Compact(&b, right) == nil && bytes.Equal(a.Bytes(), b.Bytes())
+}
+
+func (r *Run) sessionFallbackSource(request Reservation) (*Task, error) {
+	admission := request.Session
+	source := r.Tasks[admission.FallbackFrom]
+	if source == nil || source.Session == nil || source.Session.Mode != SessionResumed ||
+		!source.Session.FallbackFresh || source.Session.InvalidatedReason == "" ||
+		source.Session.InvalidatedReason == SessionReviewIsolation || source.IsReview() ||
+		source.Attempt != 1 || !sameSessionConfig(source.Config, request.Config) ||
+		source.Session.BriefDigests[1] != admission.InstructionDigest {
+		return nil, errors.New("session fallback is not authorized by the failed launch")
+	}
+	entry := source.Attempts[1]
+	var terminal struct{ Dispatch string }
+	_ = json.Unmarshal(source.Terminal, &terminal)
+	if !entry.Evidence.Timing.DispatchAt.IsZero() || entry.Response != nil ||
+		(terminal.Dispatch != "pending" && terminal.Dispatch != "stopped" &&
+			!(len(source.Terminal) == 0 && (source.State == "failed" || source.State == "uncertain"))) {
+		return nil, errors.New("session fallback requires verified absence of delivery")
+	}
+	for _, existing := range r.Tasks {
+		if existing.Replaces == r.ID+"/"+source.ID && existing.Session != nil &&
+			existing.Session.Mode == SessionFallbackFresh {
+			return nil, errors.New("session fallback already reserved")
+		}
+	}
+	return source, nil
+}
+
+func (source *Task) freshFallback(r *Run, task *Task, admission SessionAdmission) *SessionAffinity {
+	return &SessionAffinity{
+		Mode: SessionFallbackFresh, Predecessor: r.ID + "/" + source.ID, Reason: "resume_failed",
+		LineageRoot: r.ID + "/" + task.ID, InvalidatedReason: source.Session.InvalidatedReason,
+		Binding: sessionBinding(r.Repo, task, admission.AccountBinding),
+	}
+}
+
+// CheckReviewSession enforces the review boundary across objective links in both
+// directions. Read historical responses as well as native IDs claimed at launch.
+func (r *Run) CheckReviewSession(task *Task, id string) error {
+	if !task.IsReview() {
+		return nil
+	}
+	history, err := r.reviewHistory()
+	if err != nil {
+		return err
+	}
+	target := r.ID + "/" + task.ID
+	if task.Reviews != "" {
+		target = r.ID + "/" + task.Reviews
+	}
+	links := make(map[string][]string)
+	connect := func(left, right string) {
+		if right != "" {
+			links[left] = append(links[left], right)
+			links[right] = append(links[right], left)
+		}
+	}
+	for ref, loc := range history {
+		// Give objectives their own node namespace.
+		if loc.task.Objective != "" {
+			connect(ref, "objective:"+loc.task.Objective)
+		}
+		if replacement, err := NormalizeTaskRef(loc.run.ID, loc.task.Replaces); err == nil {
+			connect(ref, replacement)
+		}
+		if loc.task.Session != nil {
+			if prior, err := NormalizeTaskRef(loc.run.ID, loc.task.Session.Predecessor); err == nil {
+				connect(ref, prior)
+			}
+		}
+	}
+	queue := []string{target, r.ID + "/" + task.ID}
+	seen := make(map[string]bool)
+	for len(queue) > 0 {
+		ref := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		if loc := history[ref]; loc.task != nil && !loc.task.IsReview() &&
+			loc.task.nativeSessions(func(session string) bool { return session == id }) {
+			return SessionReviewIsolation
+		}
+		queue = append(queue, links[ref]...)
+	}
+	return nil
+}
+
+// Hook processes inherit cmux's environment. Resolve sibling ledgers relative
+// to the explicit receiver state home, even when XDG_STATE_HOME differs.
+func (r *Run) reviewHistory() (map[string]taskLocation, error) {
+	history := make(map[string]taskLocation)
+	collect := func(run *Run) {
+		for _, task := range run.Tasks {
+			loc := taskLocation{run, task}
+			history[loc.ref()] = loc
+		}
+	}
+	if ambient, err := Dir(r.ID); err == nil && ambient == r.dir {
+		return history, r.eachRun(collect)
+	}
+	app := filepath.Dir(r.dir)
+	entries, err := os.ReadDir(app)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		run := r
+		if entry.Name() != r.ID {
+			dir := filepath.Join(app, entry.Name())
+			if _, err := os.Lstat(filepath.Join(dir, ledgerName)); errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err := checkRunDir(dir); err != nil {
+				return nil, err
+			}
+			run, err = readRun(dir, entry.Name())
+			if err != nil {
+				return nil, err
+			}
+		}
+		collect(run)
+	}
+	return history, nil
+}
+
+// UpdateSessionResponse makes receipt acceptance atomic with cross-run
+// admission. The receiver's state home is part of its launch binding.
+func UpdateSessionResponse(stateHome, id string, change func(*Run) error) error {
+	dir, err := runDir(stateHome, id)
+	if err != nil {
+		return err
+	}
+	if err := checkRunDir(dir); err != nil {
+		return err
+	}
+	lock, err := lockFile(filepath.Join(filepath.Dir(dir), ".reserve.lock"))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return UpdateResponse(stateHome, id, change)
+}
+
+func (task *Task) MarkSessionContextExhausted() {
+	if !task.Session.ContextExhausted {
+		session := *task.Session
+		session.ContextExhausted = true
+		task.Session = &session
+	}
+}
+
+// SessionTerminalClaimed detects a transport identity already bound to another
+// task. Reported workers can still have an open terminal.
+func (r *Run) SessionTerminalClaimed(taskID, terminalID string) (bool, error) {
+	if terminalID == "" {
+		return false, nil
+	}
+	claimed := false
+	err := r.eachRun(func(run *Run) {
+		for _, task := range run.Tasks {
+			if run.ID == r.ID && task.ID == taskID {
+				continue
+			}
+			var terminal struct{ ID string }
+			if json.Unmarshal(task.Terminal, &terminal) == nil && terminal.ID == terminalID {
+				claimed = true
+			}
+		}
+	})
+	return claimed, err
+}
+
+// PrivateSessionID recognizes an ID recorded as a private continuation claim,
+// including when an older predecessor exposes the same ID in a response.
+func PrivateSessionID(runID, id string) (bool, error) {
+	if id == "" {
+		return false, nil
+	}
+	run, err := Load(runID)
+	if err != nil {
+		return false, err
+	}
+	private := false
+	err = run.eachRun(func(run *Run) {
+		for _, task := range run.Tasks {
+			if task.Session != nil && task.Session.SessionID == id {
+				private = true
+			}
+		}
+	})
+	return private, err
+}

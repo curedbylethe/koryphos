@@ -224,7 +224,44 @@ func Command(s Settings, dir, report string, receiver ...string) ([]string, erro
 // Harnesses resolve "." from that directory because macOS volume aliases
 // cannot be resolved component by component. Profile state uses the checkout path.
 func WorkerCommand(s Settings, dir string, receiver ...string) ([]string, error) {
-	return command(s, dir, ".", "", receiver)
+	return WorkerCommandWithSession(s, dir, "", receiver...)
+}
+
+// SupportsSessionResume reports whether the harness can resume an exact native ID.
+func SupportsSessionResume(harness string) bool {
+	return harness == "codex" || harness == "claude"
+}
+
+func ValidSessionID(id string) bool {
+	return id != "" && !strings.HasPrefix(id, "-") && !strings.ContainsFunc(id, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	})
+}
+
+func WorkerCommandWithSession(s Settings, dir, sessionID string, receiver ...string) ([]string, error) {
+	s = s.withHarnessDefaults()
+	if err := validateResume(s, sessionID); err != nil {
+		return nil, err
+	}
+	if err := s.validate(); err != nil {
+		return nil, err
+	}
+	return commandWithBinding(s, dir, ".", "", receiver, "", "", sessionID)
+}
+
+func validateResume(s Settings, sessionID string) error {
+	if sessionID == "" {
+		return nil
+	}
+	switch {
+	case !SupportsSessionResume(s.Harness):
+		return fmt.Errorf("harness_unsupported: exact session resume is unavailable")
+	case !ValidSessionID(sessionID):
+		return fmt.Errorf("session_missing: invalid native session ID")
+	case s.Mode == "exec":
+		return fmt.Errorf("settings_changed: session resume requires interactive mode")
+	}
+	return nil
 }
 
 func command(s Settings, dir, cwd, report string, receiver []string) ([]string, error) {
@@ -235,7 +272,11 @@ func command(s Settings, dir, cwd, report string, receiver []string) ([]string, 
 	return commandWithBinding(s, dir, cwd, report, receiver, "", "")
 }
 
-func commandWithBinding(s Settings, dir, cwd, report string, receiver []string, binary, home string) ([]string, error) {
+func commandWithBinding(s Settings, dir, cwd, report string, receiver []string, binary, home string, session ...string) ([]string, error) {
+	var sessionID string
+	if len(session) > 0 {
+		sessionID = session[0]
+	}
 	dir, err := launchPath("working directory", dir)
 	if err != nil {
 		return nil, err
@@ -271,8 +312,15 @@ func commandWithBinding(s Settings, dir, cwd, report string, receiver []string, 
 	}
 	switch s.Harness {
 	case "codex":
+		if sessionID != "" {
+			argv = append(argv, "resume")
+		}
 		argv = s.codexArgs(argv, cwd, report, receiver)
+		if sessionID != "" {
+			argv = append(argv, sessionID)
+		}
 	case "claude":
+		argv = appendOption(argv, "--resume", sessionID)
 		argv = appendOption(argv, "--model", s.Model)
 		argv = appendOption(argv, "--effort", s.Effort)
 		argv = appendOption(argv, "--permission-mode", s.Sandbox)

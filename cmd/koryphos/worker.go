@@ -69,11 +69,21 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 			}
 			return c.dispatchReservedBrief(runID, task)
 		}
-		if digest := task.InstructionDigest(); digest != "" {
+		if task.Attempt == 1 && task.Session != nil && task.Session.Mode == runs.SessionResumed {
+			if task.Session.BriefDigests[1] != runs.InstructionDigest(brief) {
+				return nil, errors.New("brief differs from the reserved brief")
+			}
+			return c.dispatchSessionBrief(runID, task, brief)
+		}
+		digest := task.InstructionDigest()
+		if task.Session != nil && task.Session.Mode == runs.SessionFallbackFresh && task.Session.BriefDigests[task.Attempt] != "" {
+			digest = task.Session.BriefDigests[task.Attempt]
+		}
+		if digest != "" {
 			if digest != runs.InstructionDigest(brief) {
 				return nil, errors.New("brief differs from the reserved brief")
 			}
-			if task.Route.ReservedBriefDigest != "" {
+			if (task.Route != nil && task.Route.ReservedBriefDigest != "") || task.Session != nil {
 				return c.dispatchReservedBrief(runID, task)
 			}
 		}
@@ -168,6 +178,9 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 	digest := runs.InstructionDigest(instruction)
 	for attempt := 1; attempt <= task.Attempt; attempt++ {
 		savedDigest := task.InstructionDigestForAttempt(attempt)
+		if task.Session != nil && task.Session.BriefDigests[attempt] != "" {
+			savedDigest = task.Session.BriefDigests[attempt]
+		}
 		repeated := savedDigest == digest
 		if !repeated && (attempt == task.Attempt || task.Attempts[attempt].Brief != "") {
 			earlier, err := attemptBrief(task, attempt)
@@ -197,7 +210,7 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 	observed, inspectErr := c.observe(record)
 	currentRecord, accepted := observeSample(task, record, observed, inspectErr)
 	if !accepted || inspectErr != nil || currentRecord.Status != "idle" || !turnOver(currentRecord.Turn) {
-		saved, err := recordObservation(runID, task, record, observed, inspectErr, "")
+		saved, err := c.recordObservation(runID, task, record, observed, inspectErr, "")
 		if err != nil {
 			return nil, err
 		}
@@ -216,10 +229,14 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 		history := current.Attempts[current.Attempt]
 		history.Evidence.Outcome, history.Evidence.Blockers = workerOutcome(current, currentRecord)
 		current.SaveAttempt(current.Attempt, history)
+		if err := run.CheckSessionBrief(current, digest); err != nil {
+			return err
+		}
 		if err := run.FollowUp(current, brief, overBudget); err != nil {
 			return err
 		}
 		current.SaveInstructionDigest(digest)
+		current.SaveSessionInstructionDigest(digest)
 		entry := current.Attempts[current.Attempt]
 		entry.Evidence.ReservedRevision = revision
 		current.SaveAttempt(current.Attempt, entry)
@@ -248,12 +265,12 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		}
 		if current.Attempt != previous.Attempt || sameSnapshot(current, previous) ||
 			current.Attempts[current.Attempt].Response == nil {
-			return nil, checkErr
+			return nil, sessionDiagnostic(previous, checkErr)
 		}
 		previous = current
 		record, checkErr = c.reportTerminal(previous, confirmStopped)
 		if checkErr != nil {
-			return nil, checkErr
+			return nil, sessionDiagnostic(previous, checkErr)
 		}
 	}
 	if report == "" {
@@ -270,7 +287,8 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		}
 	}
 
-	run, err := runs.Update(runID, func(run *runs.Run) error {
+	revision := runs.ProbeCheckpointRevision(runID, previous)
+	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
 		task := run.Tasks[taskID]
 		if task == nil || !sameSnapshot(task, previous) {
 			return errors.New("worker changed while verifying report eligibility")
@@ -299,6 +317,7 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		if entry.Evidence.Timing.ReportedAt.IsZero() && task.Report == "" {
 			entry.Evidence.Timing.ReportedAt = time.Now().UTC()
 		}
+		task.Checkpoint(revision)
 		entry.Evidence.ReportSource = claimSource
 		task.SaveAttempt(task.Attempt, entry)
 		if confirmStopped && task.State == "stale" {
@@ -335,6 +354,7 @@ func (c cli) reportTerminal(previous *runs.Task, confirmStopped bool) (terminalR
 			return record, errors.New("terminal observation is stale")
 		}
 	}
+	c.verifyPendingSessionExit(previous, &record)
 	switch {
 	case confirmStopped:
 		if inspectErr != nil {
@@ -366,6 +386,8 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	set := flags("worker start")
 	file := set.String("brief", "", "worker brief file")
 	tree := set.String("tree", "", "worker Git worktree")
+	var sessionOptions sessionFlags
+	sessionOptions.bind(set)
 	var routeOptions routeFlags
 	routeOptions.bind(set)
 	cause := set.String("cause", "", "recorded routing outcome or review_escalation")
@@ -394,6 +416,16 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	session, err := sessionOptions.admission(runID, *replaces, brief)
+	if err != nil {
+		return nil, err
+	}
+	if session.Predecessor != "" && (*reviews != "" || request.Category == "review") {
+		return nil, runs.SessionReviewIsolation
+	}
+	if session.Predecessor == runID+"/"+taskID {
+		return nil, errors.New("use worker send -next to continue a live task")
+	}
 	run, err := runs.Load(runID)
 	if err != nil {
 		return nil, err
@@ -421,6 +453,9 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if session.Predecessor != "" && plan.Category == "review" {
+		return nil, runs.SessionReviewIsolation
+	}
 	selection := chooseRoute(plan, next, runID, taskID, worktree)
 	if target := run.Tasks[*reviews]; target != nil {
 		for i := range selection.Decisions {
@@ -433,8 +468,12 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if *token != "" && *token != selection.Token {
 		return nil, errors.New("route decision changed. Refresh the routing preview before launching")
 	}
+	reservation := runs.Reservation{
+		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Replaces: *replaces,
+		Reviews: *reviews, OverBudget: *overBudget, Session: session,
+	}
 	if *dryRun {
-		return selection.preview(), nil
+		return previewSession(run, reservation, selection)
 	}
 	if task := run.Tasks[taskID]; task != nil && task.Route != nil {
 		return nil, fmt.Errorf("task %q already has a launch claim. Use resume to reconcile its worker", taskID)
@@ -448,17 +487,16 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if *reviews == "" {
+	if *reviews == "" && session.Predecessor == "" {
 		if _, err := refreshGit(runID); err != nil {
 			return nil, err
 		}
 	}
-	reservation := runs.Reservation{
-		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Replaces: *replaces,
-		Reviews: *reviews, OverBudget: *overBudget,
-	}
 	for {
 		task, startErr := c.startCandidate(runID, reservation, selection, next, targetPane, cwd, dir)
+		if session.Predecessor != "" {
+			return c.finishSessionStart(runID, reservation, selection, next, targetPane, task, startErr)
+		}
 		if task == nil || task.Route == nil || startErr == nil {
 			return task, startErr
 		}
@@ -531,7 +569,14 @@ func (c cli) startCandidate(runID string, request runs.Reservation, selection ro
 	if err != nil {
 		return nil, err
 	}
-	request.Route = routeAdmission(selection, next, runID, request.ID, request.Brief)
+	if request.Session != nil {
+		session := *request.Session
+		session.AccountBinding = candidate.SessionBinding()
+		request.Session = &session
+	}
+	if request.Session == nil || request.Session.FallbackFrom == "" {
+		request.Route = routeAdmission(selection, next, runID, request.ID, request.Brief)
+	}
 	request.Brief = prepareBrief(settings, request.Brief)
 	request.Config, request.Limit = config, settings.Concurrency
 	request.Producer = runs.AttemptProducer{Kind: "worker", Profile: candidate.Name, Harness: settings.Harness}
@@ -540,7 +585,9 @@ func (c cli) startCandidate(runID string, request runs.Reservation, selection ro
 		return nil, err
 	}
 	var task *runs.Task
-	if request.Route != nil {
+	if isolatedSessionLaunch(reserved.Tasks[request.ID]) {
+		task, err = c.launchSessionWorker(runID, request.ID, pane, cwd, dir, candidate, receiver)
+	} else if reserved.Tasks[request.ID].Route != nil {
 		task, err = c.launchClaimedWorker(runID, request.ID, pane, cwd, dir, candidate, argv)
 	} else {
 		var terminal transport.Terminal

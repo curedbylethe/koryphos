@@ -74,7 +74,7 @@ func receiveTurn(args []string, stdin io.Reader) error {
 
 	stateHome, runID, taskID := args[0], args[1], args[2]
 	ignored := errors.New("unmatched Codex session")
-	err = runs.UpdateResponse(stateHome, runID, func(run *runs.Run) error {
+	err = runs.UpdateSessionResponse(stateHome, runID, func(run *runs.Run) error {
 		task := run.Tasks[taskID]
 		if task == nil {
 			return fmt.Errorf("unknown task %q in run %q", taskID, runID)
@@ -88,6 +88,12 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		}
 		if record.Harness != "" && record.Harness != harness {
 			return errors.New("completion payload is from a different harness")
+		}
+		if task.Session != nil && task.Session.Mode == runs.SessionResumed && session != task.Session.SessionID {
+			return errors.New("completion payload is from a different session")
+		}
+		if err := run.CheckReviewSession(task, session); err != nil {
+			return err
 		}
 		attempt := submittedAttempt(task, record.Dispatch)
 		knownSession, foreignSession := false, false

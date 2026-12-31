@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -293,6 +294,7 @@ func TestTurnMissingResponse(t *testing.T) {
 }
 
 func TestTurnLaunchStateHome(t *testing.T) {
+	t.Setenv("CODEX_HOME", "")
 	for _, harness := range []string{"codex", "claude", "opencode"} {
 		t.Run(harness, func(t *testing.T) {
 			f := fixture(t, 1)
@@ -721,5 +723,59 @@ func TestMatchCodexBriefs(t *testing.T) {
 				t.Fatalf("attempt = %d, %v; want %d, error %t", got, err, test.want, test.wantErr)
 			}
 		})
+	}
+}
+
+func TestTurnResumeRejectsForeignSession(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	mustInvoke(t, f.terminal, "worker", "start", "run", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task")
+	args := []string{os.Getenv("XDG_STATE_HOME"), "run", "new"}
+	err := receiveTurn(append(slices.Clone(args), codexPayload(t, "foreign-private-id", "second", "old output", "new follow-up instruction")), strings.NewReader(""))
+	if err == nil || !strings.Contains(err.Error(), "different session") || strings.Contains(err.Error(), "foreign-private-id") ||
+		mustTask(t, "new").Attempts[1].Response != nil {
+		t.Fatalf("foreign session receipt = %v", err)
+	}
+	err = receiveTurn(append(args, codexPayload(t, privateSession, "second", "new output", "new follow-up instruction")), strings.NewReader(""))
+	if err != nil || mustTask(t, "new").Attempts[1].Response == nil {
+		t.Fatalf("matching resumed receipt = %v", err)
+	}
+}
+
+func TestTurnReviewIsolationAcrossObjectiveFamily(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	mustInvoke(t, f.terminal, "run", "create", "linked")
+	const descendantID = "private-descendant-native-id"
+	// Link through both replacement and session ancestry across runs. Keep
+	// distinct objective names and change settings so neither is a shortcut.
+	if _, err := runs.Update("linked", func(run *runs.Run) error {
+		run.Tasks["replacement"] = &runs.Task{ID: "replacement", State: "reported",
+			Objective: "linked/replacement", Replaces: "run/task", Config: json.RawMessage(`{"harness":"claude","sandbox":"default","native_profile":"different"}`)}
+		run.Tasks["descendant"] = &runs.Task{ID: "descendant", State: "retired",
+			Objective: "linked/descendant", Session: &runs.SessionAffinity{Predecessor: "linked/replacement"},
+			Attempts: map[int]runs.AttemptRecord{1: {PriorTurns: []runs.ResponseTurn{{Session: descendantID, Turn: "old"}}}}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := invoke(f.terminal, "worker", "start", "run", "reviewer", "-brief", f.brief,
+		"-sandbox", "read-only", "-reviews", "task", "-resume-from", "task", "-fallback-fresh"); code == 0 ||
+		!strings.Contains(stderr, "review_isolation") {
+		t.Fatalf("review resume = %d, %q", code, stderr)
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "reviewer", "-brief", f.brief, "-sandbox", "read-only", "-reviews", "task")
+	stateHome := os.Getenv("XDG_STATE_HOME")
+	for _, id := range []string{privateSession, descendantID} {
+		cmd := turnProcess(t, "turn", stateHome, "run", "reviewer",
+			codexPayload(t, id, "review", "foreign answer", "new follow-up instruction"))
+		cmd.Env = append(cmd.Env, "XDG_STATE_HOME="+t.TempDir())
+		output, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(output), "review_isolation") || strings.Contains(string(output), id) {
+			t.Fatalf("review family receipt = %q, %v", output, err)
+		}
+	}
+	err := receiveTurn([]string{stateHome, "run", "reviewer",
+		codexPayload(t, "independent-review-id", "review", "independent answer", "new follow-up instruction")}, strings.NewReader(""))
+	if err != nil || mustTask(t, "reviewer").Attempts[1].Response == nil {
+		t.Fatalf("independent receipt = %v", err)
 	}
 }

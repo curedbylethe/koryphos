@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -87,13 +86,10 @@ func expectsResponse(task *runs.Task, record terminalRecord) bool {
 }
 
 func responseHarness(task *runs.Task, record terminalRecord) string {
-	if record.Harness == "" {
-		var config struct{ Harness string }
-		if json.Unmarshal(task.Config, &config) == nil {
-			return config.Harness
-		}
+	if record.Harness != "" {
+		return record.Harness
 	}
-	return record.Harness
+	return task.ConfiguredHarness()
 }
 
 func missingResponse(task *runs.Task, attempt int) error {

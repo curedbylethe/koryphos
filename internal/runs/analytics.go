@@ -2,6 +2,8 @@ package runs
 
 import (
 	"cmp"
+	"encoding/json"
+	"math"
 	"regexp"
 	"slices"
 	"time"
@@ -65,7 +67,7 @@ type durationSummary struct {
 	Invalid int    `json:"invalid"`
 	SumMS   *int64 `json:"sum_ms"`
 
-	sum time.Duration
+	sum time.Duration // Negative when the total exceeds time.Duration.
 }
 
 type executionSummary struct {
@@ -92,7 +94,12 @@ func (d *durationSummary) addSpan(span interval) bool {
 	case span.end.Before(span.start):
 		d.Invalid++
 	default:
-		d.add(span.end.Sub(span.start))
+		elapsed := span.end.Sub(span.start)
+		// Sub saturates at MaxInt64, which is also a valid exact span.
+		if elapsed == math.MaxInt64 && span.start.Add(elapsed).Before(span.end) {
+			elapsed = -1
+		}
+		d.add(elapsed)
 		return true
 	}
 	return false
@@ -100,6 +107,11 @@ func (d *durationSummary) addSpan(span interval) bool {
 
 func (d *durationSummary) add(elapsed time.Duration) {
 	d.Samples++
+	if elapsed < 0 || d.sum < 0 || elapsed > math.MaxInt64-d.sum {
+		d.sum = -1
+		d.SumMS = nil
+		return
+	}
 	d.sum += elapsed
 	ms := d.sum.Milliseconds()
 	d.SumMS = &ms
@@ -138,19 +150,19 @@ func (e *executionIntervals) summarize(basis string) executionSummary {
 		// End an interval before starting another at the same instant.
 		return cmp.Or(a.at.Compare(b.at), cmp.Compare(a.delta, b.delta))
 	})
-	var union time.Duration
+	var union durationSummary
+	union.add(0)
 	var previous time.Time
 	active, peak := 0, 0
 	for _, edge := range edges {
 		if active > 0 {
-			union += edge.at.Sub(previous)
+			union.addSpan(interval{previous, edge.at})
 		}
 		active += edge.delta
 		peak = max(peak, active)
 		previous = edge.at
 	}
-	ms := union.Milliseconds()
-	result.UnionMS, result.Peak = &ms, &peak
+	result.UnionMS, result.Peak = union.SumMS, &peak
 	return result
 }
 
@@ -163,10 +175,13 @@ type producerGroup struct{ profile, harness string }
 
 var producerIdentifier = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*$`)
 
-func workerProducer(p AttemptProducer) producerGroup {
+func workerProducer(p AttemptProducer, fallbackHarness string) producerGroup {
 	var group producerGroup
 	if producerIdentifier.MatchString(p.Profile) {
 		group.profile = p.Profile
+	}
+	if p.Harness == "" {
+		p.Harness = fallbackHarness
 	}
 	if producerIdentifier.MatchString(p.Harness) {
 		group.harness = p.Harness
@@ -223,8 +238,8 @@ func (w *workerMeasurements) addMissing(attempts, followUps, replacements, round
 }
 
 func recordWorker(task *Task, workers *workerMeasurements, groupFor func(producerGroup) *workerMeasurements) {
-	// Attempt numbers identify logical attempts even if a legacy ledger has
-	// holes. Walk only stored records and count missing attempts in bulk.
+	// Legacy ledgers can omit attempts. Handle the current attempt separately
+	// for terminal attribution and count missing historical attempts in bulk.
 	current := max(1, task.Attempt)
 	attempts := current
 	followUps := attempts - 1
@@ -234,15 +249,12 @@ func recordWorker(task *Task, workers *workerMeasurements, groupFor func(produce
 	if task.Replaces != "" {
 		replacements = 1
 	}
-	for number, record := range task.Attempts {
-		if number < 1 || number > current {
-			continue
-		}
+	recordAttempt := func(number int, record AttemptRecord, fallbackHarness string) {
 		timing := record.Evidence.Timing
 		previous := task.Attempts[number-1].Evidence.Timing
 		followUp, replacement, reviewRound := number > 1, number == 1 && task.Replaces != "", number <= roundsUsed
 		workers.add(timing, previous, followUp, replacement, reviewRound)
-		groupFor(workerProducer(record.Evidence.Producer)).add(timing, previous, followUp, replacement, reviewRound)
+		groupFor(workerProducer(record.Evidence.Producer, fallbackHarness)).add(timing, previous, followUp, replacement, reviewRound)
 		attempts--
 		if followUp {
 			followUps--
@@ -254,9 +266,25 @@ func recordWorker(task *Task, workers *workerMeasurements, groupFor func(produce
 			rounds--
 		}
 	}
+	configuredHarness := task.ConfiguredHarness()
+	currentRecord := task.Attempts[current]
+	currentHarness := configuredHarness
+	if currentRecord.Evidence.Producer.Harness == "" {
+		// The saved terminal only identifies the current attempt, as in result.
+		var terminal struct{ ID, Harness string }
+		if json.Unmarshal(task.Terminal, &terminal) == nil && terminal.ID != "" && terminal.Harness != "" {
+			currentHarness = terminal.Harness
+		}
+	}
+	recordAttempt(current, currentRecord, currentHarness)
+	for number, record := range task.Attempts {
+		if number >= 1 && number < current {
+			recordAttempt(number, record, configuredHarness)
+		}
+	}
 	if attempts > 0 {
 		workers.addMissing(attempts, followUps, replacements, rounds)
-		groupFor(producerGroup{}).addMissing(attempts, followUps, replacements, rounds)
+		groupFor(workerProducer(AttemptProducer{}, configuredHarness)).addMissing(attempts, followUps, replacements, rounds)
 	}
 }
 
@@ -288,7 +316,7 @@ func utilization(window interval, wall durationSummary, limit int, execution exe
 		available := float64(wall.sum) * float64(limit)
 		ms := available / float64(time.Millisecond)
 		result.AvailableSlotMS = &ms
-		if execution.Samples > 0 && result.OutsideWindow == 0 {
+		if execution.SumMS != nil && result.OutsideWindow == 0 {
 			fraction := float64(execution.sum) / available
 			result.ObservedFraction = &fraction
 		}
@@ -338,7 +366,7 @@ func (r *Run) Analytics() analytics {
 	combined.Missing = workers.execution.Missing + commands.Missing
 	combined.Invalid = workers.execution.Invalid + commands.Invalid
 	for _, span := range combined.spans {
-		combined.durationSummary.add(span.end.Sub(span.start))
+		combined.addSpan(span)
 	}
 	result.Execution = combined.summarize("worker_estimates_and_measured_command_elapsed")
 	return result

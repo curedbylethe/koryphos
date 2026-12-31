@@ -56,6 +56,15 @@ type Task struct {
 	Attempts map[int]AttemptRecord `json:"attempts,omitempty"`
 }
 
+// ConfiguredHarness returns the harness from the saved worker configuration.
+func (t *Task) ConfiguredHarness() string {
+	var config struct{ Harness string }
+	if json.Unmarshal(t.Config, &config) == nil {
+		return config.Harness
+	}
+	return ""
+}
+
 // Reservation describes one worker start. A zero limit uses the run's limit.
 type Reservation struct {
 	ID, Tree, Brief string

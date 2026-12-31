@@ -1,6 +1,7 @@
 package runs
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -129,5 +130,96 @@ func TestAnalyticsCoverageAndLineage(t *testing.T) {
 	if a.FirstPass != "unavailable" || a.DependencyWait != "unavailable" ||
 		a.Usage != (analyticsUsage{"unavailable", "unavailable", "unavailable"}) {
 		t.Errorf("unavailable evidence = %+v", a)
+	}
+}
+
+func TestAnalyticsLegacyHarness(t *testing.T) {
+	r := Run{Tasks: map[string]*Task{
+		"codex": {Config: []byte(`{"harness":"codex","profile":"unattributed"}`), Attempt: 3,
+			Attempts: map[int]AttemptRecord{2: analyticsWorker("", "", 1, 4)}},
+		"claude": {Config: []byte(`{"harness":"claude"}`), Attempt: 2,
+			Attempts: map[int]AttemptRecord{1: analyticsWorker("writer", "opencode", 4, 5),
+				2: analyticsWorker("", "", 5, 7)}},
+		"terminal": {Config: []byte(`{"harness":"codex"}`), Attempt: 2,
+			Terminal: []byte(`{"id":"worker-terminal","harness":"claude"}`),
+			Attempts: map[int]AttemptRecord{1: analyticsWorker("", "", 7, 11)}},
+	}}
+	groups := r.Analytics().Groups
+	if len(groups) != 3 || groups[0].Profile != "" || groups[0].Harness != "claude" ||
+		groups[1].Profile != "" || groups[1].Harness != "codex" ||
+		groups[2].Profile != "writer" || groups[2].Harness != "opencode" {
+		t.Fatalf("producer groups = %+v", groups)
+	}
+	requireExecution(t, groups[0].Execution, 2, 2, 1, 1, 1, 0)
+	requireExecution(t, groups[1].Execution, 7, 7, 1, 2, 2, 0)
+	requireExecution(t, groups[2].Execution, 1, 1, 1, 1, 0, 0)
+	if groups[0].FollowUps != 2 || groups[1].FollowUps != 2 {
+		t.Errorf("legacy follow-ups attributed to claude = %d, codex = %d", groups[0].FollowUps, groups[1].FollowUps)
+	}
+}
+
+func TestAnalyticsElapsedOverflow(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(74, 0, 0)
+	record := analyticsWorker("writer", "codex", 0, 1)
+	record.Evidence.Timing.Delivered.At = start
+	record.Evidence.Timing.Completion.At = end
+	worker := &Task{Attempt: 1, Attempts: map[int]AttemptRecord{1: record}}
+	r := Run{Limit: 4, CreatedAt: start, UpdatedAt: end, Tasks: map[string]*Task{
+		"first": worker, "second": worker, "third": worker, "fourth": worker,
+	}}
+	a := r.Analytics()
+	for _, execution := range []executionSummary{a.Workers.Execution, a.Execution, a.Groups[0].Execution} {
+		if execution.SumMS != nil || execution.Samples != 4 || execution.UnionMS == nil ||
+			*execution.UnionMS != end.Sub(start).Milliseconds() || execution.Peak == nil || *execution.Peak != 4 {
+			t.Errorf("overlapping execution after forward clock jump = %+v", execution)
+		}
+	}
+	if a.Utilization.AvailableSlotMS == nil || a.Utilization.ObservedFraction != nil {
+		t.Errorf("utilization after aggregate overflow = %+v", a.Utilization)
+	}
+
+	elapsed := int64(math.MaxInt64 / time.Millisecond)
+	r.Tasks = map[string]*Task{
+		"worker": worker,
+		"gate":   {Command: &CommandEvidence{StartedAt: end, Execution: CommandExecution{ElapsedMS: &elapsed}}},
+	}
+	a = r.Analytics()
+	if a.Workers.Execution.SumMS == nil || a.Verification.Execution.SumMS == nil ||
+		a.Execution.SumMS != nil || a.Execution.UnionMS != nil || a.Execution.Peak == nil || *a.Execution.Peak != 1 ||
+		a.Utilization.ObservedFraction == nil || *a.Utilization.ObservedFraction != 0.25 {
+		t.Errorf("combined execution overflow = %+v, utilization = %+v", a.Execution, a.Utilization)
+	}
+}
+
+func TestAnalyticsUnrepresentableSpan(t *testing.T) {
+	start := analyticsTime(0)
+	end := start.Add(time.Duration(math.MaxInt64))
+	record := analyticsWorker("", "", 0, 1)
+	record.Evidence.Timing.Completion.At = end
+	task := &Task{Attempt: 1, Attempts: map[int]AttemptRecord{1: record}}
+	r := Run{Limit: 1, CreatedAt: start, UpdatedAt: end, Tasks: map[string]*Task{"worker": task}}
+	a := r.Analytics()
+	maxMS := time.Duration(math.MaxInt64).Milliseconds()
+	requireDuration(t, a.LedgerWall, maxMS, 1, 0, 0)
+	requireExecution(t, a.Execution, maxMS, maxMS, 1, 1, 0, 0)
+
+	record.Evidence.Timing.Completion.At = end.Add(time.Nanosecond)
+	task.Attempts[1] = record
+	a = r.Analytics()
+	if a.Utilization.AvailableSlotMS == nil || a.Utilization.ObservedFraction != nil {
+		t.Errorf("utilization with unrepresentable execution = %+v", a.Utilization)
+	}
+
+	r.UpdatedAt = record.Evidence.Timing.Completion.At
+	a = r.Analytics()
+	if a.LedgerWall.SumMS != nil || a.Utilization.AvailableSlotMS != nil || a.Utilization.ObservedFraction != nil {
+		t.Errorf("unrepresentable ledger window = %+v, utilization = %+v", a.LedgerWall, a.Utilization)
+	}
+	for _, execution := range []executionSummary{a.Workers.Execution, a.Execution, a.Groups[0].Execution} {
+		if execution.SumMS != nil || execution.UnionMS != nil || execution.Samples != 1 ||
+			execution.Peak == nil || *execution.Peak != 1 {
+			t.Errorf("unrepresentable execution = %+v", execution)
+		}
 	}
 }

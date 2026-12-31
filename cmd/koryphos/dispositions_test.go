@@ -83,14 +83,18 @@ func TestWorkerAttributionReviewDisposition(t *testing.T) {
 		t.Fatalf("changes requested altered acceptance: %+v", task)
 	}
 	ledger := filepath.Join(dir, "run.json")
-	saved := readTestFile(t, ledger)
-	mustInvoke(t, f.terminal, args...)
-	if !bytes.Equal(saved, readTestFile(t, ledger)) {
-		t.Fatal("operation replay changed the ledger")
+	checkReplay := func() {
+		t.Helper()
+		saved := readTestFile(t, ledger)
+		mustInvoke(t, f.terminal, args...)
+		if code, _, stderr := invoke(f.terminal, append(args, "-reason", "different")...); code != 1 || !strings.Contains(stderr, "different payload") {
+			t.Fatalf("conflicting operation = exit %d, %s", code, stderr)
+		}
+		if !bytes.Equal(saved, readTestFile(t, ledger)) {
+			t.Fatal("operation replay or conflict changed the ledger")
+		}
 	}
-	if code, _, stderr := invoke(f.terminal, append(args, "-reason", "different")...); code != 1 || !strings.Contains(stderr, "different payload") {
-		t.Fatalf("conflicting operation = exit %d, %s", code, stderr)
-	}
+	checkReplay()
 	if code, _, stderr := invoke(f.terminal, append(review, "-decision", "accept", "-scope", "full")...); code != 1 ||
 		!strings.Contains(stderr, "conclusive full disposition") {
 		t.Fatalf("second full disposition = exit %d, %s", code, stderr)
@@ -98,9 +102,27 @@ func TestWorkerAttributionReviewDisposition(t *testing.T) {
 
 	f.terminal.inspect = sample{state: "done", seq: "21"}.observe
 	mustInvoke(t, f.terminal, "worker", "wait", "run", "reviewer")
-	mustInvoke(t, f.terminal, "worker", "send", "run", "reviewer", "-next", "2",
-		"-brief", nextBrief(t, f.brief, 2), "-review-scope", "targeted", "-candidate", candidate.CandidateID,
+	f.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+		if pending {
+			return sample{status: "blocked", state: "blocked", seq: "22"}.observe(terminal, pending)
+		}
+		return sample{state: "done", seq: "21"}.observe(terminal, pending)
+	}
+	brief := nextBrief(t, f.brief, 2)
+	checkWorkerResult(t, f.terminal, attentionExit, "reviewer", "terminal needs attention",
+		"worker", "send", "run", "reviewer", "-next", "2",
+		"-brief", brief, "-review-scope", "targeted", "-candidate", candidate.CandidateID,
 		"-cause", "remediation", "-because", "finding-1")
+	reviewer := mustTask(t, "reviewer")
+	record, err := recordedTerminal(reviewer)
+	if err != nil || reviewer.Attempt != 2 || record.Dispatch != pending ||
+		!reviewer.Attempts[2].Evidence.Timing.Delivered.At.IsZero() {
+		t.Fatalf("follow-up was not pending: %+v, %v", reviewer, err)
+	}
+	checkReplay()
+	f.terminal.inspect = sample{state: "idle", seq: "23"}.observe
+	mustInvoke(t, f.terminal, "worker", "send", "run", "reviewer", "-brief", brief)
+	checkReplay()
 	mustInvoke(t, f.terminal, append(review, "-decision", "accept", "-reviewer", "reviewer", "-op-id", "targeted-accept")...)
 	mustInvoke(t, f.terminal, append(review, "-decision", "accept", "-reviewer", "reviewer", "-op-id", "targeted-accept")...)
 	noReport := exportResult(t, "-attempt", "1")
@@ -305,6 +327,52 @@ func TestAttributionRetireReviewerLaunch(t *testing.T) {
 				return terminal, nil
 			}
 			mustInvoke(t, f.terminal, "worker", "retire", "run", "reviewer", "-reason", "worker exited")
+			run, err := runs.Load("run")
+			if err != nil {
+				t.Fatal(err)
+			}
+			launches := run.Attribution.ReviewerLaunches
+			if len(launches) != 1 || launches[0].Outcome != tc.outcome {
+				t.Fatalf("reviewer launches = %+v, want one with outcome %q", launches, tc.outcome)
+			}
+		})
+	}
+}
+
+func TestWorkerAttributionConfirmStoppedReviewerLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		dispatch, outcome string
+	}{
+		{pending, "startup_failed"},
+		{sending, "unresolved"},
+		{submitted, "started"},
+	} {
+		t.Run(tc.dispatch, func(t *testing.T) {
+			f := submittedFixture(t)
+			f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+			mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief)
+			tree := filepath.Join(t.TempDir(), "reviewer")
+			f.git(t, "worktree", "add", "-b", "reviewer", tree)
+			if _, err := runs.Reserve("run", runs.Reservation{
+				ID: "reviewer", Tree: tree, Brief: "review brief", Reviews: "task",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := runs.Update("run", func(run *runs.Run) error {
+				task := run.Tasks["reviewer"]
+				task.State = "uncertain"
+				if tc.dispatch == submitted {
+					recordDelivery(task, "transport", time.Now().UTC())
+				}
+				return storeTerminal(task, terminalRecord{
+					Terminal: transport.Terminal{ID: "reviewer-terminal", Status: "idle"},
+					Dispatch: tc.dispatch,
+				})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			f.terminal.inspect = sample{status: "exited"}.observe
+			mustInvoke(t, f.terminal, "worker", "report", "run", "reviewer", "-file", f.brief, "-confirm-stopped")
 			run, err := runs.Load("run")
 			if err != nil {
 				t.Fatal(err)

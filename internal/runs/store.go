@@ -290,28 +290,34 @@ func validateRun(r *Run, id string) error {
 		switch task.State {
 		case "reserved", "active", "uncertain", "blocked", "failed", "reported", "reviewed", "stale", "retired":
 		default:
-			return fmt.Errorf("invalid state %q for task %q", task.State, id)
+			return fmt.Errorf("invalid state for task %q", id)
 		}
 	}
 	return nil
 }
 
+var (
+	errInvalidLedgerFormat = errors.New("invalid ledger format")
+	errInvalidLedgerState  = errors.New("invalid ledger state")
+	errPrivateMode         = errors.New("invalid private file or directory mode")
+)
+
 func readRun(dir, id string) (*Run, error) {
 	file, err := openPrivate(filepath.Join(dir, ledgerName), syscall.O_RDONLY)
 	if err != nil {
-		return nil, err
+		return nil, ledgerLoadError{id: id, err: err}
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(file)
 	if err != nil {
-		return nil, err
+		return nil, ledgerLoadError{id: id, err: err}
 	}
 	r := &Run{dir: dir}
 	if err := json.Unmarshal(raw, r); err != nil {
-		return nil, fmt.Errorf("read run %q: %w", id, err)
+		return nil, ledgerLoadError{id: id, err: fmt.Errorf("%w: %w", errInvalidLedgerFormat, err)}
 	}
 	if err := validateRun(r, id); err != nil {
-		return nil, err
+		return nil, ledgerLoadError{id: id, err: fmt.Errorf("%w: %w", errInvalidLedgerState, err)}
 	}
 	for _, task := range r.Tasks {
 		if task.Command == nil && task.Objective == "" {
@@ -399,7 +405,7 @@ func checkPrivateDir(path string) error {
 		return err
 	}
 	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("expected a private directory at %q", path)
+		return fmt.Errorf("expected a private directory at %q: %w", path, errPrivateMode)
 	}
 	return nil
 }
@@ -419,7 +425,7 @@ func openPrivate(path string, flags int) (*os.File, error) {
 	file := os.NewFile(uintptr(fd), path)
 	info, err := file.Stat()
 	if err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0) {
-		err = fmt.Errorf("expected a private regular file at %q", path)
+		err = fmt.Errorf("expected a private regular file at %q: %w", path, errPrivateMode)
 	}
 	if err != nil {
 		file.Close()

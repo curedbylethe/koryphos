@@ -255,6 +255,57 @@ profiles = ['second']
 	}
 }
 
+func TestRouteEscalationChecksInheritedCodexAccount(t *testing.T) {
+	f := fixture(t, 3)
+	routeVerifiedProcessExit(&f.terminal)
+	writeRouteFixture(t, "on_defect = 'escalate'\nescalate_to = 'remediation'", `
+[routing.implementation.remediation]
+profiles = ['second']
+`)
+	editRouteFixture(t, func(config string) string {
+		return strings.ReplaceAll(config, "account = 'team'\n", "")
+	})
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	f.terminal.start = namedIdleWorker
+	f.terminal.inspect = echoTerminal
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+	prior := mustTask(t, "task").Route
+	if prior == nil || prior.AccountBinding != "" || prior.InheritedAccountBinding == "" {
+		t.Fatalf("inherited route binding = %+v", prior)
+	}
+	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-revision", f.revision)
+
+	brief := nextBrief(t, f.brief, 2)
+	args := []string{"worker", "start", "run", "repair", "-brief", brief, "-replaces", "task",
+		"-phase", "remediation", "-cause", "confirmed_defect", "-because", "check:defect"}
+	for _, tc := range []struct {
+		name, home, key string
+	}{
+		{"different home", t.TempDir(), ""},
+		{"missing home", filepath.Join(home, "missing"), ""},
+		{"API key", home, "fixture-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CODEX_HOME", tc.home)
+			t.Setenv("OPENAI_API_KEY", tc.key)
+			if code, _, diagnostic := invoke(f.terminal, args...); code != attentionExit ||
+				!strings.Contains(diagnostic, "account_continuity_unverified") {
+				t.Fatalf("escalation = %d, %q", code, diagnostic)
+			}
+		})
+	}
+	f.terminal.inspect = echoTerminal
+	mustInvoke(t, f.terminal, args...)
+	if route := mustTask(t, "repair").Route; route == nil || route.InheritedAccountBinding != prior.InheritedAccountBinding {
+		t.Fatalf("remediation route binding = %+v", route)
+	}
+}
+
 func TestRouteFollowUpRejectsDuplicateOriginalInstruction(t *testing.T) {
 	f := fixture(t, 3)
 	routeVerifiedProcessExit(&f.terminal)

@@ -194,9 +194,9 @@ func chooseRoute(plan profile.RoutePlan, next routeContinuation, runID, taskID, 
 				blocked = "rate_limit_scope_changed"
 			}
 		case next.action == "escalate":
-			blocked = candidate.PhaseBlock(previous.Settings, previous.AccountBinding)
+			blocked = candidate.PhaseBlock(previous.Settings, previous.AccountBinding, previous.InheritedAccountBinding)
 		case previous != nil && !plan.Explicit:
-			blocked = candidate.PhaseBlock(previous.Settings, previous.AccountBinding)
+			blocked = candidate.PhaseBlock(previous.Settings, previous.AccountBinding, previous.InheritedAccountBinding)
 		}
 		if blocked == "" && baseline != nil {
 			blocked = candidate.TransitionBlock(baseline.Settings, baseline.Binding())
@@ -492,19 +492,19 @@ func (c cli) verifyRoutedExit(task *runs.Task, record terminalRecord, observed t
 	return nil
 }
 
-func (c cli) verifyRoutedExitContext(ctx context.Context, task *runs.Task, record terminalRecord, observed transport.Terminal, err error) error {
-	if err != nil || task == nil || task.Route == nil || observed.Status != "exited" {
+func (c cli) verifyObservedExitContext(ctx context.Context, task *runs.Task, next *terminalRecord, err error) error {
+	if err != nil || next.Status != "exited" || (task.Route == nil && !pendingResume(task, *next)) {
 		return err
 	}
-	record.Terminal = observed
-	stopped, goneErr := c.routeWorkerStoppedContext(ctx, record)
+	stopped, goneErr := c.routeWorkerStoppedContext(ctx, *next)
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if errors.Is(goneErr, context.Canceled) || errors.Is(goneErr, context.DeadlineExceeded) {
 		return goneErr
 	}
-	if !stopped {
+	next.ExitVerified = stopped && goneErr == nil
+	if !next.ExitVerified && task.Route != nil {
 		return fmt.Errorf("%w: %s", transport.ErrIdentity, routeProcessExitUnverified)
 	}
 	return nil
@@ -613,6 +613,9 @@ func routeAdmission(selection routeSelection, next routeContinuation, runID, tas
 		ExplicitProfile: plan.Explicit, Settings: candidate.Settings, Sources: candidate.Sources,
 		AttemptBudget: selection.budget, AccountBinding: candidate.Binding(), BriefDigest: runs.InstructionDigest(brief),
 		UnconfirmedBriefDigests: next.unconfirmedBriefs, DeliveryReconciliation: next.deliveryReconciliation,
+	}
+	if candidate.Settings.Harness == "codex" && candidate.Settings.Account == "" {
+		record.InheritedAccountBinding = candidate.SessionBinding()
 	}
 	for _, decision := range selection.Decisions {
 		if decision.Action == "skip" {

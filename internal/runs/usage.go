@@ -100,6 +100,14 @@ func ValidateUsageReceipt(expected UsageBinding, receipt UsageReceipt) error {
 			return errors.New("usage receipt has a negative token count")
 		}
 	}
+	if receipt.CacheSemantic == "subset_of_input" && receipt.InputTokens != nil && receipt.CachedInputTokens != nil &&
+		*receipt.CachedInputTokens > *receipt.InputTokens {
+		return errors.New("usage receipt cached input exceeds total input")
+	}
+	if receipt.ReasoningSemantic == "subset_of_output" && receipt.OutputTokens != nil && receipt.ReasoningTokens != nil &&
+		*receipt.ReasoningTokens > *receipt.OutputTokens {
+		return errors.New("usage receipt reasoning exceeds total output")
+	}
 	if receipt.SyntheticZero {
 		return errors.New("usage receipt contains synthetic zero counts")
 	}

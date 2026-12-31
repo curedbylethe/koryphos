@@ -314,6 +314,7 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool, revision 
 			}
 			report = text
 		}
+		before, _ := recordedTerminal(task)
 		observeWorkerCompletion(task, record)
 		if err := storeTerminal(task, record); err != nil {
 			return err
@@ -334,7 +335,9 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool, revision 
 				return err
 			}
 		}
-		run.ObserveReviewerLaunch(task, record.Status == "exited" && record.Dispatch == stopped)
+		original := record
+		original.Dispatch = before.Dispatch
+		run.ObserveReviewerLaunch(task, preDeliveryStartupFailure(original, entry))
 		if confirmStopped && task.State == "stale" {
 			applyObservation(task, &record, nil)
 			task.Report = report

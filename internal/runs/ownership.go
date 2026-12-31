@@ -170,7 +170,7 @@ func (r *Run) eachRun(visit func(*Run)) error {
 	return r.scanRuns(visit, false)
 }
 
-// ErrLedgerLoad marks a failure while loading a sibling run ledger.
+// ErrLedgerLoad marks a failure while loading a run ledger.
 var ErrLedgerLoad = errors.New("ledger load failed")
 
 type ledgerLoadError struct {
@@ -180,6 +180,52 @@ type ledgerLoadError struct {
 
 func (e ledgerLoadError) Error() string   { return fmt.Sprintf("load run %q: %v", e.id, e.err) }
 func (e ledgerLoadError) Unwrap() []error { return []error{ErrLedgerLoad, e.err} }
+
+// PublicLedgerLoadError reports a fixed diagnostic only for pure ledger load failures.
+func PublicLedgerLoadError(err error) (string, bool) {
+	var messages []string
+	var visit func(error) bool
+	visit = func(err error) bool {
+		switch e := err.(type) {
+		case nil:
+			return true
+		case ledgerLoadError:
+			if checkName(e.id) != nil {
+				messages = append(messages, "load sibling run: unreadable ledger")
+				return true
+			}
+			class := "unreadable ledger"
+			var syntax *json.SyntaxError
+			var valueType *json.UnmarshalTypeError
+			switch {
+			case os.IsPermission(e.err), errors.Is(e.err, os.ErrPermission), errors.Is(e.err, errPrivateMode):
+				class = "invalid ledger permissions"
+			case errors.Is(e.err, errInvalidLedgerFormat), errors.As(e.err, &syntax), errors.As(e.err, &valueType):
+				class = "invalid ledger format"
+			case errors.Is(e.err, errInvalidLedgerState):
+				class = "invalid ledger state"
+			}
+			messages = append(messages, fmt.Sprintf("load run %q: %s", e.id, class))
+			return true
+		case interface{ Unwrap() []error }:
+			for _, child := range e.Unwrap() {
+				if !visit(child) {
+					return false
+				}
+			}
+			return true
+		case interface{ Unwrap() error }:
+			child := e.Unwrap()
+			return child != nil && visit(child)
+		default:
+			return false
+		}
+	}
+	if !visit(err) || len(messages) == 0 {
+		return "", false
+	}
+	return strings.Join(messages, "; "), true
+}
 
 func (r *Run) scanRuns(visit func(*Run), keepGoing bool) error {
 	app := filepath.Dir(r.dir)
@@ -201,7 +247,9 @@ func (r *Run) scanRuns(visit func(*Run), keepGoing bool) error {
 			}
 			run, err = Load(id)
 			if err != nil {
-				err := ledgerLoadError{id: id, err: err}
+				if _, bounded := err.(ledgerLoadError); !bounded {
+					err = ledgerLoadError{id: id, err: err}
+				}
 				if !keepGoing {
 					return err
 				}

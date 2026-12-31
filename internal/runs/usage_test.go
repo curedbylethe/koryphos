@@ -76,6 +76,31 @@ func TestUsageRejectsInvalidReceipts(t *testing.T) {
 	}
 }
 
+func TestUsageSubsetCounts(t *testing.T) {
+	for _, tc := range []struct {
+		cache, reasoning string
+		reject           bool
+	}{
+		{"subset_of_input", "unknown", true},
+		{"disjoint_from_input", "unknown", false},
+		{"unknown", "subset_of_output", true},
+		{"unknown", "disjoint_from_output", false},
+	} {
+		t.Run(tc.cache+"-"+tc.reasoning, func(t *testing.T) {
+			receipt := usageReceipt("tokens")
+			receipt.CacheSemantic, receipt.ReasoningSemantic = tc.cache, tc.reasoning
+			receipt.CachedInputTokens, receipt.ReasoningTokens = usageValue(int64(1)), usageValue(int64(1))
+			if err := ValidateUsageReceipt(testUsageBinding, receipt); err != nil {
+				t.Fatalf("missing totals: %v", err)
+			}
+			receipt.InputTokens, receipt.OutputTokens = usageValue(int64(0)), usageValue(int64(0))
+			if err := ValidateUsageReceipt(testUsageBinding, receipt); (err != nil) != tc.reject {
+				t.Fatalf("validation = %v, want rejection %t", err, tc.reject)
+			}
+		})
+	}
+}
+
 func TestUsageRequiredWireFields(t *testing.T) {
 	const base = `{"run":"run","task":"task","attempt":2,"launch_id":"launch2","harness":"codex","scope":"attempt","source":"harness","receipt_id":"wire","cache_semantic":"unknown","reasoning_semantic":"unknown","coverage":"complete"`
 	const counter = `,"cumulative":{"generation":"a","baseline":0`

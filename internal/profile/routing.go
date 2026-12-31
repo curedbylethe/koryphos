@@ -542,13 +542,22 @@ func (c Candidate) TransitionBlock(previous Settings, previousBinding string) st
 // PhaseBlock checks an explicitly approved phase change. The manager approves
 // the new phase's configured profile, while account and permission constraints
 // still carry forward.
-func (c Candidate) PhaseBlock(previous Settings, previousBinding string) string {
+func (c Candidate) PhaseBlock(previous Settings, previousBinding, previousInheritedBinding string) string {
+	if previous.Account != c.Settings.Account {
+		return "account_continuity_unverified"
+	}
 	if !preservesProfileIntent(previous, c.Settings) || previous.Harness != c.Settings.Harness ||
 		previous.NativeProfile != c.Settings.NativeProfile || previous.Mode != c.Settings.Mode {
 		return "permission_continuity_unverified"
 	}
-	if previous.Account != c.Settings.Account || (previous.Account != "" && (previousBinding == "" || previousBinding != c.binding)) {
+	if previous.Account != "" && (previousBinding == "" || previousBinding != c.binding) {
 		return "account_continuity_unverified"
+	}
+	if previous.Account == "" && previous.Harness == "codex" {
+		current := c.SessionBinding()
+		if current == "" || previousInheritedBinding != current {
+			return "account_continuity_unverified"
+		}
 	}
 	return ""
 }

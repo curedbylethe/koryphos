@@ -154,6 +154,13 @@ type resultError struct {
 	code  int
 }
 
+type runStatus struct {
+	*runs.Run
+	Objectives             *[]runs.ObjectiveStatus `json:"objectives,omitempty"`
+	ObjectivesError        string                  `json:"objectives_error,omitempty"`
+	objectivesErrorBounded bool
+}
+
 func execute(args []string, stdout, stderr io.Writer, terminal terminalAPI) int {
 	return executeWithInput(args, os.Stdin, stdout, stderr, terminal)
 }
@@ -197,7 +204,15 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 	}
 	if len(args) > 0 && args[0] == "turn" {
 		if err := receiveTurn(args[1:], stdin); err != nil {
-			fmt.Fprintln(stderr, "cannot store turn:", strings.Join(strings.Fields(err.Error()), " "))
+			diagnostic, ok := runs.PublicLedgerLoadError(err)
+			if !ok {
+				if errors.Is(err, runs.ErrLedgerLoad) {
+					diagnostic = "[redacted: incomplete session lookup]"
+				} else {
+					diagnostic = err.Error()
+				}
+			}
+			fmt.Fprintln(stderr, "cannot store turn:", strings.Join(strings.Fields(diagnostic), " "))
 		}
 		return 0
 	}
@@ -225,11 +240,11 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 		err = errors.Join(err, json.NewEncoder(stdout).Encode(redactSessionOutput(value, private, lookupErr)))
 	}
 	if err != nil {
-		redactErr := sessionOutputRedactor(private, lookupErr)
-		if errors.Is(err, runs.ErrLedgerLoad) {
-			redactErr = privateSessionRedactor(private).Replace
+		diagnostic, ok := runs.PublicLedgerLoadError(err)
+		if !ok {
+			diagnostic = sessionOutputRedactor(private, lookupErr)(err.Error())
 		}
-		fmt.Fprintln(stderr, redactErr(err.Error()))
+		fmt.Fprintln(stderr, diagnostic)
 		return code
 	}
 	return 0
@@ -345,13 +360,13 @@ func (c cli) command(args []string) (any, error) {
 				return nil, err
 			}
 			objectives, err := run.Objectives()
-			result := struct {
-				*runs.Run
-				Objectives      *[]runs.ObjectiveStatus `json:"objectives,omitempty"`
-				ObjectivesError string                  `json:"objectives_error,omitempty"`
-			}{Run: run}
+			result := runStatus{Run: run}
 			if err != nil {
-				result.ObjectivesError = err.Error()
+				if pub, ok := runs.PublicLedgerLoadError(err); ok {
+					result.ObjectivesError, result.objectivesErrorBounded = pub, true
+				} else {
+					result.ObjectivesError = err.Error()
+				}
 			} else {
 				result.Objectives = &objectives
 			}

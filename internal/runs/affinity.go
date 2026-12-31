@@ -696,7 +696,7 @@ func (r *Run) reviewHistory() (map[string]taskLocation, error) {
 				continue
 			}
 			if err := checkRunDir(dir); err != nil {
-				return nil, err
+				return nil, ledgerLoadError{id: entry.Name(), err: err}
 			}
 			run, err = readRun(dir, entry.Name())
 			if err != nil {
@@ -716,7 +716,7 @@ func UpdateSessionResponse(stateHome, id string, change func(*Run) error) error 
 		return err
 	}
 	if err := checkRunDir(dir); err != nil {
-		return err
+		return ledgerLoadError{id: id, err: err}
 	}
 	lock, err := lockFile(filepath.Join(filepath.Dir(dir), ".reserve.lock"))
 	if err != nil {
@@ -755,24 +755,25 @@ func (r *Run) SessionTerminalClaimed(taskID, terminalID string) (bool, error) {
 	return claimed, err
 }
 
-// PrivateSessionIDs includes claims made by continuations in other runs.
+// PrivateSessionIDs includes native session IDs recorded in other runs.
 func PrivateSessionIDs(runID string) (map[string]bool, error) {
 	run, err := Load(runID)
 	if err != nil {
 		return nil, err
 	}
 	private := make(map[string]bool)
-	for _, task := range run.Tasks {
-		task.nativeSessions(func(id string) bool {
-			private[id] = true
-			return false
-		})
-	}
-	err = run.scanRuns(func(sibling *Run) {
+	collect := func(sibling *Run) {
 		for _, task := range sibling.Tasks {
-			if task.Session != nil && task.Session.SessionID != "" {
-				private[task.Session.SessionID] = true
-			}
+			task.nativeSessions(func(id string) bool {
+				private[id] = true
+				return false
+			})
+		}
+	}
+	collect(run)
+	err = run.scanRuns(func(sibling *Run) {
+		if sibling != run {
+			collect(sibling)
 		}
 	}, true)
 	return private, err

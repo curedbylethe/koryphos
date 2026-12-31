@@ -427,7 +427,48 @@ func (r *Run) RecordDisposition(id string, request DispositionRequest) error {
 	}
 	slices.Sort(findings)
 	findings = slices.Compact(findings)
+	legacy := request.Decision == "accept" && !request.ExplicitAccept && request.Scope == "" && request.Reviewer == ""
+	if !legacy {
+		request.Revision = strings.ToLower(request.Revision)
+	}
+	var operationDigest string
+	if request.OperationID != "" {
+		request.FindingIDs = findings
+		payload, err := json.Marshal(request)
+		if err != nil {
+			return err
+		}
+		operationDigest = fmt.Sprintf("%x", sha256.Sum256(payload))
+		var replay, conflict bool
+		if err := r.eachRun(func(source *Run) {
+			if source.Repo != r.Repo || source.Attribution == nil {
+				return
+			}
+			for _, d := range source.Attribution.Dispositions {
+				if d.OperationID != request.OperationID {
+					continue
+				}
+				if source.ID == r.ID && d.TaskID == id && d.OperationDigest == operationDigest {
+					replay = true
+				} else {
+					conflict = true
+				}
+			}
+		}); err != nil {
+			return err
+		}
+		if conflict {
+			return fmt.Errorf("operation ID %q was already used with a different payload", request.OperationID)
+		}
+		if replay {
+			return ErrUnchanged
+		}
+	}
+
 	candidate := r.candidate(task.CandidateID)
+	if legacy && candidate.Revision != request.Revision {
+		candidate = ReviewCandidate{}
+	}
 	scope := request.Scope
 	var reviewerEvidence AttemptEvidence
 	var reviewerAttempt int
@@ -455,38 +496,14 @@ func (r *Run) RecordDisposition(id string, request DispositionRequest) error {
 	if scope == "" {
 		scope = "unspecified"
 	}
-	legacy := request.Decision == "accept" && !request.ExplicitAccept && request.Scope == "" && request.Reviewer == ""
-	if !legacy {
-		request.Revision = strings.ToLower(request.Revision)
-	}
-
-	if legacy && candidate.Revision != request.Revision {
-		candidate = ReviewCandidate{}
-	}
-	var operationDigest string
-	if request.OperationID != "" {
-		request.FindingIDs = findings
-		payload, err := json.Marshal(request)
-		if err != nil {
-			return err
-		}
-		operationDigest = fmt.Sprintf("%x", sha256.Sum256(payload))
-	}
-	var replay, conflict, decided bool
+	var decided bool
 	knownFindings := make(map[string]bool)
 	visit := func(source *Run) {
 		if source.Repo != r.Repo || source.Attribution == nil {
 			return
 		}
 		for _, d := range source.Attribution.Dispositions {
-			if request.OperationID != "" && d.OperationID == request.OperationID {
-				if source.ID == r.ID && d.TaskID == id && d.OperationDigest == operationDigest {
-					replay = true
-				} else {
-					conflict = true
-				}
-			}
-			if candidate.ID != "" && d.CandidateID == candidate.ID && d.Scope == scope && conclusive(d.Decision) {
+			if d.CandidateID == candidate.ID && d.Scope == scope && conclusive(d.Decision) {
 				decided = true
 			}
 		}
@@ -496,16 +513,10 @@ func (r *Run) RecordDisposition(id string, request DispositionRequest) error {
 			}
 		}
 	}
-	if request.OperationID != "" || candidate.ID != "" {
+	if candidate.ID != "" {
 		if err := r.eachRun(visit); err != nil {
 			return err
 		}
-	}
-	if conflict {
-		return fmt.Errorf("operation ID %q was already used with a different payload", request.OperationID)
-	}
-	if replay {
-		return ErrUnchanged
 	}
 	if decided && conclusive(request.Decision) {
 		return fmt.Errorf("candidate %q already has a conclusive %s disposition", candidate.ID, scope)

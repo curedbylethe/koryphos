@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -145,29 +146,57 @@ func TestStatusWithDamagedOtherRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(damaged, "run.json"), []byte("{"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	dir, err := runs.Dir("run")
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "run.json")
 	before := readTestFile(t, path)
-	code, stdout, stderr := invoke(f.terminal, "status", "run")
-	var status struct {
-		runs.Run
-		Objectives      json.RawMessage `json:"objectives"`
-		ObjectivesError string          `json:"objectives_error"`
+	const marker = "secret-session-marker"
+	var ledger map[string]json.RawMessage
+	if err := json.Unmarshal(before, &ledger); err != nil {
+		t.Fatal(err)
 	}
-	if err := json.Unmarshal([]byte(stdout), &status); code != 0 || stderr != "" || err != nil ||
-		status.ID != "run" || status.Tasks["implementation"] == nil || status.Objectives != nil ||
-		!strings.Contains(status.ObjectivesError, `load run "damaged"`) {
-		t.Fatalf("status = (%d, %s, %q), decode error %v", code, stdout, stderr, err)
-	}
-	code, stdout, stderr = invoke(f.terminal, "worker", "start", "run", "reviewer", "-brief", f.brief, "-reviews", "implementation")
-	if code != 1 || stdout != "" || !strings.Contains(stderr, `load run "damaged"`) {
-		t.Fatalf("reviewer start = (%d, %s, %q)", code, stdout, stderr)
+	ledger["id"] = json.RawMessage(`"damaged"`)
+	for _, tc := range []struct {
+		field, value, class string
+	}{
+		{"tasks", `{"sibling":{"id":"sibling","state":"` + marker + `"}}`, "invalid ledger state"},
+		{"created_at", `"` + marker + `"`, "invalid ledger format"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			original := ledger[tc.field]
+			ledger[tc.field] = json.RawMessage(tc.value)
+			raw, err := json.Marshal(ledger)
+			ledger[tc.field] = original
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(damaged, "run.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			want := `load run "damaged": ` + tc.class
+			code, stdout, stderr := invoke(f.terminal, "status", "run")
+			var status runStatus
+			if err := json.Unmarshal([]byte(stdout), &status); code != 0 || stderr != "" || err != nil ||
+				status.Run == nil || status.ID != "run" || status.Tasks["implementation"] == nil || status.Objectives != nil ||
+				status.ObjectivesError != want || strings.Contains(stdout, marker) {
+				t.Fatalf("status = (%d, %s, %q), decode error %v", code, stdout, stderr, err)
+			}
+			code, stdout, stderr = invoke(f.terminal, "worker", "start", "run", "reviewer", "-brief", f.brief, "-reviews", "implementation")
+			if code != 1 || stdout != "" || strings.TrimSpace(stderr) != want {
+				t.Fatalf("reviewer start = (%d, %s, %q)", code, stdout, stderr)
+			}
+			code, stdout, stderr = invoke(f.terminal, "turn", os.Getenv("XDG_STATE_HOME"), "run", "implementation",
+				codexPayload(t, "session", "turn", "response"))
+			if code != 0 || stdout != "" || strings.TrimSpace(stderr) != "cannot store turn: "+want {
+				t.Fatalf("turn = (%d, %s, %q)", code, stdout, stderr)
+			}
+			_, loadErr := runs.PrivateSessionIDs("run")
+			if pub, ok := runs.PublicLedgerLoadError(errors.Join(loadErr, transport.ErrIdentity)); ok || pub != "" {
+				t.Fatalf("mixed error qualified as ledger-only: %q", pub)
+			}
+		})
 	}
 	if after := readTestFile(t, path); !bytes.Equal(before, after) {
 		t.Fatal("status or the refused review changed run.json")

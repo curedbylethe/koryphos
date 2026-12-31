@@ -154,6 +154,25 @@ implementation = ['reader', 'second']
 	}
 }
 
+func TestPhaseBlockAccountContinuity(t *testing.T) {
+	for _, key := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"} {
+		t.Setenv(key, "")
+	}
+	candidate := Candidate{Settings: Settings{Harness: "codex"}, accountHome: t.TempDir()}
+	binding := candidate.SessionBinding()
+	if binding == "" || candidate.PhaseBlock(candidate.Settings, "", binding) != "" {
+		t.Fatal("matching inherited binding did not authorize escalation")
+	}
+	if got := candidate.PhaseBlock(candidate.Settings, "", ""); got != "account_continuity_unverified" {
+		t.Fatalf("missing saved inherited binding: %q", got)
+	}
+	previous := candidate.Settings
+	previous.Account = "old-account"
+	if got := candidate.PhaseBlock(previous, "", binding); got != "account_continuity_unverified" {
+		t.Fatalf("changed account: %q", got)
+	}
+}
+
 func TestNestedRouteEscalationCycleFailsParsing(t *testing.T) {
 	root, user, _ := testConfig(t)
 	writeFile(t, user, `

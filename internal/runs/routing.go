@@ -134,6 +134,8 @@ type RouteRecord struct {
 	BriefDigest     string              `json:"brief_digest,omitempty"` // Original instruction for attempt 1.
 	EvidenceRef     string              `json:"evidence_ref,omitempty"`
 
+	InheritedAccountBinding string `json:"inherited_account_binding,omitempty"`
+
 	ReservedBriefDigest     string          `json:"reserved_brief_digest,omitempty"` // Exact contents of the current attempt's brief.
 	AttemptBriefDigests     map[int]string  `json:"attempt_brief_digests,omitempty"`
 	UnconfirmedBriefDigests map[string]bool `json:"unconfirmed_brief_digests"`         // Nil in records written before delivery tracking.

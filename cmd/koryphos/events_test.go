@@ -242,6 +242,96 @@ func TestRunWaitRoutedExitCancelsProcessProbe(t *testing.T) {
 	}
 }
 
+func TestRunWaitPendingResumedExit(t *testing.T) {
+	for _, mode := range []string{"direct", "routed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := fixture(t, 3)
+			configureRunWaitRoutedWorker(t, &f.terminal)
+			args := []string{"worker", "start", "run", "task", "-brief", f.brief}
+			if mode == "routed" {
+				args = append(args, "-category", "implementation")
+			}
+			mustInvoke(t, f.terminal, args...)
+			_, err := updateTask("run", "task", func(task *runs.Task) error {
+				task.Session = &runs.SessionAffinity{Mode: runs.SessionResumed, SessionID: privateSession}
+				entry := task.Attempts[1]
+				entry.Evidence.Timing.Delivered = runs.Observation{}
+				task.SaveAttempt(1, entry)
+				record, err := recordedTerminal(task)
+				if err != nil {
+					return err
+				}
+				record.Dispatch, record.Turn = pending, notStarted
+				return storeTerminal(task, record)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := mustTask(t, "task")
+			if (before.Route != nil) != (mode == "routed") {
+				t.Fatalf("unexpected route for %s mode: %+v", mode, before.Route)
+			}
+			f.terminal.inspectContext = func(_ context.Context, term transport.Terminal, pending bool) (transport.Terminal, error) {
+				if !pending {
+					t.Error("expected a pending terminal")
+				}
+				return sample{status: "exited"}.observe(term, pending)
+			}
+			cursor := readRunEvents(t).Cursor
+			for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
+				ctx, cancel := context.WithCancel(t.Context())
+				timeout, code := time.Second, 130
+				if want == context.DeadlineExceeded {
+					timeout, code = 100*time.Millisecond, deadlineExit
+				}
+				var stopped error
+				f.terminal.processGoneContext = func(probe context.Context, _ transport.ProcessIdentity) (bool, error) {
+					if want == context.Canceled {
+						cancel()
+					}
+					<-probe.Done()
+					stopped = probe.Err()
+					return false, stopped
+				}
+				_, err := (cli{f.terminal}).waitRun(ctx, "run", &cursor, timeout)
+				cancel()
+				var result resultError
+				if !errors.As(err, &result) || result.code != code || !errors.Is(result.error, want) ||
+					!errors.Is(stopped, want) || !reflect.DeepEqual(before, mustTask(t, "task")) {
+					t.Fatalf("wait with %v = %v, process probe stopped with %v", want, err, stopped)
+				}
+			}
+			for _, gone := range []bool{false, true} {
+				f.terminal.processGoneContext = func(_ context.Context, process transport.ProcessIdentity) (bool, error) {
+					if process != testProcess {
+						t.Errorf("checked wrong process: %+v", process)
+					}
+					return gone, nil
+				}
+				page, err := (cli{f.terminal}).waitRun(t.Context(), "run", &cursor, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cursor = page.Cursor
+				task := mustTask(t, "task")
+				record, err := recordedTerminal(task)
+				failedEvent := slices.ContainsFunc(page.Events, func(event runs.Event) bool {
+					return event.Task == "task" && event.Type == "attention" && event.Condition == "worker_failed"
+				})
+				state, invalidation := "uncertain", runs.SessionInvalidation("")
+				if gone {
+					state, invalidation = "failed", runs.SessionMissing
+				}
+				if err != nil || record.ExitVerified != gone || task.State != state ||
+					task.Session.InvalidatedReason != invalidation || failedEvent != gone {
+					t.Fatalf("process gone %t: task %s, session %+v, terminal %+v, events %+v, error %v",
+						gone, task.State, task.Session, record, page.Events, err)
+				}
+			}
+		})
+	}
+}
+
 func TestRunWaitConcurrentObservers(t *testing.T) {
 	f := fixture(t, 2)
 	addRunWaitWorker(t, f, "first")

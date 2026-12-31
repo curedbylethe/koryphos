@@ -420,17 +420,18 @@ func redactSessionOutput(value any, private map[string]bool, lookupErr error) an
 		return publicSessionTask(v, redact, redactTurn)
 	case *runs.Run:
 		return publicSessionRun(v, redact, redactTurn)
-	case struct {
-		*runs.Run
-		Objectives      *[]runs.ObjectiveStatus `json:"objectives,omitempty"`
-		ObjectivesError string                  `json:"objectives_error,omitempty"`
-	}:
+	case runStatus:
 		v.Run = publicSessionRun(v.Run, redact, redactTurn)
-		v.ObjectivesError = privateSessionRedactor(private).Replace(v.ObjectivesError)
+		if v.objectivesErrorBounded {
+			v.ObjectivesError = privateSessionRedactor(private).Replace(v.ObjectivesError)
+		} else {
+			v.ObjectivesError = redact(v.ObjectivesError)
+		}
 		if v.Objectives != nil {
 			objectives := slices.Clone(*v.Objectives)
 			for i := range objectives {
 				objectives[i].CurrentError = redact(objectives[i].CurrentError)
+				objectives[i].ExtraRounds = publicExtraRounds(objectives[i].ExtraRounds, redact)
 			}
 			v.Objectives = &objectives
 		}
@@ -492,7 +493,40 @@ func publicSessionRun(run *runs.Run, redact, redactTurn func(string) string) *ru
 	for id, task := range run.Tasks {
 		public.Tasks[id] = publicSessionTask(task, redact, redactTurn)
 	}
+	if run.Attribution != nil {
+		attribution := *run.Attribution
+		attribution.Candidates = maps.Clone(attribution.Candidates)
+		attribution.Dispositions = slices.Clone(attribution.Dispositions)
+		for i := range attribution.Dispositions {
+			d := &attribution.Dispositions[i]
+			d.FindingIDs = slices.Clone(d.FindingIDs)
+			d.Reason, d.Rule = redact(d.Reason), redact(d.Rule)
+		}
+		attribution.Exceptions = slices.Clone(attribution.Exceptions)
+		for i := range attribution.Exceptions {
+			e := &attribution.Exceptions[i]
+			e.Reason, e.Rule = redact(e.Reason), redact(e.Rule)
+		}
+		attribution.ReviewerLaunches = slices.Clone(attribution.ReviewerLaunches)
+		for i := range attribution.ReviewerLaunches {
+			launch := &attribution.ReviewerLaunches[i]
+			launch.Reason = redact(launch.Reason)
+		}
+		attribution.Defects = slices.Clone(attribution.Defects)
+		attribution.Retries = slices.Clone(attribution.Retries)
+		attribution.Acceptances = slices.Clone(attribution.Acceptances)
+		attribution.PostAcceptanceChecks = slices.Clone(attribution.PostAcceptanceChecks)
+		public.Attribution = &attribution
+	}
 	return &public
+}
+
+func publicExtraRounds(rounds []runs.ExtraRound, redact func(string) string) []runs.ExtraRound {
+	public := slices.Clone(rounds)
+	for i := range public {
+		public[i].Reason = redact(public[i].Reason)
+	}
+	return public
 }
 
 func publicSessionTask(task *runs.Task, redact, redactTurn func(string) string) *runs.Task {
@@ -508,6 +542,7 @@ func publicSessionTask(task *runs.Task, redact, redactTurn func(string) string) 
 	public.Blocker = redact(public.Blocker)
 	public.Report = redact(public.Report)
 	public.StaleReason = redact(public.StaleReason)
+	public.ExtraRounds = publicExtraRounds(task.ExtraRounds, redact)
 	if len(task.Terminal) != 0 {
 		var record terminalRecord
 		if err := json.Unmarshal(task.Terminal, &record); err != nil {

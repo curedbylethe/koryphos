@@ -180,6 +180,74 @@ func TestSessionRedactionWithUnreadableSibling(t *testing.T) {
 	}
 }
 
+func TestSessionRedactsFreshSiblingReceiptsAndAttribution(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	const priorSession = "prior-native-session-marker"
+	task := mustTask(t, "task")
+	response := task.Attempts[1].Response
+	if (task.Session != nil && task.Session.SessionID != "") || response == nil || response.Session != privateSession {
+		t.Fatalf("expected a fresh receipt, got session %+v, response %+v", task.Session, response)
+	}
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		entry := task.Attempts[1]
+		entry.PriorTurns = append(entry.PriorTurns, runs.ResponseTurn{
+			Session: priorSession, Turn: "earlier", Terminal: entry.Response.Terminal,
+		})
+		task.SaveAttempt(1, entry)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, f.terminal, "run", "create", "other")
+	mustInvoke(t, f.terminal, "worker", "start", "other", "work", "-brief", f.brief, "-sandbox", "read-only")
+	text := "diagnostic " + privateSession + " " + priorSession
+	payload := codexPayload(t, "other-session", text, text, "new follow-up instruction")
+	if code, out, stderr := invoke(f.terminal, "turn", os.Getenv("XDG_STATE_HOME"), "other", "work", payload); code != 0 ||
+		out != "" || stderr != "" {
+		t.Fatalf("turn = (%d, %q, %q)", code, out, stderr)
+	}
+	mustInvoke(t, f.terminal, "worker", "report", "other", "work")
+	mustInvoke(t, f.terminal, "worker", "review", "other", "work", "-revision", f.revision,
+		"-decision", "exception", "-reason", text, "-rule", text)
+	f.terminal.read = func(transport.Terminal) (string, error) { return text, nil }
+	for _, args := range [][]string{
+		{"status", "other"},
+		{"worker", "inspect", "other", "work"},
+		{"result", "other", "work"},
+		{"worker", "result", "other", "work"},
+	} {
+		code, out, stderr := invoke(f.terminal, args...)
+		if code != 0 || stderr != "" || strings.Contains(out, privateSession) || strings.Contains(out, priorSession) ||
+			!strings.Contains(out, "diagnostic [redacted session] [redacted session]") {
+			t.Fatalf("%v = (%d, %s, %q)", args, code, out, stderr)
+		}
+	}
+	checkAttribution := func(want string) {
+		t.Helper()
+		code, out, stderr := invoke(f.terminal, "status", "other")
+		var status runStatus
+		err := json.Unmarshal([]byte(out), &status)
+		if code != 0 || stderr != "" || err != nil || status.Run == nil || status.Attribution == nil ||
+			len(status.Attribution.Dispositions) != 1 || len(status.Attribution.Exceptions) != 1 {
+			t.Fatalf("status = (%d, %s, %q), decode %v", code, out, stderr, err)
+		}
+		d, e := status.Attribution.Dispositions[0], status.Attribution.Exceptions[0]
+		if d.Reason != want || d.Rule != want || e.Reason != want || e.Rule != want {
+			t.Fatalf("attribution = %+v, %+v", d, e)
+		}
+	}
+	checkAttribution("diagnostic [redacted session] [redacted session]")
+	mustInvoke(t, f.terminal, "run", "create", "damaged")
+	dir, err := runs.Dir("damaged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "run.json"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	checkAttribution("[redacted: incomplete session lookup]")
+}
+
 func TestSessionRunProbeRedactsPrivateDiagnostics(t *testing.T) {
 	for _, probeErr := range []error{transport.ErrProtocol, errors.New("temporary probe failure")} {
 		t.Run(probeErr.Error(), func(t *testing.T) {

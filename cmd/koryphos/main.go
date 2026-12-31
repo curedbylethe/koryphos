@@ -320,7 +320,7 @@ func (c cli) command(args []string) (any, error) {
 	case "status", "resume":
 		if len(args) == 2 && positional(args[1]) {
 			if args[0] == "resume" {
-				return c.resume(args[1])
+				return c.checkRoutedExits(args[1]).resume(args[1])
 			}
 			run, err := runs.Load(args[1])
 			if err != nil {
@@ -357,7 +357,7 @@ func (c cli) command(args []string) (any, error) {
 		}
 	case "worker":
 		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {
-			return c.worker(args[1], args[2], args[3], args[4:])
+			return c.checkRoutedExits(args[2]).worker(args[1], args[2], args[3], args[4:])
 		}
 	}
 	return nil, errors.New("invalid command or positionals, see koryphos help")

@@ -1,8 +1,10 @@
 package runs
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -129,8 +131,40 @@ type RouteRecord struct {
 	Predecessor     string              `json:"predecessor,omitempty"`
 	LaunchClaimID   string              `json:"launch_claim_id"`
 	Cause           string              `json:"cause,omitempty"`
-	BriefDigest     string              `json:"brief_digest,omitempty"`
+	BriefDigest     string              `json:"brief_digest,omitempty"` // Original instruction for attempt 1.
 	EvidenceRef     string              `json:"evidence_ref,omitempty"`
+
+	AttemptBriefDigests map[int]string `json:"attempt_brief_digests,omitempty"`
+}
+
+// InstructionDigest identifies the original brief before profile text or a handoff is added.
+func InstructionDigest(brief string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(brief))))
+}
+
+func (task *Task) InstructionDigest() string {
+	if task.Route == nil {
+		return ""
+	}
+	if digest := task.Route.AttemptBriefDigests[task.Attempt]; digest != "" {
+		return digest
+	}
+	if task.Attempt == 1 {
+		return task.Route.BriefDigest
+	}
+	return ""
+}
+
+// SaveInstructionDigest records the current attempt's original brief in the route snapshot.
+func (task *Task) SaveInstructionDigest(digest string) {
+	if task.Route == nil {
+		return
+	}
+	record := *task.Route
+	record.AttemptBriefDigests = make(map[int]string, len(task.Route.AttemptBriefDigests)+1)
+	maps.Copy(record.AttemptBriefDigests, task.Route.AttemptBriefDigests)
+	record.AttemptBriefDigests[task.Attempt] = digest
+	task.Route = &record
 }
 
 type RouteDecision struct {

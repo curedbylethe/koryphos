@@ -62,18 +62,24 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		var settings profile.Settings
-		if err := json.Unmarshal(task.Config, &settings); err != nil {
-			return nil, fmt.Errorf("read recorded worker settings: %w", err)
-		}
-		brief = prepareBrief(settings, brief)
 		if *next != 0 {
 			task, err = c.followUp(runID, task, *next, brief, *overBudget)
 			if err != nil {
 				return nil, err
 			}
+			return c.dispatchReservedBrief(runID, task)
 		}
-		return c.dispatch(runID, task, brief)
+		if digest := task.InstructionDigest(); digest != "" {
+			if digest != runs.InstructionDigest(brief) {
+				return nil, errors.New("brief differs from the reserved brief")
+			}
+			return c.dispatchReservedBrief(runID, task)
+		}
+		prepared, err := prepareRecordedBrief(task, brief)
+		if err != nil {
+			return nil, err
+		}
+		return c.dispatch(runID, task, prepared)
 	case "wait":
 		timeout := set.Duration("timeout", 30*time.Second, "maximum wait")
 		if err := parse(set, args); err != nil {
@@ -145,9 +151,13 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 	}
 }
 
-func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget string) (*runs.Task, error) {
+func (c cli) followUp(runID string, task *runs.Task, next int, instruction, overBudget string) (*runs.Task, error) {
 	if task.Attempt+1 != next || (task.State != "active" && task.State != "blocked" && task.State != "uncertain") {
 		return nil, errors.New("expected next attempt on a live task")
+	}
+	brief, err := prepareRecordedBrief(task, instruction)
+	if err != nil {
+		return nil, err
 	}
 	for attempt := 1; attempt <= task.Attempt; attempt++ {
 		if attempt < task.Attempt && task.Attempts[attempt].Brief == "" {
@@ -196,6 +206,7 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 		if err := run.FollowUp(current, brief, overBudget); err != nil {
 			return err
 		}
+		current.SaveInstructionDigest(runs.InstructionDigest(instruction))
 		entry := current.Attempts[current.Attempt]
 		entry.Evidence.ReservedRevision = revision
 		current.SaveAttempt(current.Attempt, entry)
@@ -441,6 +452,9 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		remaining := task.Route.AttemptBudget - task.Route.AttemptsUsed
 		action := runs.RouteTransition(task.Route.Policy, task.Route.ExplicitProfile, remaining, evidence, time.Now())
 		reason := string(outcome)
+		if next.evidence.DeliveryUncertain && action != "stop" {
+			action, reason = "stop", string(runs.UnconfirmedDelivery)
+		}
 		if remaining <= 0 && outcome == runs.StartupFailure {
 			reason = "attempt_budget_exhausted"
 		}
@@ -458,6 +472,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		next = routeContinuation{previous: saved, ref: runID + "/" + task.ID, action: action, evidence: evidence}
 		reservation.ID = routeSuccessorID(taskID, next.ref, saved.Route.AttemptsUsed+1)
 		reservation.Replaces = next.ref
+		request.RequireRoutedTrust = true
 		rechecked, err := profile.ResolveRoute(context.Background(), project, worktree, request)
 		if err != nil {
 			return nil, err
@@ -523,10 +538,13 @@ func (c cli) startCandidate(runID string, request runs.Reservation, selection ro
 	if task.State == "blocked" || task.State == "failed" || task.State == "uncertain" {
 		return taskResult(task, nil, attentionExit)
 	}
-	// The reservation may have added a compact handoff bound to this task.
+	return c.dispatchReservedBrief(runID, task)
+}
+
+func (c cli) dispatchReservedBrief(runID string, task *runs.Task) (*runs.Task, error) {
 	content, err := os.ReadFile(task.Brief)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read reserved brief: %w", err)
 	}
 	return c.dispatch(runID, task, string(content))
 }
@@ -544,6 +562,14 @@ func settingsFlags(set *flag.FlagSet, prefix string, s *profile.Settings) {
 	set.StringVar(&s.Placement, prefix+"placement", "", "terminal placement")
 	set.StringVar(&s.NativeProfile, prefix+"native-profile", "", "harness profile")
 	set.IntVar(&s.Concurrency, prefix+"concurrency", 0, "profile concurrency")
+}
+
+func prepareRecordedBrief(task *runs.Task, brief string) (string, error) {
+	var settings profile.Settings
+	if err := json.Unmarshal(task.Config, &settings); err != nil {
+		return "", fmt.Errorf("read recorded worker settings: %w", err)
+	}
+	return prepareBrief(settings, brief), nil
 }
 
 func prepareBrief(settings profile.Settings, brief string) string {

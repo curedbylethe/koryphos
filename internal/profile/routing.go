@@ -171,39 +171,64 @@ func (cfg *config) parsePolicy(node string, table map[string]any) error {
 	return nil
 }
 
+// EscalationDestination computes the category and phase for a policy edge.
+// A target matching the requested phase keeps the current category.
+func (p RoutePolicy) EscalationDestination(category, phase string) (string, string) {
+	if p.EscalateTo == "remediation" && phase == InitialPhase {
+		return category, "remediation"
+	}
+	if p.EscalateTo != "" && p.EscalateTo != phase {
+		category = p.EscalateTo
+	}
+	return category, phase
+}
+
 func (cfg config) checkRouteCycles() error {
-	// Global edges apply to initial categories, with the destination acting as
-	// an endpoint unless it has an edge of its own.
-	nodes := append([]string{"", "remediation"}, categories...)
-	nodes = append(nodes, slices.Sorted(maps.Keys(cfg.policies))...)
-	for _, start := range nodes {
-		seen := map[string]bool{}
-		for node := start; ; {
-			if seen[node] {
-				return fmt.Errorf("routing escalation cycle at %q", node)
+	type node struct{ category, phase string }
+	active, done := map[node]bool{}, map[node]bool{}
+	var visit func(node) error
+	visit = func(from node) error {
+		if active[from] {
+			return fmt.Errorf("routing escalation cycle at %q", from.category+"/"+from.phase)
+		}
+		if done[from] {
+			return nil
+		}
+		active[from] = true
+		policy := cfg.routePolicy(from.category, from.phase)
+		var phases []string
+		if policy.OnDefect == "escalate" {
+			phases = append(phases, "remediation")
+		}
+		if policy.OnReviewEscalation == "escalate" {
+			phases = append(phases, "review")
+		}
+		// Check explicitly configured targets even with escalation disabled.
+		if len(phases) == 0 && policy.EscalateTo != "" {
+			phases = append(phases, from.phase)
+		}
+		for _, phase := range phases {
+			category, phase := policy.EscalationDestination(from.category, phase)
+			to := node{category, phase}
+			if to == from && policy.EscalateTo == "" {
+				continue // An implicit continuation within a phase cannot escalate.
 			}
-			seen[node] = true
-			category, phase, nested := strings.Cut(node, "/")
-			if !nested {
-				phase = InitialPhase
+			if err := visit(to); err != nil {
+				return err
 			}
-			target := cfg.routePolicy(category, phase).EscalateTo
-			if target == "" {
-				break
+		}
+		delete(active, from)
+		done[from] = true
+		return nil
+	}
+	for _, category := range append([]string{""}, categories...) {
+		for _, phase := range []string{InitialPhase, "remediation", "review"} {
+			if err := visit(node{category, phase}); err != nil {
+				return err
 			}
-			node = cfg.escalationNode(category, target)
 		}
 	}
 	return nil
-}
-
-func (cfg config) escalationNode(category, target string) string {
-	if oneOf(target, "remediation", "review") {
-		if _, ok := cfg.policies[category+"/"+target]; ok {
-			return category + "/" + target
-		}
-	}
-	return target
 }
 
 func (cfg config) isRouted(category, phase string) bool {
@@ -274,6 +299,7 @@ func (p *RoutePolicy) apply(patch policyPatch) {
 type RouteRequest struct {
 	Profile            *string
 	Category, Phase    string
+	RequireRoutedTrust bool
 	Invocation, Worker Settings
 }
 
@@ -289,6 +315,7 @@ type Candidate struct {
 	Reason    string            `json:"reason,omitempty"`
 
 	binary, accountHome, binding string
+	homeDigest                   [sha256.Size]byte
 	preflightErr                 error
 }
 
@@ -334,7 +361,7 @@ func buildRoute(root string, request RouteRequest) (RoutePlan, error) {
 	policy := user.routePolicy(category, phase)
 	plan := RoutePlan{
 		Category: category, Phase: phase, Policy: policy, Source: "default",
-		Routed: user.isRouted(category, phase), Explicit: request.Profile != nil,
+		Routed: request.RequireRoutedTrust || user.isRouted(category, phase), Explicit: request.Profile != nil,
 	}
 	for _, node := range []string{"", category, phase, category + "/" + phase} {
 		if _, ok := user.policies[node]["max_attempts"]; ok {
@@ -389,6 +416,7 @@ func buildRoute(root string, request RouteRequest) (RoutePlan, error) {
 			}
 			accounts[s.Account] = account{candidate.accountHome, candidate.binding}
 		}
+		candidate.homeDigest = previewHomeDigest(candidate.accountHome, s.Harness)
 		plan.Candidates = append(plan.Candidates, candidate)
 	}
 	return plan, nil
@@ -506,11 +534,24 @@ func (c Candidate) PhaseBlock(previous Settings, previousBinding string) string 
 	return ""
 }
 
+func previewHomeDigest(home, harness string) [sha256.Size]byte {
+	if home == "" && harness == "codex" {
+		home = os.Getenv("CODEX_HOME")
+		if home == "" {
+			if userHome, err := os.UserHomeDir(); err == nil {
+				home = filepath.Join(userHome, ".codex")
+			}
+		}
+	}
+	return sha256.Sum256([]byte(home))
+}
+
 func (c Candidate) PreviewToken() string {
 	public, _ := json.Marshal(c)
 	digest := sha256.New()
 	digest.Write(public)
 	digest.Write([]byte("\x00" + c.binary + "\x00" + c.binding))
+	digest.Write(c.homeDigest[:])
 	return fmt.Sprintf("%x", digest.Sum(nil))
 }
 

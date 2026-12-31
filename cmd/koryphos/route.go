@@ -15,6 +15,7 @@ import (
 
 	"github.com/curedbylethe/koryphos/internal/profile"
 	"github.com/curedbylethe/koryphos/internal/runs"
+	"github.com/curedbylethe/koryphos/internal/transport"
 )
 
 type routeFlags struct {
@@ -191,10 +192,16 @@ func chooseRoute(plan profile.RoutePlan, next routeContinuation, runID, taskID, 
 			}
 		case next.action == "escalate":
 			blocked = candidate.PhaseBlock(previous.Settings, previous.AccountBinding)
-		case baseline != nil:
-			blocked = candidate.TransitionBlock(baseline.Settings, baseline.Binding())
 		case previous != nil && !plan.Explicit:
 			blocked = candidate.PhaseBlock(previous.Settings, previous.AccountBinding)
+		}
+		if blocked == "" && baseline != nil {
+			blocked = candidate.TransitionBlock(baseline.Settings, baseline.Binding())
+		}
+		if next.evidence.DeliveryUncertain && !plan.Explicit &&
+			(candidate.Status == "unavailable" || (previous != nil && candidate.Name != previous.SelectedProfile)) {
+			add(candidate, "stop", string(runs.UnconfirmedDelivery), next.evidence)
+			return s
 		}
 		if blocked != "" {
 			add(candidate, "stop", blocked, runs.RouteEvidence{Outcome: runs.AuthPermissionRequired})
@@ -212,9 +219,7 @@ func chooseRoute(plan profile.RoutePlan, next routeContinuation, runID, taskID, 
 			if !legacyReplacement && next.action != "retry" &&
 				runs.RouteTransition(policy, plan.Explicit, s.Remaining, evidence, time.Time{}) == "fallback" {
 				add(candidate, "skip", candidate.Reason, evidence)
-				if baseline == nil {
-					baseline = candidate
-				}
+				baseline = candidate
 				if next.action != "escalate" {
 					s.Source = "policy_fallback"
 				}
@@ -296,7 +301,10 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown strin
 	if prior != nil && prior.Version != runs.RouteVersion {
 		return routeContinuation{}, errors.New("unsupported predecessor route version")
 	}
+	record, recordErr := recordedTerminal(previous)
+	next.evidence.DeliveryUncertain = routeDeliveryUncertain(previous, record)
 	if prior != nil {
+		request.RequireRoutedTrust = true
 		if request.Category == "" {
 			request.Category = prior.Category
 		}
@@ -325,13 +333,10 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown strin
 	if cooldown != "" && outcome != runs.RateLimitReached {
 		return routeContinuation{}, errors.New("-cooldown-until requires -cause rate_limit_reached")
 	}
-	evidence := runs.RouteEvidence{Outcome: outcome, Reference: because, Confirmed: true, ManagerConfirmed: true, ReviewEscalation: review}
+	evidence := runs.RouteEvidence{Outcome: outcome, Reference: because, Confirmed: true, ManagerConfirmed: true,
+		ReviewEscalation: review, DeliveryUncertain: next.evidence.DeliveryUncertain}
 	if review {
 		evidence.Outcome = ""
-	}
-	record, recordErr := recordedTerminal(previous)
-	if record.Dispatch == sending {
-		evidence.DeliveryUncertain = true
 	}
 	launchEvidence := c.routeLaunchEvidence(previous)
 	switch outcome {
@@ -353,15 +358,17 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown strin
 	}
 	phaseTransition := outcome == runs.ConfirmedDefect || review
 	if (phaseTransition || (outcome == runs.RateLimitReached && record.Dispatch == submitted)) && !evidence.DeliveryUncertain {
-		digest := prior.BriefDigest
+		digest := previous.InstructionDigest()
+		instruction := brief
 		if digest == "" {
 			content, err := os.ReadFile(previous.Brief)
 			if err != nil {
 				return routeContinuation{}, errors.New("cannot verify the predecessor brief")
 			}
-			digest = routeBriefDigest(string(content))
+			digest = runs.InstructionDigest(string(content))
+			instruction = prepareBrief(prior.Settings, brief)
 		}
-		if digest == routeBriefDigest(brief) {
+		if digest == runs.InstructionDigest(instruction) {
 			return routeContinuation{}, errors.New("this transition requires a new bounded brief")
 		}
 	}
@@ -379,20 +386,49 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown strin
 		if !explicitPhase || request.Phase != want {
 			return routeContinuation{}, fmt.Errorf("manager escalation requires explicit -phase %s", want)
 		}
-		category := prior.Category
-		if target := prior.Policy.EscalateTo; target != "" && target != want {
-			category = target
-		}
+		category, phase := prior.Policy.EscalationDestination(prior.Category, want)
 		if request.Category != prior.Category && request.Category != category {
 			return routeContinuation{}, errors.New("category does not match the recorded escalation target")
 		}
-		request.Category = category
+		request.Category, request.Phase = category, phase
 	} else if request.Phase != prior.Phase || request.Category != prior.Category {
 		if !phaseTransition || next.action != "stop" {
 			return routeContinuation{}, errors.New("only an authorized escalation may change category or phase")
 		}
 	}
 	return next, nil
+}
+
+const routeProcessExitUnverified = "recorded worker process exit could not be verified"
+
+// checkRoutedExits guards the terminal observations used by dispatch and resume.
+func (c cli) checkRoutedExits(runID string) cli {
+	adapter := c.terminal
+	c.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+		observed, err := adapter.inspect(terminal, pending)
+		if err != nil || observed.Status != "exited" {
+			return observed, err
+		}
+		run, err := runs.Load(runID)
+		if err != nil {
+			return observed, err
+		}
+		for _, task := range run.Tasks {
+			if task.Route == nil {
+				continue
+			}
+			record, err := recordedTerminal(task)
+			if err != nil || !sameTerminal(record.Terminal, observed) {
+				continue
+			}
+			record.Terminal = observed
+			if !c.routeWorkerStopped(record) {
+				return observed, fmt.Errorf("%w: %s", transport.ErrIdentity, routeProcessExitUnverified)
+			}
+		}
+		return observed, nil
+	}
+	return c
 }
 
 func (c cli) routeWorkerStopped(record terminalRecord) bool {
@@ -409,12 +445,18 @@ func (c cli) routeWorkerStopped(record terminalRecord) bool {
 	return gone && err == nil
 }
 
+func routeDeliveryUncertain(task *runs.Task, record terminalRecord) bool {
+	timing := task.Attempts[task.Attempt].Evidence.Timing
+	return record.Dispatch == sending || (record.Dispatch != pending && record.Dispatch != submitted &&
+		!timing.DispatchAt.IsZero() && timing.Delivered.At.IsZero())
+}
+
 func (c cli) routeLaunchEvidence(task *runs.Task) runs.RouteEvidence {
 	record, err := recordedTerminal(task)
 	evidence := runs.RouteEvidence{Reference: task.Route.LaunchClaimID}
 	entry := task.Attempts[task.Attempt]
 	switch {
-	case record.Dispatch == sending:
+	case routeDeliveryUncertain(task, record):
 		evidence.DeliveryUncertain = true
 	case err != nil || task.State == "uncertain" || task.State == "stale":
 		evidence.ExecutionUncertain = true
@@ -435,10 +477,6 @@ func (c cli) routeLaunchEvidence(task *runs.Task) runs.RouteEvidence {
 	return evidence
 }
 
-func routeBriefDigest(brief string) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(brief))))
-}
-
 func routeAdmission(selection routeSelection, next routeContinuation, runID, taskID, brief string) *runs.RouteAdmission {
 	plan := selection.Plan
 	if next.previous != nil && next.previous.Route == nil {
@@ -453,7 +491,7 @@ func routeAdmission(selection routeSelection, next routeContinuation, runID, tas
 		Phase: plan.Phase, Policy: plan.Policy, CandidateOrder: plan.Policy.Profiles,
 		CandidateIndex: selection.index, SelectedProfile: candidate.Name, SelectionSource: selection.Source,
 		ExplicitProfile: plan.Explicit, Settings: candidate.Settings, Sources: candidate.Sources,
-		AttemptBudget: selection.budget, AccountBinding: candidate.Binding(), BriefDigest: routeBriefDigest(brief),
+		AttemptBudget: selection.budget, AccountBinding: candidate.Binding(), BriefDigest: runs.InstructionDigest(brief),
 	}
 	for _, decision := range selection.Decisions {
 		if decision.Action == "skip" {
@@ -534,6 +572,11 @@ func (c cli) launchClaimedWorker(runID, taskID, pane, cwd string, dir *os.File, 
 		record := terminalRecord{Terminal: terminal, Dispatch: pending, Turn: notStarted}
 		if terminal.ID != "" && c.terminal.process != nil {
 			record.ProcessIdentity = c.terminal.process(terminal.ID)
+		}
+		if terminal.ID != "" && terminal.Status == "exited" && !c.routeWorkerStopped(record) {
+			record.Status = "unknown"
+			task.State, task.Blocker = "uncertain", routeProcessExitUnverified+". Run resume to reconcile the worker"
+			return storeTerminal(task, record)
 		}
 		switch {
 		case launchErr != nil || terminal.ID == "":

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/curedbylethe/koryphos/internal/runs"
 	"github.com/curedbylethe/koryphos/internal/transport"
@@ -199,13 +200,38 @@ profiles = ['second']
 		if name != workerName("run", "repair") || tree != f.repo || harness != "codex" {
 			t.Fatalf("recovery lookup = %s, %s, %s", name, tree, harness)
 		}
-		return transport.Terminal{Name: name, ID: "recovered", Status: "idle", State: "idle"}, nil
+		return transport.Terminal{Name: name, ID: "recovered", Status: "idle", State: "idle", Sequence: "10"}, nil
 	}
 	f.terminal.inspect = echoTerminal
 	mustInvoke(t, f.terminal, "resume", "run")
 	if task := mustTask(t, "repair"); task.State != "active" || task.Route.LaunchClaimID != "run/repair" ||
 		!strings.Contains(string(task.Terminal), "recovered") || launches != 1 {
 		t.Fatalf("claim recovery = %+v, spawned %d", task, launches)
+	}
+	reserved, err := os.ReadFile(mustTask(t, "repair").Brief)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sends := 0
+	f.terminal.send = func(terminal transport.Terminal, brief string, _ time.Duration) (transport.Terminal, error) {
+		sends++
+		if terminal.ID != "recovered" || brief != string(reserved) || !strings.Contains(brief, "Routing handoff") {
+			t.Fatalf("recovered send used the wrong terminal or brief: %s %q", terminal.ID, brief)
+		}
+		return terminal, nil
+	}
+	send := []string{"worker", "send", "run", "repair", "-brief"}
+	if code, _, diagnostic := invoke(f.terminal, append(slices.Clone(send), f.brief)...); code != 1 ||
+		!strings.Contains(diagnostic, "brief differs from the reserved brief") || sends != 0 {
+		t.Fatalf("changed brief = %d, %q, sends %d", code, diagnostic, sends)
+	}
+	if err := os.WriteFile(repair, []byte("\n Repair the confirmed defect in the authorized worktree and rerun the failing check. \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, f.terminal, append(send, repair)...)
+	record, err := recordedTerminal(mustTask(t, "repair"))
+	if err != nil || record.Dispatch != submitted || sends != 1 {
+		t.Fatalf("recovered delivery = %+v, %v, sends %d", record, err, sends)
 	}
 }
 
@@ -246,4 +272,246 @@ func TestRouteRateLimitRequiresReconciledSameBinding(t *testing.T) {
 		task.Route.Cause != "rate_limit_reached" || task.Route.AttemptsUsed != 2 || launches != 2 {
 		t.Fatalf("same-account rate transition = %+v, launches %d", task, launches)
 	}
+}
+
+func editRouteFixture(t *testing.T, edit func(string) string) {
+	t.Helper()
+	path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "koryphos", "config.toml")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(edit(string(before))), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func routeCatalog(t *testing.T, slug string) {
+	t.Helper()
+	bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' '%s'\n", fmt.Sprintf(`{"models":[{"slug":%q}]}`, slug))
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRouteEscalationCannotSkipReaderToWriter(t *testing.T) {
+	f := fixture(t, 3)
+	writeRouteFixture(t, "on_defect = 'escalate'", `
+[profiles.writer]
+account = 'team'
+sandbox = 'workspace-write'
+model = 'writer-model'
+[routing.implementation.remediation]
+profiles = ['second', 'writer']
+on_unavailable = 'fallback'
+`)
+	editRouteFixture(t, func(config string) string {
+		return strings.Replace(config, "'read-only'", "'workspace-write'", 1)
+	})
+	launches := 0
+	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		launches++
+		return transport.Terminal{ID: name, Status: "exited"}, nil
+	}
+	checkWorkerResult(t, f.terminal, attentionExit, "task", "terminal exited",
+		"worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+	routeCatalog(t, "writer-model")
+	code, _, diagnostic := invoke(f.terminal, "worker", "start", "run", "repair",
+		"-brief", nextBrief(t, f.brief, 2), "-replaces", "task", "-phase", "remediation",
+		"-cause", "confirmed_defect", "-because", "check:defect")
+	if code != attentionExit || !strings.Contains(diagnostic, "permission_continuity_unverified") || launches != 1 {
+		t.Fatalf("escalation = %d %q, launches %d", code, diagnostic, launches)
+	}
+	run, err := runs.Load("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decisions := run.RouteDecisions[len(run.RouteDecisions)-2:]
+	if decisions[0].Action != "skip" || decisions[0].Candidate != "second" ||
+		decisions[1].Action != "stop" || decisions[1].Candidate != "writer" {
+		t.Fatalf("escalation decisions = %+v", decisions)
+	}
+}
+
+func TestRouteUnverifiedExitKeepsWriterOwnership(t *testing.T) {
+	for _, processErr := range []error{nil, errors.New("process check failed")} {
+		name := "alive"
+		if processErr != nil {
+			name = "unverified"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := fixture(t, 3)
+			writeRouteFixture(t, "on_startup_failure = 'fallback'", "")
+			editRouteFixture(t, func(config string) string {
+				return strings.ReplaceAll(config, "'read-only'", "'workspace-write'")
+			})
+			launches := 0
+			f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+				launches++
+				return transport.Terminal{ID: name, Status: "exited"}, nil
+			}
+			f.terminal.process = func(string) transport.ProcessIdentity { return testProcess }
+			gone := false
+			f.terminal.processGone = func(process transport.ProcessIdentity) (bool, error) {
+				if process != testProcess {
+					t.Fatalf("checked wrong process: %+v", process)
+				}
+				if gone {
+					return true, nil
+				}
+				return false, processErr
+			}
+			checkWorkerResult(t, f.terminal, attentionExit, "task", "",
+				"worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+			if task := mustTask(t, "task"); task.State != "uncertain" {
+				t.Fatalf("unverified exit released ownership: %+v", task)
+			}
+			run, err := runs.Load("run")
+			if err != nil {
+				t.Fatal(err)
+			}
+			last := run.RouteDecisions[len(run.RouteDecisions)-1]
+			if last.Action != "stop" || last.Evidence.Outcome != runs.UncertainExecution {
+				t.Fatalf("unverified exit decision = %+v", last)
+			}
+			f.terminal.inspect = sample{status: "exited"}.observe
+			mustInvoke(t, f.terminal, "resume", "run")
+			if task := mustTask(t, "task"); task.State != "uncertain" {
+				t.Fatalf("resume released ownership before exit verification: %+v", task)
+			}
+			args := []string{"worker", "start", "run", "other", "-brief", f.brief}
+			if code, _, diagnostic := invoke(f.terminal, args...); code != 1 ||
+				!strings.Contains(diagnostic, "task") || launches != 1 {
+				t.Fatalf("competing writer = %d %q, launches %d", code, diagnostic, launches)
+			}
+			gone = true
+			mustInvoke(t, f.terminal, "resume", "run")
+			if task := mustTask(t, "task"); task.State != "failed" {
+				t.Fatalf("verified exit still holds ownership: %+v", task)
+			}
+		})
+	}
+}
+
+func TestRouteReplacementDoesNotSubstituteUnconfirmedBrief(t *testing.T) {
+	f := fixture(t, 3)
+	writeRouteFixture(t, "on_unavailable = 'fallback'", "")
+	routeCatalog(t, "first-model")
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = echoTerminal
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, errors.New("interrupted submission")
+	}
+	checkWorkerResult(t, f.terminal, attentionExit, "task", "submission is unconfirmed",
+		"worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+	f.terminal.inspect = sample{status: "exited"}.observe
+	mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "worker stopped")
+	routeCatalog(t, "second-model")
+	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		t.Error("automatically substituted the unconfirmed brief")
+		return transport.Terminal{ID: name, Status: "exited"}, nil
+	}
+	code, _, diagnostic := invoke(f.terminal, "worker", "start", "run", "next", "-replaces", "task", "-brief", f.brief)
+	if code != attentionExit || !strings.Contains(diagnostic, "unconfirmed_delivery") {
+		t.Fatalf("replacement = %d %q", code, diagnostic)
+	}
+}
+
+func TestRouteSingletonEscalationEnforcesRoutedTrust(t *testing.T) {
+	f := fixture(t, 3)
+	writeRouteFixture(t, "on_defect = 'escalate'\nescalate_to = 'mechanical'", "")
+	editRouteFixture(t, func(config string) string {
+		config = strings.Replace(config, "max_attempts = 2", "max_attempts = 3", 1)
+		return strings.Replace(config, "[categories]", "[categories]\nmechanical = 'second'", 1)
+	})
+	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		return transport.Terminal{ID: name, Status: "exited"}, nil
+	}
+	checkWorkerResult(t, f.terminal, attentionExit, "task", "terminal exited",
+		"worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+	project := filepath.Join(f.repo, ".koryphos.toml")
+	override := []byte("[profiles.second]\nworkflow = 'project'\n")
+	if err := os.WriteFile(project, override, 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"worker", "start", "run", "repair", "-brief", nextBrief(t, f.brief, 2),
+		"-replaces", "task", "-phase", "remediation", "-cause", "confirmed_defect", "-because", "check:defect"}
+	if code, _, diagnostic := invoke(f.terminal, args...); code != 1 ||
+		!strings.Contains(diagnostic, "trusted routed setting") {
+		t.Fatalf("singleton escalation = %d %q", code, diagnostic)
+	}
+	if err := os.Remove(project); err != nil {
+		t.Fatal(err)
+	}
+	checkWorkerResult(t, f.terminal, attentionExit, "repair", "terminal exited", args...)
+	if task := mustTask(t, "repair"); task.Route == nil || task.Route.Category != "mechanical" ||
+		task.Route.Phase != "remediation" || task.Route.SelectedProfile != "second" {
+		t.Fatalf("singleton escalation chose the wrong destination: %+v", task.Route)
+	}
+	if err := os.WriteFile(project, override, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, diagnostic := invoke(f.terminal, "worker", "start", "run", "descendant", "-brief", f.brief,
+		"-replaces", "repair"); code != 1 || !strings.Contains(diagnostic, "trusted routed setting") {
+		t.Fatalf("singleton descendant = %d %q", code, diagnostic)
+	}
+}
+
+func TestRouteTokenBindsUnverifiableAccountHome(t *testing.T) {
+	f := fixture(t, 3)
+	home := writeRouteFixture(t, "on_unavailable = 'fallback'", "")
+	t.Setenv("OPENAI_BASE_URL", "https://provider.invalid")
+	routeCatalog(t, "first-model")
+	preview := readRoutePreview(t, f.terminal, "profiles", "route", "-category", "implementation")
+	if preview.Route.Token == "" {
+		t.Fatalf("missing preview token: %+v", preview)
+	}
+	other := t.TempDir()
+	editRouteFixture(t, func(config string) string { return strings.Replace(config, home, other, 1) })
+	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		t.Error("stale token launched with a different account home")
+		return transport.Terminal{ID: name, Status: "exited"}, nil
+	}
+	code, output, diagnostic := invoke(f.terminal, "worker", "start", "run", "task", "-brief", f.brief,
+		"-category", "implementation", "-route-token", preview.Route.Token)
+	if code != 1 || !strings.Contains(diagnostic, "route decision changed") ||
+		strings.Contains(output+diagnostic, home) || strings.Contains(output+diagnostic, other) {
+		t.Fatalf("stale token = %d, %s, %q", code, output, diagnostic)
+	}
+	routeCatalog(t, "second-model")
+	code, output, diagnostic = invoke(f.terminal, "profiles", "route", "-category", "implementation")
+	if code != 0 || !strings.Contains(output, "account_continuity_unverified") ||
+		strings.Contains(output+diagnostic, other) {
+		t.Fatalf("unverified continuity = %d, %s, %q", code, output, diagnostic)
+	}
+}
+
+func TestRouteEscalationRequiresNewBriefAfterFollowUp(t *testing.T) {
+	f := fixture(t, 3)
+	writeRouteFixture(t, "on_defect = 'escalate'\nescalate_to = 'remediation'", "")
+	editRouteFixture(t, func(config string) string {
+		return strings.Replace(config, "[profiles.first]", "[profiles.first]\nworkflow = 'trusted'", 1)
+	})
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = sample{state: "idle", seq: "10"}.observe
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+	followUp := nextBrief(t, f.brief, 2)
+	mustInvoke(t, f.terminal, "worker", "send", "run", "task", "-next", "2", "-brief", followUp)
+	f.terminal.inspect = sample{status: "exited"}.observe
+	mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "worker stopped")
+	args := []string{"worker", "start", "run", "repair", "-replaces", "task", "-phase", "remediation",
+		"-cause", "confirmed_defect", "-because", "check:defect", "-brief"}
+	if code, _, diagnostic := invoke(f.terminal, append(slices.Clone(args), followUp)...); code != 1 ||
+		!strings.Contains(diagnostic, "requires a new bounded brief") {
+		t.Fatalf("repeated current brief = %d %q", code, diagnostic)
+	}
+	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		return transport.Terminal{ID: name, Status: "exited"}, nil
+	}
+	checkWorkerResult(t, f.terminal, attentionExit, "repair", "terminal exited", append(args, f.brief)...)
 }

@@ -152,3 +152,18 @@ implementation = ['reader', 'second']
 		t.Fatalf("routed account gate = %+v, %v", stopped, err)
 	}
 }
+
+func TestNestedRouteEscalationCycleFailsParsing(t *testing.T) {
+	root, user, _ := testConfig(t)
+	writeFile(t, user, `
+[routing.implementation.remediation]
+on_defect = 'escalate'
+escalate_to = 'mechanical'
+[routing.mechanical.remediation]
+on_defect = 'escalate'
+escalate_to = 'implementation'
+`, 0600)
+	if _, err := List(root); err == nil || !strings.Contains(err.Error(), "escalation cycle") {
+		t.Fatalf("nested escalation cycle = %v", err)
+	}
+}

@@ -84,8 +84,9 @@ limit. Preview the actual start and inspect `session.mode` and its reason.
 
 A reported Codex task can still hold its native session. Close the prior
 session and wait for process exit. Koryphos checks other recorded holders
-across runs. Without a recorded process identity, an explicitly missing
-terminal can clear the lock check. For `session_missing`, check the receipt,
+across runs. Without a recorded process identity, only an explicitly missing
+terminal clears the lock check; a legacy terminal reporting `exited` stays
+unverifiable. For `session_missing`, check the receipt,
 predecessor state and live holders. If the lock is live or unverifiable,
 `-fallback-fresh` can start a separate conversation before any uncertain
 delivery. Review work always starts fresh. `review_isolation` rejects

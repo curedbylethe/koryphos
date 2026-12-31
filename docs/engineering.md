@@ -1,9 +1,10 @@
 # Set up the engineering tools
 
 Use this procedure on macOS after [installing Koryphos](../README.md#install).
-The engineering check requires Koryphos v0.2.0 or a build that includes
-`doctor -engineering`. Run `koryphos doctor -h` and look for `-engineering`
-before continuing.
+The basic engineering check requires Koryphos v0.2.0 or newer. The
+profile-scoped `-engineering -profile` steps require a build that supports
+combining those flags; v0.2.0 rejects `-profile` with `-engineering`. Run
+`koryphos doctor -h` before continuing.
 
 Keep cmux Nightly and the stable manager available while testing an upgrade.
 Finish active runs with the binary that created them. Older binaries can
@@ -31,8 +32,9 @@ the provider does not offer. `unverified` needs a separate check. Inspect
 each entry even when the command succeeds. A config entry cannot prove a
 service works or that a worker loaded it.
 
-Run the profile-scoped check from a Git checkout. Use a configured profile
-name, or pass `-profile ""` to resolve the default profile.
+Run the profile-scoped check from a Git checkout with a build that supports
+combining `-engineering` and `-profile`. Use a configured profile name, or
+pass `-profile ""` to resolve the default profile.
 
 ```sh
 koryphos doctor -engineering -profile default
@@ -73,11 +75,14 @@ produce local probe logs.
 After approval, repeat the Engentic command with `--apply` in place of
 `--dry-run`. Preview Tokless again against the resulting configuration.
 Apply the same tool selection by dropping Tokless's `--dry-run`. Restart
-the harness and check the new session.
+the harness and check the new session. Return to a Git checkout before
+running the profile-scoped Koryphos check, using a build that supports
+`-engineering` with `-profile`.
 
 ```sh
 engentic doctor
 tokless doctor
+cd /path/to/git/checkout
 koryphos doctor -engineering -profile default
 ```
 
@@ -118,8 +123,10 @@ because ownership checks and review budgets cannot span state directories.
 Never move an active objective between them.
 
 Defer `[categories]` in the shared user configuration until every 0.1.1
-manager that uses it is retired. Changing `XDG_STATE_HOME` alone leaves
-both CLIs reading the same user configuration.
+manager that uses it is retired. Defer category profile arrays and
+`[routing]` tables until every v0.2.0 manager sharing that file is retired,
+because v0.2.0 decodes string category mappings only. Changing
+`XDG_STATE_HOME` alone leaves both CLIs reading the same user configuration.
 
 Upgrade the CLI through the original package manager or repeat the
 [Go installation](configuration.md#install-with-go). Check `koryphos version`

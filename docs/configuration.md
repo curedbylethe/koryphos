@@ -125,9 +125,12 @@ it before adding `[categories]`. Version 0.1.1 rejects that table during
 profile resolution, even when it uses a separate state directory.
 
 Add `[categories]` to the user file, normally
-`$HOME/.config/koryphos/config.toml`. A string keeps v0.2.0 single-profile
-selection, including the legacy merge of user and project settings for the
-selected profile. A nonempty array opts into routing in the listed order.
+`$HOME/.config/koryphos/config.toml`. When no global, category or phase
+routing policy applies, a string keeps v0.2.0 single-profile selection,
+including the legacy merge of user and project settings for the selected
+profile. An applicable routing policy activates routed resolution even for
+a string mapping and enforces trusted user-profile restrictions. A nonempty
+array opts into routing in the listed order.
 
 | Category value | Example | Resolution |
 | --- | --- | --- |
@@ -267,7 +270,7 @@ harness. Routed preflight can check an explicitly selected Antigravity model.
 
 | Harness | Cross-task session affinity |
 | --- | --- |
-| `codex` | Supported via `codex resume <SESSION_ID>`. Koryphos checks that the predecessor process and any other recorded Codex holders have exited. If process identity is absent, a missing terminal can establish exit. |
+| `codex` | Supported via `codex resume <SESSION_ID>`. Koryphos checks that the predecessor process and any other recorded Codex holders have exited. Without process identity, only an explicitly missing terminal clears the check; a legacy terminal reporting `exited` stays unverifiable. |
 | `claude` | Supported via `claude --resume <SESSION_ID>`. |
 | `opencode` | `harness_unsupported` |
 | `opencode-native` | `harness_unsupported` |

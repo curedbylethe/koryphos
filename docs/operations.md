@@ -251,9 +251,10 @@ implementation and review receipts.
 A finished Codex turn or saved report can leave the conversation locked.
 Close the prior Codex session and wait for its process to exit before
 reusing it. Koryphos checks recorded holders across runs. When a process
-identity exists, Koryphos verifies process exit. Otherwise an explicitly
-missing terminal can clear the lock check. A live or unverifiable holder
-blocks reuse with `session_missing`. When the preview can use
+identity exists, Koryphos verifies process exit. Otherwise only an
+explicitly missing terminal clears the lock check; a legacy terminal
+reporting `exited` without process identity remains unverifiable. A live or
+unverifiable holder blocks reuse with `session_missing`. When the preview can use
 `-fallback-fresh`, it reports `codex_session_running` or
 `codex_session_unverifiable` as the reason and uses a separate conversation.
 An uncertain launch or delivery still needs reconciliation before retry.

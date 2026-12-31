@@ -50,7 +50,8 @@ concurrency = 6
 
 # Routing is opt-in. Uncomment these tables only in the user config.
 # Define the referenced profiles in that same file. A string keeps legacy
-# single-profile selection. An array opts into routing in the listed order.
+# single-profile selection only when no routing policy applies. An array or
+# applicable routing policy activates routed resolution in the listed order.
 # [categories]
 # documentation = "engineer"
 # implementation = ["engineer", "oc-engineer"]

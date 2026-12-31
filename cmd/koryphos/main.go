@@ -22,7 +22,7 @@ const exitHelp = `Exit codes
   0    Command completed. For wait, the turn finished.
   1    Command error.
   3    Worker needs attention or command execution failed.
-  124  A wait or command execution deadline passed.
+  124  Deadline passed while waiting for a worker or running a command.
   130  Command execution interrupted.
 Worker attention and wait deadlines include the task on stdout. Command execution failures with saved evidence include the result on stdout.`
 

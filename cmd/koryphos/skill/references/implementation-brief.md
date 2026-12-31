@@ -9,8 +9,10 @@
 - Files this worker owns and work assigned elsewhere
 - Trusted inputs, approved tools and permissions, and actions that need a decision
 - Any explicitly authorized local command argv, checkout, timeout and expected evidence
-- Checks to run, evidence to return and candidate revision to report
-- For remediation, confirmed finding IDs, disposition and evidence reference
+- Worker-owned checks, evidence to return and candidate revision to report
+- Manager-owned checks, evidence for the reviewer, and mandatory or deferred gates
+- Conditions that invalidate evidence, including revision, dirty checkout, environment and dependency changes
+- For remediation, consolidated finding IDs and evidence, shared root causes, earlier decisions and rejected findings, and expected regression coverage
 - Commit policy and who owns review and publishing
 
 Request a final message with the outcome, commit, check results, remaining

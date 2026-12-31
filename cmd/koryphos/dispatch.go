@@ -239,9 +239,6 @@ func (c cli) dispatch(runID string, task *runs.Task, brief string) (*runs.Task, 
 
 func (c cli) submit(runID string, task *runs.Task, record terminalRecord, ready transport.Terminal, brief string, deadline time.Time) (*runs.Task, error) {
 	// Commit dispatch intent before the only call that can submit input.
-	record.Terminal, record.Dispatch = ready, sending
-	record.BaselineState, record.BaselineSequence = ready.State, ready.Sequence
-	record.Turn = notStarted
 	var invalidated runs.SessionInvalidation
 	change := func(run *runs.Run) error {
 		current := run.Tasks[task.ID]
@@ -265,7 +262,12 @@ func (c cli) submit(runID string, task *runs.Task, record terminalRecord, ready 
 				current.InvalidateSession(invalidated)
 				return nil
 			}
+		} else if err := validateTaskEffortBounds(current); err != nil {
+			return err
 		}
+		record.Terminal, record.Dispatch = ready, sending
+		record.BaselineState, record.BaselineSequence = ready.State, ready.Sequence
+		record.Turn = notStarted
 		applyObservation(current, &record, nil)
 		entry := current.Attempts[current.Attempt]
 		if entry.Evidence.Timing.DispatchAt.IsZero() {

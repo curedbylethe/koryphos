@@ -58,6 +58,16 @@ type routePreview struct {
 	Route     routeSelection `json:"route"`
 }
 
+func (v routePreview) hasGuidance() bool {
+	return v.Guidance != "" ||
+		slices.ContainsFunc(v.Route.Plan.Candidates, func(candidate profile.Candidate) bool {
+			return candidate.Settings.Guidance != ""
+		}) ||
+		slices.ContainsFunc(v.Route.Decisions, func(decision runs.RouteDecision) bool {
+			return decision.Profile != nil && decision.Profile.Settings.Guidance != ""
+		})
+}
+
 type routeSelection struct {
 	Plan      profile.RoutePlan    `json:"plan"`
 	Selected  string               `json:"selected_profile,omitempty"`
@@ -243,13 +253,19 @@ func chooseRoute(plan profile.RoutePlan, next routeContinuation, runID, taskID, 
 	return s
 }
 
+func routePlanFingerprint(plan profile.RoutePlan) string {
+	h := sha256.New()
+	policy, _ := json.Marshal(plan.Policy)
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%t\x00%t\x00%t\x00%s",
+		plan.Category, plan.Phase, plan.Source, plan.Routed, plan.Explicit, plan.BudgetConfigured, policy)
+	for _, candidate := range plan.Candidates {
+		fmt.Fprintf(h, "\x00%s", candidate.PreviewToken())
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
 func sameRoutePlan(first, second profile.RoutePlan) bool {
-	before, _ := json.Marshal(first.Policy)
-	after, _ := json.Marshal(second.Policy)
-	return string(before) == string(after) && first.Category == second.Category && first.Phase == second.Phase &&
-		slices.EqualFunc(first.Candidates, second.Candidates, func(a, b profile.Candidate) bool {
-			return a.PreviewToken() == b.PreviewToken()
-		})
+	return routePlanFingerprint(first) == routePlanFingerprint(second)
 }
 
 func routeToken(selection routeSelection, next routeContinuation, worktree string) string {
@@ -608,11 +624,12 @@ func routeAdmission(selection routeSelection, next routeContinuation, runID, tas
 		return nil
 	}
 	candidate := plan.Candidates[selection.index]
+	storedSettings := sanitizeStoredSettings(candidate.Settings, plan.AccountHomes())
 	record := runs.RouteRecord{
 		Version: runs.RouteVersion, ID: runID + "/" + taskID, Category: plan.Category,
 		Phase: plan.Phase, Policy: plan.Policy, CandidateOrder: plan.Policy.Profiles,
 		CandidateIndex: selection.index, SelectedProfile: candidate.Name, SelectionSource: selection.Source,
-		ExplicitProfile: plan.Explicit, Settings: candidate.Settings, Sources: candidate.Sources,
+		ExplicitProfile: plan.Explicit, Settings: storedSettings, Sources: candidate.Sources,
 		AttemptBudget: selection.budget, AccountBinding: candidate.Binding(), BriefDigest: runs.InstructionDigest(brief),
 		UnconfirmedBriefDigests: next.unconfirmedBriefs, DeliveryReconciliation: next.deliveryReconciliation,
 	}
@@ -636,7 +653,7 @@ func routeAdmission(selection routeSelection, next routeContinuation, runID, tas
 		record.Cause = "review_escalation"
 	}
 	record.EvidenceRef = next.evidence.Reference
-	return &runs.RouteAdmission{Record: record, Decisions: selection.Decisions,
+	return &runs.RouteAdmission{Record: record, Decisions: sanitizeStoredRouteDecisions(selection.Decisions, plan.AccountHomes()),
 		Previous: next.previous, Action: next.action, Evidence: next.evidence}
 }
 
@@ -648,7 +665,7 @@ func routeStop(runID string, selection routeSelection, dryRun, routed bool) (any
 		}
 	}
 	if !dryRun && routed {
-		if err := runs.LogRouteDecisions(runID, selection.Decisions); err != nil {
+		if err := runs.LogRouteDecisions(runID, sanitizeStoredRouteDecisions(selection.Decisions, selection.Plan.AccountHomes())); err != nil {
 			return nil, err
 		}
 	}

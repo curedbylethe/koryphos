@@ -490,9 +490,11 @@ Without `-tree` the reviewer starts in your present checkout. `-sandbox read-onl
 
 Give the reviewer the exact commit, acceptance criteria and in-scope sources of input. Use the [review brief](../cmd/koryphos/skill/references/review-brief.md) for the full review and targeted rounds.
 
+Assign checks before dispatch and pass applicable manager-owned evidence to the reviewer. Consolidate findings that share a root cause, carry forward rejected findings and escalate persistent disagreements. See [verification ownership and remediation](../cmd/koryphos/skill/references/economical-execution.md#assign-verification-before-dispatch).
+
 The budget is one full review and up to two targeted reviews per objective. A replacement, new reviewer or new commit carries the same budget. Each reviewer start or follow-up uses a round. A reviewer that fails or retires without reporting frees its latest round. Use `koryphos status RUN` to read `objectives`, including rounds, any override reasons and the accepted commit. If `objectives_error` appears instead, another run in the state directory could not be read. Repair or restore that run before you rely on the rounds. If `current` is false, acceptance is out of date. Read `current_error` if Git could not verify it.
 
-The manager decides on each finding before remediation. Give targeted reviewers the original findings, the fix diff, affected behavior, criteria and earlier decisions. If a second finding has the same root cause, change the rule behind both findings. If real blockers remain at the budget, keep the verdict at changes required. Simplify the change, narrow scope or escalate. Record a reason with `-over-budget` on a reviewer start or follow-up for any extra round.
+The manager decides on each finding before remediation. Give targeted reviewers the original findings, the fix diff, affected behavior, criteria and earlier decisions. If real blockers remain at the budget, keep the verdict at changes required. Simplify the change, narrow scope or escalate. Record a reason with `-over-budget` on a reviewer start or follow-up for any extra round.
 
 Using the budget never approves work. Verify the report, Git state and full commit SHA before running `koryphos worker review RUN TASK -revision SHA`. Check uncommitted work separately. A moved reviewed branch can invalidate dependent evidence.
 

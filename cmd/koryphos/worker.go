@@ -230,6 +230,9 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 		if current == nil || !sameSnapshot(current, task) || current.Tree != task.Tree || current.Branch != task.Branch {
 			return errors.New("worker changed while verifying follow-up eligibility")
 		}
+		if err := validateTaskEffortBounds(current); err != nil {
+			return err
+		}
 		observeWorkerCompletion(current, currentRecord)
 		history := current.Attempts[current.Attempt]
 		history.Evidence.Outcome, history.Evidence.Blockers = workerOutcome(current, currentRecord)
@@ -488,16 +491,28 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	project := routeProject(worktree, common)
 	plan, err := profile.ResolveRoute(context.Background(), project, worktree, request)
 	if err != nil {
+		if session.Predecessor != "" && errors.Is(err, profile.ErrEffortBounds) {
+			return nil, fmt.Errorf("%w: %w", runs.SessionSettingsChanged, err)
+		}
 		return nil, err
 	}
 	if session.Predecessor != "" && plan.Category == "review" {
 		return nil, runs.SessionReviewIsolation
 	}
 	if session.Predecessor != "" {
-		session.Resolution = &runs.SessionResolution{
-			Phase: plan.Phase, RequireRoutedTrust: request.RequireRoutedTrust,
-			Invocation: request.Invocation, Worker: request.Worker,
+		res := &runs.SessionResolution{
+			ExplicitProfile:    request.Profile != nil,
+			Category:           request.Category,
+			Phase:              plan.Phase,
+			RequireRoutedTrust: request.RequireRoutedTrust,
+			Invocation:         request.Invocation,
+			Worker:             request.Worker,
+			PlanFingerprint:    routePlanFingerprint(plan),
 		}
+		if request.Profile != nil {
+			res.Profile = *request.Profile
+		}
+		session.Resolution = res
 	}
 	selection := chooseRoute(plan, next, runID, taskID, worktree)
 	if target := run.Tasks[*reviews]; target != nil {
@@ -542,7 +557,9 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	for {
 		task, startErr := c.startCandidate(runID, reservation, selection, next, targetPane, cwd, dir)
 		if session.Predecessor != "" {
-			return c.finishSessionStart(runID, reservation, selection, next, targetPane, task, startErr)
+			return c.finishSessionStart(runID, reservation, selection, next, targetPane, task, startErr, func() (profile.RoutePlan, error) {
+				return profile.ResolveRoute(context.Background(), routeProject(worktree, common), worktree, request)
+			})
 		}
 		if task == nil || task.Route == nil || startErr == nil {
 			return task, startErr
@@ -616,7 +633,7 @@ func (c cli) startCandidate(runID string, request runs.Reservation, selection ro
 			return nil, errors.New(check.Detail)
 		}
 	}
-	config, err := json.Marshal(settings)
+	config, err := json.Marshal(sanitizeStoredSettings(settings, selection.Plan.AccountHomes()))
 	if err != nil {
 		return nil, err
 	}
@@ -704,6 +721,23 @@ func prepareRecordedBrief(task *runs.Task, brief string) (string, error) {
 		return "", fmt.Errorf("read recorded worker settings: %w", err)
 	}
 	return prepareBrief(settings, brief), nil
+}
+
+func validateTaskEffortBounds(task *runs.Task) error {
+	var recorded profile.Settings
+	if len(task.Config) != 0 {
+		if err := json.Unmarshal(task.Config, &recorded); err != nil {
+			return fmt.Errorf("read recorded worker settings: %w", err)
+		}
+	}
+	name := recorded.Profile
+	if producer := task.Attempts[1].Evidence.Producer.Profile; producer != "" {
+		name = producer
+	}
+	if task.Route != nil && task.Route.SelectedProfile != "" {
+		name = task.Route.SelectedProfile
+	}
+	return profile.ValidateCurrentEffortBounds(name, recorded)
 }
 
 func prepareBrief(settings profile.Settings, brief string) string {

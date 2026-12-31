@@ -167,7 +167,7 @@ func (r *Run) checkTreeOwnership(tree, access string, check ownershipCheck) (wor
 }
 
 func (r *Run) eachRun(visit func(*Run)) error {
-	return r.scanRuns(visit, false)
+	return scanRuns(filepath.Dir(r.dir), r, visit, false)
 }
 
 // ErrLedgerLoad marks a failure while loading a run ledger.
@@ -227,10 +227,12 @@ func PublicLedgerLoadError(err error) (string, bool) {
 	return strings.Join(messages, "; "), true
 }
 
-func (r *Run) scanRuns(visit func(*Run), keepGoing bool) error {
-	app := filepath.Dir(r.dir)
+func scanRuns(app string, current *Run, visit func(*Run), keepGoing bool) error {
 	entries, err := os.ReadDir(app)
 	if err != nil {
+		if current == nil && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 	var failed error
@@ -238,11 +240,26 @@ func (r *Run) scanRuns(visit func(*Run), keepGoing bool) error {
 		if !entry.IsDir() {
 			continue
 		}
-		run := r
-		if id := entry.Name(); id != r.ID {
+		run := current
+		if id := entry.Name(); current == nil || id != current.ID {
 			dir := filepath.Join(app, id)
-			// A run may be created concurrently, but its first ledger is empty.
+			// A run may be created concurrently before its ledger is renamed into
+			// place, and stateHome/opencode holds per-worker harness state rather
+			// than runs. A populated run directory with worker/command artifacts
+			// but no ledger still signals incomplete run evidence.
 			if _, err := os.Lstat(filepath.Join(dir, ledgerName)); errors.Is(err, os.ErrNotExist) {
+				populated, popErr := missingLedgerInEstablishedRun(dir)
+				if popErr != nil || populated {
+					if popErr != nil {
+						err = ledgerLoadError{id: id, err: popErr}
+					} else {
+						err = ledgerLoadError{id: id, err: err}
+					}
+					if !keepGoing {
+						return err
+					}
+					failed = errors.Join(failed, err)
+				}
 				continue
 			}
 			run, err = Load(id)
@@ -260,6 +277,25 @@ func (r *Run) scanRuns(visit func(*Run), keepGoing bool) error {
 		visit(run)
 	}
 	return failed
+}
+
+func missingLedgerInEstablishedRun(dir string) (bool, error) {
+	items, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, item := range items {
+		name := item.Name()
+		if strings.HasSuffix(name, ".brief") || strings.HasSuffix(name, ".response") ||
+			strings.HasSuffix(name, ".argv.json") || strings.HasSuffix(name, ".stdout") ||
+			strings.HasSuffix(name, ".stderr") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func worktreeHolder(runID string, task *Task) error {

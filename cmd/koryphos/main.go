@@ -37,7 +37,7 @@ var helpTopics = []helpTopic{
 	{"init", "", "Create a project configuration file.", false},
 	{"doctor", "", "Check the local terminal connection, a worker profile, or the standard engineering setup.", true},
 	{"profiles", "", "List worker profiles or preview a route.", false},
-	{"profiles list", "", "List the available worker profiles.", false},
+	{"profiles list", "", "List the available worker profiles.", true},
 	{"profiles route", "", "Preview routing and local preflight without launching a worker.", true},
 	{"skill", "", "Use skill install to copy the companion skill.", false},
 	{"skill install", "DIR", "Install the companion skill in a new directory.", false},
@@ -161,6 +161,12 @@ type runStatus struct {
 	objectivesErrorBounded bool
 }
 
+type doctorResult struct {
+	Transport string          `json:"transport"`
+	Available map[string]bool `json:"available"`
+	*profile.CheckResult
+}
+
 func execute(args []string, stdout, stderr io.Writer, terminal terminalAPI) int {
 	return executeWithInput(args, os.Stdin, stdout, stderr, terminal)
 }
@@ -178,6 +184,8 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 			switch topic.name {
 			case "doctor":
 				_, err = c.command([]string{"doctor", "-h"})
+			case "profiles list":
+				_, err = profilesList(helpArgs)
 			case "profiles route":
 				_, err = profilesRoute(helpArgs)
 			case "run create":
@@ -235,6 +243,8 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 	var lookupErr error
 	if runID := sessionOutputRun(args); positional(runID) {
 		private, lookupErr = runs.PrivateSessionIDs(runID)
+	} else if runID == "" && outputHasGuidance(value) {
+		private, lookupErr = runs.AllPrivateSessionIDs()
 	}
 	if err == nil || result.value != nil {
 		err = errors.Join(err, json.NewEncoder(stdout).Encode(redactSessionOutput(value, private, lookupErr)))
@@ -294,11 +304,7 @@ func (c cli) command(args []string) (any, error) {
 			_, lookupErr := profile.Executable(name)
 			available[name] = lookupErr == nil
 		}
-		result := struct {
-			Transport string          `json:"transport"`
-			Available map[string]bool `json:"available"`
-			*profile.CheckResult
-		}{Transport: evidence, Available: available}
+		result := doctorResult{Transport: evidence, Available: available}
 		if !profileSelected {
 			return result, transportErr
 		}
@@ -320,24 +326,22 @@ func (c cli) command(args []string) (any, error) {
 			return nil, resultError{transportErr, result, 1}
 		}
 		return result, nil
-	case "init", "profiles":
-		if args[0] == "profiles" && len(args) >= 2 && args[1] == "route" {
-			return profilesRoute(args[2:])
-		}
-		if (args[0] == "init" && len(args) == 1) ||
-			(args[0] == "profiles" && len(args) == 2 && args[1] == "list") {
+	case "init":
+		if len(args) == 1 {
 			root, err := gitRoot(".")
 			if err != nil {
 				return nil, err
 			}
-			if args[0] == "init" {
-				return initProject(root)
+			return initProject(root)
+		}
+	case "profiles":
+		if len(args) >= 2 {
+			switch args[1] {
+			case "list":
+				return profilesList(args[2:])
+			case "route":
+				return profilesRoute(args[2:])
 			}
-			names, err := profile.List(root)
-			if names == nil {
-				names = []string{}
-			}
-			return names, err
 		}
 	case "skill":
 		if len(args) == 3 && args[1] == "install" && positional(args[2]) {
@@ -396,6 +400,28 @@ func (c cli) command(args []string) (any, error) {
 		}
 	}
 	return nil, errors.New("invalid command or positionals, see koryphos help")
+}
+
+func profilesList(args []string) (any, error) {
+	set := flags("profiles list")
+	details := set.Bool("details", false, "show resolved settings, sources, and validation for each profile")
+	tree := set.String("tree", ".", "worker Git worktree")
+	if err := parse(set, args); err != nil {
+		return nil, err
+	}
+	worktree, err := gitRoot(*tree)
+	if err != nil {
+		return nil, err
+	}
+	repo, err := gitCommon(worktree)
+	if err != nil {
+		return nil, err
+	}
+	root := routeProject(worktree, repo)
+	if !*details {
+		return profile.List(root)
+	}
+	return profile.InspectAll(root)
 }
 
 func positional(value string) bool {
@@ -491,11 +517,11 @@ func createRun(id string, args []string) (*runs.Run, error) {
 		return nil, err
 	}
 	if set.NFlag() == 0 {
-		settings, err := profile.Resolve(root, "default", profile.Settings{}, profile.Settings{})
+		concurrency, err := profile.DefaultConcurrency(root)
 		if err != nil {
 			return nil, err
 		}
-		*limit = settings.Concurrency
+		*limit = concurrency
 	}
 	if *limit < 1 {
 		return nil, errors.New("run limit must be positive")

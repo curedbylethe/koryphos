@@ -56,6 +56,8 @@ type SessionBinding struct {
 	AccountBinding string           `json:"account_binding,omitempty"`
 	Model          string           `json:"model,omitempty"`
 	Effort         string           `json:"effort,omitempty"`
+	MinimumEffort  string           `json:"minimum_effort,omitempty"`
+	MaximumEffort  string           `json:"maximum_effort,omitempty"`
 	Speed          string           `json:"speed,omitempty"`
 	Sandbox        string           `json:"sandbox,omitempty"`
 	NativeProfile  string           `json:"native_profile,omitempty"`
@@ -81,12 +83,17 @@ type SessionAffinity struct {
 	Resolution        *SessionResolution  `json:"resolution,omitempty"`
 }
 
-// SessionResolution preserves the explicit overrides used to resolve a resumed worker.
+// SessionResolution preserves the explicit selection, overrides, and route plan
+// fingerprint used to resolve a resumed or fallback worker.
 type SessionResolution struct {
+	ExplicitProfile    bool             `json:"explicit_profile,omitempty"`
+	Profile            string           `json:"profile,omitempty"`
+	Category           string           `json:"category,omitempty"`
 	Phase              string           `json:"phase,omitempty"`
 	RequireRoutedTrust bool             `json:"require_routed_trust,omitempty"`
 	Invocation         profile.Settings `json:"invocation,omitzero"`
 	Worker             profile.Settings `json:"worker,omitzero"`
+	PlanFingerprint    string           `json:"plan_fingerprint,omitempty"`
 }
 
 // SessionAdmission carries launch intent. Reserve computes the binding from the
@@ -140,6 +147,7 @@ func sessionBinding(repo string, task *Task, account string) SessionBinding {
 func (b SessionBinding) withSettings(s profile.Settings, account string) SessionBinding {
 	b.Harness, b.Account, b.AccountBinding = s.Harness, s.Account, account
 	b.Model, b.Effort, b.Speed = s.Model, s.Effort, s.Speed
+	b.MinimumEffort, b.MaximumEffort = s.MinimumEffort, s.MaximumEffort
 	b.Sandbox, b.NativeProfile, b.Mode = s.Sandbox, s.NativeProfile, s.Mode
 	b.Skill, b.Workflow = s.Skill, s.Workflow
 	return b
@@ -314,13 +322,13 @@ func (r *Run) planSession(task *Task, request SessionAdmission, now time.Time) (
 	if loc.task != nil && loc.task.Command == nil {
 		plan.LineageRoot = sessionRoot(loc)
 	}
+	plan.Resolution = request.Resolution
 	if reason != "" {
 		plan.Mode, plan.Reason, plan.InvalidatedReason = SessionFallbackFresh, fallbackReason, reason
 		return plan, loc.task, nil
 	}
 	plan.Mode, plan.Reason = SessionResumed, "eligible"
 	plan.SessionID = loc.task.Attempts[loc.task.Attempt].Response.Session
-	plan.Resolution = request.Resolution
 	plan.ReuseCount = r.sessionReuseCount(history, plan.LineageRoot, plan.SessionID) + 1
 	plan.ExpiresAt = sessionActivity(loc.task).Add(SessionIdleTTL)
 	return plan, loc.task, nil
@@ -633,7 +641,7 @@ func (source *Task) freshFallback(r *Run, task *Task, admission SessionAdmission
 	return &SessionAffinity{
 		Mode: SessionFallbackFresh, Predecessor: r.ID + "/" + source.ID, Reason: "resume_failed",
 		LineageRoot: r.ID + "/" + task.ID, InvalidatedReason: source.Session.InvalidatedReason,
-		Binding: sessionBinding(r.Repo, task, admission.AccountBinding),
+		Binding: sessionBinding(r.Repo, task, admission.AccountBinding), Resolution: source.Session.Resolution,
 	}
 }
 
@@ -781,19 +789,41 @@ func PrivateSessionIDs(runID string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	private := make(map[string]bool)
-	collect := func(sibling *Run) {
-		for _, task := range sibling.Tasks {
+	return privateSessionIDs(filepath.Dir(run.dir), run)
+}
+
+// AllPrivateSessionIDs includes native session IDs from every saved run.
+func AllPrivateSessionIDs() (map[string]bool, error) {
+	home, err := stateHome()
+	if err != nil {
+		return nil, err
+	}
+	app, err := stateAppDir(home)
+	if err != nil {
+		return nil, err
+	}
+	return privateSessionIDs(app, nil)
+}
+
+func privateSessionIDs(app string, current *Run) (map[string]bool, error) {
+	var private map[string]bool
+	collect := func(run *Run) {
+		for _, task := range run.Tasks {
 			task.nativeSessions(func(id string) bool {
+				if private == nil {
+					private = make(map[string]bool)
+				}
 				private[id] = true
 				return false
 			})
 		}
 	}
-	collect(run)
-	err = run.scanRuns(func(sibling *Run) {
-		if sibling != run {
-			collect(sibling)
+	if current != nil {
+		collect(current)
+	}
+	err := scanRuns(app, current, func(run *Run) {
+		if run != current {
+			collect(run)
 		}
 	}, true)
 	return private, err

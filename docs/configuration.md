@@ -101,6 +101,9 @@ inherit it. Put flags after the run and task IDs.
 | `mode` | `interactive` for all workers. |
 | `model` | Optional for Codex, Claude Code and the OpenCode harnesses. Required for Antigravity. For OpenCode and OpenCode Native, use a `provider/model` reference, optionally with a `#variant` suffix. |
 | `effort` | Codex accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Claude Code accepts `low`, `medium`, `high`, `xhigh`, `max`. The chosen model can restrict these values. For the OpenCode harnesses, `effort` names the model variant, requires `model`, and must match any `#variant` in `model`; the harness rejects an unavailable variant at launch. |
+| `minimum_effort` | Optional inclusive lower bound for `codex` and `claude`. Set it in the user file. |
+| `maximum_effort` | Optional inclusive upper bound for `codex` and `claude`. Set it in the user file. |
+| `guidance` | Optional advisory preferences for any harness. Set a non-empty single-line or multiline string in the user file. Koryphos rejects values over 4096 bytes or with disallowed control characters. |
 | `speed` | Codex only. Omit to use the Codex tier setting. `normal` selects the default tier, and `fast` requires support from the model and account. |
 | `sandbox` | Use the values in the permissions table. |
 | `placement` | `tab` by default, or `right` or `down` for a split. |
@@ -117,6 +120,63 @@ override them.
 Koryphos opens tabs and splits without taking focus. It uses the current cmux
 pane by default. From outside cmux, pass `-pane pane_ID` using the full ID from
 the Nightly CLI.
+
+### Set model-aware guidance and effort bounds
+
+Set `minimum_effort`, `maximum_effort` and `guidance` under
+`[profiles.<name>]` in the user file. Koryphos rejects these keys in project
+`.koryphos.toml` and provides no CLI override flags for them.
+
+Koryphos enforces bounds in the order shown for `effort` above, from lowest
+to highest, and rejects a minimum above the maximum. With either bound set,
+set an explicit effective `effort` in the profile or pass `-effort` or
+`-worker-effort` on launch. Koryphos rejects inherited harness effort and
+any effective value outside the bounds. Model overrides still use the selected
+profile's bounds. Koryphos checks those bounds against the effective harness.
+For `opencode`, `opencode-native` and `antigravity`, use advisory guidance.
+Koryphos rejects bounds for those harnesses because they have no defined effort
+ordering.
+
+Write `guidance` as preference data for choosing a profile and effort.
+Keep credentials, account paths, and other sensitive data out of `guidance`.
+Koryphos never executes it, treats it as authorization, injects it into a
+worker brief or harness arguments, or lets it override enforced settings.
+Guidance applies to the model and harness named in the user profile. A model
+without a named harness uses the default harness. Guidance without a model is
+model-independent. Guidance without either setting is generic across harnesses.
+
+If a project setting or CLI flag changes the effective model or harness
+outside that scope, the JSON settings include
+`guidance_applicability_uncertain: true`. In that case, use other evidence to
+choose a model or reduce effort. Changing effort alone does not set the flag.
+
+The following user-file example shows illustrative user preferences for
+work on a familiar package.
+
+```toml
+[profiles.engineer]
+harness = "codex"
+effort = "medium"
+minimum_effort = "low"
+maximum_effort = "high"
+guidance = "Use for bounded changes in familiar packages with clear acceptance criteria."
+```
+
+`koryphos profiles list` returns the JSON array of profile names. Use
+`koryphos profiles list -details` for compact JSON summaries of all profiles.
+Add `-tree DIR` to select the project worktree. The summaries include
+`settings`, `sources`, `inherited`, `effort_policy` and `guidance_advisory`.
+Check `validation_error` when a profile needs launch-time flags. This
+inspection runs no probes and omits account home paths.
+
+The `effort_policy` object shows `enforced`, `ordered_levels`,
+`minimum_effort` and `maximum_effort`. Profile checks and previews also
+expose `minimum_effort`, `maximum_effort`, `guidance`, `effort_policy`
+and `guidance_advisory`. Use `koryphos doctor -profile NAME`,
+`koryphos profiles route` or `worker start` with `-dry-run` as appropriate.
+Changing guidance, its applicability, or either bound changes
+`route.preview_token`. Refresh and review the preview before starting with
+`-route-token`.
 
 ## Select a profile by category
 

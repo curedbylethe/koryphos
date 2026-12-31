@@ -48,6 +48,32 @@ func setAffinityResponse(t *testing.T, runID, id string) {
 	})
 }
 
+func TestSessionAllPrivateIDs(t *testing.T) {
+	t.Run("missing state", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "state")
+		t.Setenv("XDG_STATE_HOME", home)
+		if ids, err := AllPrivateSessionIDs(); ids != nil || err != nil {
+			t.Fatalf("missing state returned %v, %v", ids, err)
+		}
+		if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("state directory was created or could not be checked: %v", err)
+		}
+	})
+	t.Run("damaged sibling retains known IDs", func(t *testing.T) {
+		_, tree, _ := makeAffinitySource(t)
+		damaged, err := Create("aaa-damaged", tree, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(damaged.dir, ledgerName), []byte("{broken"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if ids, err := AllPrivateSessionIDs(); !ids[affinityTestID] || !errors.Is(err, ErrLedgerLoad) {
+			t.Fatalf("lookup did not retain known IDs with a bounded load error: %v, %v", ids, err)
+		}
+	})
+}
+
 func TestSessionAffinityInvalidations(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -364,5 +390,42 @@ func TestSessionLegacyCheckpointFallback(t *testing.T) {
 	saved, err := Reserve(run.ID, request)
 	if err != nil || saved.Tasks[request.ID].Session.Mode != SessionResumed {
 		t.Fatalf("legacy checkpoint = %v", err)
+	}
+}
+
+func TestAllPrivateSessionIDsDetectsPopulatedRunMissingLedger(t *testing.T) {
+	run, _, _ := makeAffinitySource(t)
+	app := filepath.Dir(run.dir)
+	// Concurrent initialization (empty / run.lock only) and opencode state dir must be skipped.
+	for _, dir := range []string{
+		filepath.Join(app, "initializing"),
+		filepath.Join(app, "opencode", "0123456789abcdef"),
+	} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(app, "initializing", "run.lock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := AllPrivateSessionIDs()
+	if err != nil || !ids["private-native-session-af1374"] {
+		t.Fatalf("AllPrivateSessionIDs with opencode/initializing = (%v, %v)", ids, err)
+	}
+
+	// Moving run.json aside in an established run with artifacts must report incomplete lookup.
+	sibling, err := Create("sibling", run.Repo, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sibling.dir, "task-1.brief"), []byte("brief"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(sibling.dir, ledgerName)); err != nil {
+		t.Fatal(err)
+	}
+	ids, err = AllPrivateSessionIDs()
+	if err == nil || !ids["private-native-session-af1374"] {
+		t.Fatalf("AllPrivateSessionIDs with missing sibling ledger = (%v, %v); want error and readable IDs", ids, err)
 	}
 }

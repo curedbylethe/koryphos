@@ -326,13 +326,15 @@ type RouteRequest struct {
 // Candidate exposes effective settings and local evidence, without launch
 // arguments, executable paths, or any account home.
 type Candidate struct {
-	Name      string            `json:"profile"`
-	Settings  Settings          `json:"settings"`
-	Sources   map[string]string `json:"sources"`
-	Inherited []string          `json:"inherited"`
-	Checks    []Check           `json:"checks"`
-	Status    string            `json:"status"`
-	Reason    string            `json:"reason,omitempty"`
+	Name             string            `json:"profile"`
+	Settings         Settings          `json:"settings"`
+	Sources          map[string]string `json:"sources"`
+	Inherited        []string          `json:"inherited"`
+	EffortPolicy     EffortPolicy      `json:"effort_policy"`
+	GuidanceAdvisory bool              `json:"guidance_advisory,omitempty"`
+	Checks           []Check           `json:"checks"`
+	Status           string            `json:"status"`
+	Reason           string            `json:"reason,omitempty"`
 
 	binary, accountHome, binding string
 	inheritedBinding             string
@@ -349,6 +351,14 @@ type RoutePlan struct {
 	Explicit         bool        `json:"explicit_profile"`
 	Policy           RoutePolicy `json:"policy"`
 	Candidates       []Candidate `json:"candidates"`
+
+	accountHomes []string
+}
+
+// AccountHomes returns a copy of the configured account paths and canonical
+// targets captured when this route plan was resolved.
+func (p RoutePlan) AccountHomes() []string {
+	return slices.Clone(p.accountHomes)
 }
 
 // ResolveRoute computes the launch candidates and checks them without starting
@@ -383,6 +393,7 @@ func buildRoute(root string, request RouteRequest) (RoutePlan, error) {
 	plan := RoutePlan{
 		Category: category, Phase: phase, Policy: policy, Source: "default",
 		Routed: request.RequireRoutedTrust || user.isRouted(category, phase), Explicit: request.Profile != nil,
+		accountHomes: user.accountHomes(),
 	}
 	for _, node := range []string{"", category, phase, category + "/" + phase} {
 		if _, ok := user.policies[node]["max_attempts"]; ok {
@@ -420,7 +431,10 @@ func buildRoute(root string, request RouteRequest) (RoutePlan, error) {
 		if category != "" {
 			s.Category, s.Profile = category, name
 		}
-		candidate := Candidate{Name: name, Settings: s, Sources: sources, Inherited: s.Inherited()}
+		candidate := Candidate{
+			Name: name, Settings: s, Sources: sources, Inherited: s.Inherited(),
+			EffortPolicy: s.EffortPolicy(), GuidanceAdvisory: s.Guidance != "",
+		}
 		if plan.Routed && !preservesProfileIntent(userSettings, s) {
 			candidate.Status, candidate.Reason = "stop", "permission_or_account_regression"
 		}

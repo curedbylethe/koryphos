@@ -684,6 +684,12 @@ func TestRunWaitDeadlineWithContextTransport(t *testing.T) {
 	addRunWaitWorker(t, f, "worker")
 	configureRunWaitTerminal(t, "worker", "11")
 	before := readRunEvents(t)
+	dir, err := runs.Dir("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger := filepath.Join(dir, "run.json")
+	beforeLedger := readTestFile(t, ledger)
 	tmp := t.TempDir()
 	path, marker := filepath.Join(tmp, "cmux"), filepath.Join(tmp, "entered")
 	t.Setenv("CMUX_TUI_CLI", path)
@@ -708,10 +714,11 @@ func TestRunWaitDeadlineWithContextTransport(t *testing.T) {
 	deadline, expire := context.WithCancelCause(parent)
 	done := make(chan struct{})
 	var page runs.EventPage
-	var err error
+	var waitErr error
 	go func() {
 		defer close(done)
-		page, err = (cli{api}).waitRunUntil(parent, deadline, "run", nil)
+		// Give startup and cancellation watchdogs precedence over probe expiry.
+		page, waitErr = (cli{api}).waitRunUntil(parent, deadline, "run", nil, 10*time.Second)
 	}()
 	defer func() {
 		stop()
@@ -730,7 +737,7 @@ func TestRunWaitDeadlineWithContextTransport(t *testing.T) {
 		select {
 		case <-ticker.C:
 		case <-done:
-			t.Fatalf("wait returned before entering transport: %v", err)
+			t.Fatalf("wait returned before entering transport: %v", waitErr)
 		case <-startup.C:
 			t.Fatal("transport subprocess did not start")
 		}
@@ -742,9 +749,12 @@ func TestRunWaitDeadlineWithContextTransport(t *testing.T) {
 		t.Fatal("wait did not return after the transport deadline")
 	}
 	var result resultError
-	if !errors.As(err, &result) || result.code != deadlineExit ||
+	if !errors.As(waitErr, &result) || result.code != deadlineExit ||
 		!errors.Is(result.error, context.DeadlineExceeded) || !reflect.DeepEqual(before, page) {
-		t.Fatalf("transport deadline = (%+v, %v)", page, err)
+		t.Fatalf("transport deadline = (%+v, %v)", page, waitErr)
+	}
+	if !slices.Equal(beforeLedger, readTestFile(t, ledger)) {
+		t.Fatal("transport deadline rewrote the ledger")
 	}
 	// The probe's own deadline must not be what stopped the subprocess.
 	select {

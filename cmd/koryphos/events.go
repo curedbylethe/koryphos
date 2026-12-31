@@ -72,12 +72,12 @@ type runProbeFailure struct {
 func (c cli) waitRun(parent context.Context, runID string, since *string, timeout time.Duration) (runs.EventPage, error) {
 	deadline, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	return c.waitRunUntil(parent, deadline, runID, since)
+	return c.waitRunUntil(parent, deadline, runID, since, runProbeTimeout)
 }
 
 // Background probes only produce samples. The waiter commits a batch under
 // one lock, and checks for ledger-only changes independently of probe latency.
-func (c cli) waitRunUntil(parent, deadline context.Context, runID string, since *string) (runs.EventPage, error) {
+func (c cli) waitRunUntil(parent, deadline context.Context, runID string, since *string, probeTimeout time.Duration) (runs.EventPage, error) {
 	ctx, cancel := context.WithCancel(deadline)
 	var probes sync.WaitGroup
 	defer func() {
@@ -135,7 +135,7 @@ func (c cli) waitRunUntil(parent, deadline context.Context, runID string, since 
 		if ctx.Err() != nil {
 			return page, resultError{error: context.Cause(ctx), value: page, code: deadlineExit}
 		}
-		if err := c.startRunProbes(ctx, run, inFlight, probed, failures, &last, samples, &probes); err != nil {
+		if err := c.startRunProbes(ctx, probeTimeout, run, inFlight, probed, failures, &last, samples, &probes); err != nil {
 			return runs.EventPage{}, err
 		}
 		if len(pending) == 0 {
@@ -198,7 +198,7 @@ func (c cli) waitRunUntil(parent, deadline context.Context, runID string, since 
 	}
 }
 
-func (c cli) startRunProbes(ctx context.Context, run *runs.Run, inFlight, probed map[string]bool, failures map[string]runProbeFailure, last *string, samples chan<- runProbe, probes *sync.WaitGroup) error {
+func (c cli) startRunProbes(ctx context.Context, probeTimeout time.Duration, run *runs.Run, inFlight, probed map[string]bool, failures map[string]runProbeFailure, last *string, samples chan<- runProbe, probes *sync.WaitGroup) error {
 	if len(inFlight) >= runProbeSlots {
 		return nil
 	}
@@ -242,7 +242,7 @@ func (c cli) startRunProbes(ctx context.Context, run *runs.Run, inFlight, probed
 		probes.Add(1)
 		go func() {
 			defer probes.Done()
-			c.probeRunWorker(ctx, run.CreatedAt, task, record, samples)
+			c.probeRunWorker(ctx, probeTimeout, run.CreatedAt, task, record, samples)
 		}()
 		if len(inFlight) >= runProbeSlots {
 			return nil
@@ -269,8 +269,8 @@ func probeWorker(task *runs.Task) bool {
 	return false
 }
 
-func (c cli) probeRunWorker(ctx context.Context, start time.Time, task *runs.Task, previous terminalRecord, samples chan<- runProbe) {
-	probe, stop := context.WithTimeout(ctx, runProbeTimeout)
+func (c cli) probeRunWorker(ctx context.Context, timeout time.Duration, start time.Time, task *runs.Task, previous terminalRecord, samples chan<- runProbe) {
+	probe, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	inspect := c.terminal.inspectContext
 	if inspect == nil {

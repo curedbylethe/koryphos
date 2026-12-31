@@ -50,6 +50,8 @@ type Task struct {
 	StaleFrom   string          `json:"stale_from,omitempty"`
 	StaleReason string          `json:"stale_reason,omitempty"`
 
+	TreeIdentity worktreeIdentity `json:"tree_identity,omitzero"`
+
 	Command  *CommandEvidence      `json:"command,omitempty"`
 	Attempts map[int]AttemptRecord `json:"attempts,omitempty"`
 }
@@ -140,7 +142,8 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 		return err
 	}
 	access := configuredAccess(config)
-	if err := r.checkOwnership(actual.root, access); err != nil {
+	identity, err := r.checkTreeOwnership(actual.root, access, false)
+	if err != nil {
 		return err
 	}
 	if inFlight >= limit {
@@ -152,6 +155,7 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 	}
 	now := time.Now().UTC()
 	task.Tree, task.Branch, task.Start = actual.root, actual.branch, actual.head
+	task.TreeIdentity = identity
 	task.Brief, task.State, task.Deps = path, "reserved", slices.Clone(deps)
 	task.Config, task.Access, task.Replaces, task.Handoff = slices.Clone(config), access, replaces, handoff
 	task.CreatedAt, task.UpdatedAt = now, now

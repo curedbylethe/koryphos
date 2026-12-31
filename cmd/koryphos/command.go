@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/signal"
 	"slices"
-	"strings"
 	"syscall"
 
 	"github.com/curedbylethe/koryphos/internal/runs"
@@ -21,7 +20,8 @@ func nativeCommand(action, runID, taskID string, args []string) (any, error) {
 		revision := set.String("revision", "", "exact full Git commit ID")
 		timeout := set.Duration("timeout", 0, "execution timeout between 1ms and 1h")
 		authorized := set.Bool("authorize", false, "authorize this exact program and arguments")
-		after := set.String("after", "", "comma-separated accepted dependencies in this run")
+		var deps []string
+		afterFlag(set, &deps)
 		delimiter := slices.Index(args, "--")
 		options := args
 		if delimiter >= 0 {
@@ -32,13 +32,6 @@ func nativeCommand(action, runID, taskID string, args []string) (any, error) {
 		}
 		if delimiter < 0 || delimiter == len(args)-1 {
 			return nil, errors.New("command run requires -- followed by an absolute program")
-		}
-		var deps []string
-		if *after != "" {
-			deps = strings.Split(*after, ",")
-			for i := range deps {
-				deps[i] = strings.TrimSpace(deps[i])
-			}
 		}
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()

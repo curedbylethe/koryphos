@@ -12,6 +12,34 @@ import (
 	"github.com/curedbylethe/koryphos/internal/runs"
 )
 
+func TestNativeCommandAfterFlag(t *testing.T) {
+	f := fixture(t, 1)
+	mustInvoke(t, f.terminal, "command", "run", "run", "accepted", "-tree", f.repo,
+		"-revision", f.revision, "-timeout", "8s", "-authorize", "--", "/usr/bin/true")
+	mustInvoke(t, f.terminal, "command", "accept", "run", "accepted", "-revision", f.revision)
+	command := []string{"command", "run", "run", "gate", "-tree", f.repo,
+		"-revision", f.revision, "-timeout", "8s", "-authorize"}
+	worker := []string{"worker", "start", "run", "dependent", "-tree", f.repo, "-brief", f.brief, "-dry-run"}
+	for _, args := range [][]string{
+		{"-after", "missing", "-after", "accepted"},
+		{"-after", "missing", "-after="},
+		{"-after="},
+		{"-after", "accepted, "},
+	} {
+		commandArgs := append(slices.Clone(command), args...)
+		commandArgs = append(commandArgs, "--", "/usr/bin/true")
+		for _, argv := range [][]string{commandArgs, append(slices.Clone(worker), args...)} {
+			if code, _, diagnostic := invoke(f.terminal, argv...); code != 1 || !strings.Contains(diagnostic, "-after") {
+				t.Errorf("%s %v = (%d, %q)", argv[0], args, code, diagnostic)
+			}
+		}
+	}
+	run, err := runs.Load("run")
+	if err != nil || len(run.Tasks) != 1 {
+		t.Fatalf("invalid -after changed ledger: %+v, %v", run, err)
+	}
+}
+
 func TestNativeCommandCLI(t *testing.T) {
 	f := fixture(t, 1)
 	options := func(task string) []string {

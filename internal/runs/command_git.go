@@ -40,7 +40,7 @@ func commandGit(ctx context.Context, tree string, args ...string) (string, error
 	}, args...)...)
 	cmd.Dir = tree
 	cmd.Env = []string{commandPath, "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
-		"GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1"}
+		"GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1"}
 	cmd.WaitDelay = 250 * time.Millisecond
 	output := boundedOutput{limit: gitProbeLimit}
 	cmd.Stdout = &output
@@ -65,6 +65,14 @@ func checkedCommandCheckout(ctx context.Context, tree string) (checkout, error) 
 	}
 	if !samePath(actual.root, tree) {
 		return actual, errors.New("pass a worktree root to -tree")
+	}
+	// Child Git invocations may use the repository's replacement refs.
+	replacements, err := commandGit(ctx, actual.root, "for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/")
+	if err != nil {
+		return actual, err
+	}
+	if replacements != "" {
+		return actual, fmt.Errorf("%w: checkout has Git replacement refs", errCommandCheckout)
 	}
 	config, err := commandGit(ctx, actual.root, "config", "--includes", "--null", "--name-only", "--list")
 	if err != nil {

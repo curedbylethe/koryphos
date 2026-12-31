@@ -46,7 +46,7 @@ func (r *Run) readHandoff(ref, reviews string) (string, string, *Handoff, error)
 	if task.Reviews != "" && reviews == "" {
 		return "", "", nil, fmt.Errorf("task %q is a reviewer. Name the task under review with -reviews, so that the replacement keeps the review rounds", taskID)
 	}
-	if err := r.checkOwnership(task.Tree, readAccess); err != nil {
+	if _, err := r.checkTreeOwnership(task.Tree, readAccess, false); err != nil {
 		return "", "", nil, err
 	}
 	ref = runID + "/" + taskID

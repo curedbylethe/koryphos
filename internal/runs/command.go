@@ -227,6 +227,13 @@ func (e *gitEvidence) commandFresh(task *Task) (CommandGitEvidence, error) {
 	if err == nil && actual.head != task.Start {
 		err = fmt.Errorf("task %q requires revision %s, current HEAD is %s", task.ID, task.Start, actual.head)
 	}
+	if err == nil && task.TreeIdentity != (worktreeIdentity{}) {
+		var identity worktreeIdentity
+		identity, err = identifyWorktree(actual.root)
+		if err == nil && identity != task.TreeIdentity {
+			err = fmt.Errorf("task %q worktree directory changed", task.ID)
+		}
+	}
 	if err == nil {
 		_, err = e.commandDependencies(task, task.Command.Dependencies)
 	}
@@ -269,7 +276,8 @@ func reserveCommand(ctx context.Context, runID string, request CommandRequest) (
 		if actual.head != request.Revision {
 			return fmt.Errorf("requested revision %s does not match HEAD %s", request.Revision, actual.head)
 		}
-		if err := run.checkTreeOwnership(actual.root, writeAccess, true); err != nil {
+		identity, err := run.checkTreeOwnership(actual.root, writeAccess, true)
+		if err != nil {
 			return err
 		}
 		state, err := canonicalDir(run.dir)
@@ -280,7 +288,7 @@ func reserveCommand(ctx context.Context, runID string, request CommandRequest) (
 			return errors.New("command state must be outside the execution worktree")
 		}
 		now := time.Now().UTC()
-		task := &Task{ID: request.ID, Tree: actual.root, Branch: actual.branch, Start: actual.head,
+		task := &Task{ID: request.ID, Tree: actual.root, TreeIdentity: identity, Branch: actual.branch, Start: actual.head,
 			State: "uncertain", Blocker: "launch or completion has not been confirmed",
 			Deps: slices.Clone(request.Deps), Access: writeAccess, Attempt: 1, CreatedAt: now, UpdatedAt: now}
 		deps, err := evidence.commandDependencies(task, nil)
@@ -397,20 +405,33 @@ func runCommandProcess(ctx context.Context, runID string, task *Task, request Co
 		result.Failure = "spawn"
 		return nil, true
 	}
+	pid := cmd.Process.Pid
+	task.Command.PID, task.Command.StartedAt = pid, started.UTC()
+	// Ledger publication can block. Supervision owns its result until it exits.
+	supervised := *result
+	done := make(chan bool, 1)
+	go func() {
+		stopped := superviseCommand(execution, cmd, &supervised)
+		elapsed := time.Since(started).Milliseconds()
+		supervised.ElapsedMS = &elapsed
+		done <- stopped
+	}()
 	for _, stream := range streams {
 		stream.write.Close()
 	}
 	_, err := UpdateTask(runID, task.ID, func(current *Task) error {
 		current.State, current.Blocker = "active", ""
-		current.Command.PID, current.Command.StartedAt = cmd.Process.Pid, started.UTC()
+		current.Command.PID, current.Command.StartedAt = pid, started.UTC()
 		return nil
 	})
 	if err != nil {
+		cancel()
+	}
+	stopped := <-done
+	*result = supervised
+	if err != nil {
 		result.Failure = "supervisor"
 	}
-	stopped := superviseCommand(execution, cmd, result)
-	elapsed := time.Since(started).Milliseconds()
-	result.ElapsedMS = &elapsed
 
 	drain, cancelDrain := context.WithTimeout(context.Background(), commandGrace)
 	defer cancelDrain()
@@ -419,7 +440,7 @@ func runCommandProcess(ctx context.Context, runID string, task *Task, request Co
 			stopped = false
 		}
 	}
-	if !stopped {
+	if !stopped || err != nil {
 		result.Cleanup = "uncertain"
 		if result.Failure == "" {
 			result.Failure = "supervisor"
@@ -433,6 +454,7 @@ func finishCommand(runID string, task *Task, result CommandExecution, streams []
 		current := run.Tasks[task.ID]
 		record := current.Attempts[1]
 		if len(streams) != 0 {
+			current.Command.PID, current.Command.StartedAt = task.Command.PID, task.Command.StartedAt
 			after, probeErr := probeCommand(context.Background(), run, current)
 			result.After = after
 			if (probeErr != nil || result.Before != result.After) && result.Failure == "" {
@@ -490,7 +512,7 @@ func AcceptCommand(runID, taskID, revision string) (*Task, error) {
 		if task.State != "completed" || !task.hasCleanCommandResult() || revision != task.Start {
 			return errors.New("acceptance requires a completed successful clean execution and its exact revision")
 		}
-		if err := run.checkTreeOwnership(task.Tree, writeAccess, true); err != nil {
+		if _, err := run.checkTreeOwnership(task.Tree, writeAccess, true); err != nil {
 			return err
 		}
 		if _, err := probeCommand(context.Background(), run, task); err != nil {

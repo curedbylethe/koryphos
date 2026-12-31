@@ -5,11 +5,187 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func TestNativeCommandReplacementRefs(t *testing.T) {
+	repo := testRepo(t)
+	run := testRun(t, repo, 1)
+	request := nativeRequest(t, "original", repo, "/usr/bin/true")
+	originalTree := testGit(t, repo, "rev-parse", "HEAD^{tree}")
+	if _, err := ExecuteCommand(t.Context(), run.ID, request); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "tracked"), []byte("different contents"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, repo, "add", "tracked")
+	testGit(t, repo, "commit", "-m", "different tree")
+	replacement := testGit(t, repo, "rev-parse", "HEAD")
+	testGit(t, repo, "reset", "--hard", request.Revision)
+	testGit(t, repo, "replace", request.Revision, replacement)
+	testGit(t, repo, "read-tree", "--reset", "-u", replacement)
+	if tree, err := commandGit(t.Context(), repo, "rev-parse", "HEAD^{tree}"); err != nil || tree != originalTree {
+		t.Errorf("strict probe resolved replacement tree: %q, %v", tree, err)
+	}
+	if _, err := AcceptCommand(run.ID, request.ID, request.Revision); err == nil {
+		t.Error("accepted evidence with a substituted Git tree")
+	}
+	request.ID = "substituted"
+	if _, err := reserveCommand(t.Context(), run.ID, request); err == nil {
+		t.Error("reserved a command with a substituted Git tree")
+	}
+	testGit(t, repo, "read-tree", "--reset", "-u", originalTree)
+	if _, err := reserveCommand(t.Context(), run.ID, request); err == nil || !strings.Contains(err.Error(), "Git replacement refs") {
+		t.Errorf("clean checkout with replacement refs: %v", err)
+	}
+	// After removing the replacement ref, the original evidence is still usable.
+	testGit(t, repo, "replace", "-d", request.Revision)
+	testGit(t, repo, "reset", "--hard", request.Revision)
+	if t.Failed() {
+		return
+	}
+	if _, err := AcceptCommand(run.ID, "original", request.Revision); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeCommandMovedOwnership(t *testing.T) {
+	for _, owner := range []string{"worker", "command"} {
+		t.Run(owner, func(t *testing.T) {
+			repo := testRepo(t)
+			root := t.TempDir()
+			original, moved := filepath.Join(root, "original"), filepath.Join(root, "moved")
+			testGit(t, repo, "worktree", "add", "-b", "holder", original)
+			run := testRun(t, repo, 1)
+			other := anotherRun(t, "other", repo, 1)
+			if owner == "command" {
+				request := nativeRequest(t, "holder", original, "/usr/bin/true")
+				if _, err := reserveCommand(t.Context(), run.ID, request); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				reserveTask(t, run.ID, "holder", original)
+			}
+			testGit(t, repo, "worktree", "move", original, moved)
+			request := nativeRequest(t, "gate", moved, "/usr/bin/true")
+			_, err := reserveCommand(t.Context(), other.ID, request)
+			if err == nil || !strings.Contains(err.Error(), "holds its worktree") {
+				t.Fatalf("command admission at moved worktree: %v", err)
+			}
+			_, err = Reserve(other.ID, Reservation{ID: "worker", Tree: moved})
+			if err == nil || !strings.Contains(err.Error(), "holds its worktree") {
+				t.Fatalf("worker admission at moved worktree: %v", err)
+			}
+			request.Tree = repo
+			if _, err := reserveCommand(t.Context(), other.ID, request); err != nil {
+				t.Fatalf("unrelated directory blocked by missing holder path: %v", err)
+			}
+			updateRun(t, run.ID, func(run *Run) error {
+				run.Tasks["holder"].TreeIdentity = worktreeIdentity{} // Model a legacy ledger.
+				return nil
+			})
+			_, err = Reserve(other.ID, Reservation{ID: "legacy", Tree: moved})
+			if err == nil || !strings.Contains(err.Error(), "cannot establish worktree identity") {
+				t.Fatalf("worker admission with unresolved legacy holder: %v", err)
+			}
+		})
+	}
+}
+
+func TestNativeCommandSupervisionDuringLedgerContention(t *testing.T) {
+	for _, failure := range []string{"timeout", "cancelled"} {
+		t.Run(failure, func(t *testing.T) {
+			repo := testRepo(t)
+			run := testRun(t, repo, 1)
+			home := t.TempDir()
+			pidFile := filepath.Join(home, "pid")
+			request := nativeRequest(t, "contended", repo, "/bin/sh", "-c",
+				`printf '%s\n' "$$" > "$1"; trap '' TERM; exec /bin/sleep 20`, "sh", pidFile)
+			if failure == "timeout" {
+				request.Timeout = time.Second
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reserved, err := reserveCommand(ctx, run.ID, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock, err := lockRun(run.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task := reserved.Tasks[request.ID]
+			result := task.Command.Execution
+			finished := make(chan bool, 1)
+			go func() {
+				_, stopped := runCommandProcess(ctx, run.ID, task, request, home, &result)
+				finished <- stopped
+			}()
+			defer func() {
+				lock.Close()
+				cancel()
+				if stopped := <-finished; !t.Failed() && (!stopped || result.Failure != failure || result.Cleanup != "confirmed") {
+					t.Errorf("execution after releasing ledger lock: %+v", result)
+				}
+			}()
+			var pid int
+			deadline := time.Now().Add(3 * time.Second)
+			for pid <= 1 && time.Now().Before(deadline) {
+				if data, err := os.ReadFile(pidFile); err == nil {
+					pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if pid <= 1 {
+				t.Fatal("command did not launch under contention")
+			}
+			if failure == "cancelled" {
+				cancel()
+			}
+			deadline = time.Now().Add(3 * time.Second)
+			for !commandGroupGone(pid) && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !commandGroupGone(pid) {
+				t.Fatalf("process group %d survived %s while run.lock was held", pid, failure)
+			}
+		})
+	}
+}
+
+func TestNativeCommandPIDPublicationFailure(t *testing.T) {
+	repo := testRepo(t)
+	run := testRun(t, repo, 1)
+	request := nativeRequest(t, "unpublished", repo, "/bin/sleep", "20")
+	reserved, err := reserveCommand(t.Context(), run.ID, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(run.dir, "run.lock")
+	if err := os.Chmod(lockPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	task := reserved.Tasks[request.ID]
+	result := task.Command.Execution
+	streams, stopped := runCommandProcess(t.Context(), run.ID, task, request, t.TempDir(), &result)
+	if err := os.Chmod(lockPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	finished, err := finishCommand(run.ID, task, result, streams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := finished.Command
+	if !stopped || finished.State != "uncertain" || evidence.Execution.Failure != "supervisor" ||
+		evidence.Execution.Cleanup != "uncertain" || !commandGroupGone(evidence.PID) {
+		t.Fatalf("failed PID publication = %s, %+v", finished.State, evidence)
+	}
+}
 
 func nativeRequest(t *testing.T, id, tree string, args ...string) CommandRequest {
 	t.Helper()

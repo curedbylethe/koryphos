@@ -339,7 +339,8 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	file := set.String("brief", "", "worker brief file")
 	tree := set.String("tree", "", "worker Git worktree")
 	name := set.String("profile", "default", "profile name")
-	after := set.String("after", "", "comma-separated dependencies")
+	var deps []string
+	afterFlag(set, &deps)
 	replaces := set.String("replaces", "", "predecessor task ID or RUN/TASK")
 	reviews := set.String("reviews", "", "task ID in this run to review")
 	overBudget := set.String("over-budget", "", "reason for an extra review round")
@@ -357,16 +358,6 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	brief, err := readInput("brief", *file)
 	if err != nil {
 		return nil, err
-	}
-	var deps []string
-	if *after != "" {
-		deps = strings.Split(*after, ",")
-		for i, dep := range deps {
-			deps[i] = strings.TrimSpace(dep)
-			if deps[i] == "" {
-				return nil, errors.New("-after requires nonempty task IDs")
-			}
-		}
 	}
 	run, err := runs.Load(runID)
 	if err != nil {

@@ -349,6 +349,23 @@ func flags(name string) *flag.FlagSet {
 	return set
 }
 
+func afterFlag(set *flag.FlagSet, deps *[]string) {
+	set.Func("after", "comma-separated accepted dependencies in this run", func(value string) error {
+		if *deps != nil {
+			return errors.New("-after may only be specified once")
+		}
+		ids := strings.Split(value, ",")
+		for i, id := range ids {
+			ids[i] = strings.TrimSpace(id)
+			if ids[i] == "" {
+				return errors.New("-after requires nonempty task IDs")
+			}
+		}
+		*deps = ids
+		return nil
+	})
+}
+
 func parse(set *flag.FlagSet, args []string) error {
 	if err := set.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 const (
@@ -38,25 +39,60 @@ func (task *Task) access() string {
 	return task.Access
 }
 
-func (r *Run) checkOwnership(tree, access string) error {
-	return r.checkTreeOwnership(tree, access, false)
+// A worktree directory keeps its device and inode when Git moves it.
+type worktreeIdentity struct {
+	Device uint64 `json:"device"`
+	Inode  uint64 `json:"inode"`
 }
 
-func (r *Run) checkTreeOwnership(tree, access string, command bool) error {
+func identifyWorktree(tree string) (worktreeIdentity, error) {
+	info, err := os.Stat(tree)
+	if err != nil {
+		return worktreeIdentity{}, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || !ok || stat.Ino == 0 {
+		return worktreeIdentity{}, fmt.Errorf("cannot identify worktree directory %q", tree)
+	}
+	return worktreeIdentity{Device: uint64(stat.Dev), Inode: uint64(stat.Ino)}, nil
+}
+
+func (r *Run) checkTreeOwnership(tree, access string, command bool) (worktreeIdentity, error) {
+	identity, err := identifyWorktree(tree)
+	if err != nil {
+		return identity, fmt.Errorf("check ownership: %w", err)
+	}
 	var conflict error
-	err := r.eachRun(func(run *Run) {
+	err = r.eachRun(func(run *Run) {
 		sameRepo := samePath(run.Repo, r.Repo)
 		for _, task := range run.Tasks {
-			if (sameRepo || command || task.Command != nil) && conflict == nil && task.holdsWorktree() &&
-				(access != readAccess || task.access() != readAccess) && samePath(tree, task.Tree) {
+			if conflict != nil || !task.holdsWorktree() || (access == readAccess && task.access() == readAccess) {
+				continue
+			}
+			held := task.TreeIdentity
+			if held == (worktreeIdentity{}) {
+				if !sameRepo && !command && task.Command == nil {
+					continue
+				}
+				var err error
+				held, err = identifyWorktree(task.Tree)
+				if err != nil {
+					// Legacy missing paths are ambiguous within the same repository.
+					if sameRepo || (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)) {
+						conflict = fmt.Errorf("cannot establish worktree identity: %w: %w", worktreeHolder(run.ID, task), err)
+					}
+					continue
+				}
+			}
+			if held == identity {
 				conflict = worktreeHolder(run.ID, task)
 			}
 		}
 	})
 	if err != nil {
-		return fmt.Errorf("check ownership: %w", err)
+		return identity, fmt.Errorf("check ownership: %w", err)
 	}
-	return conflict
+	return identity, conflict
 }
 
 func (r *Run) eachRun(visit func(*Run)) error {

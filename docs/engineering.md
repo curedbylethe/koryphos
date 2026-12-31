@@ -109,6 +109,10 @@ dedicated terminal. Keep it set for the entire trial. Use separate worktrees
 because ownership checks and review budgets cannot span state directories.
 Never move an active objective between them.
 
+Defer `[categories]` in the shared user configuration until every 0.1.1
+manager that uses it is retired. Changing `XDG_STATE_HOME` alone leaves
+both CLIs reading the same user configuration.
+
 Upgrade the CLI through the original package manager or repeat the
 [Go installation](configuration.md#install-with-go). Check `koryphos version`
 and `koryphos doctor -h`. The skill installer refuses an existing directory.
@@ -123,6 +127,9 @@ diff -ru "$HOME/.agents/skills/koryphos" "$preview/koryphos"
 A diff exit code of 1 means the copies differ. Back up your existing skill,
 preserve local edits when applying the changes and restart the manager
 session. Keep existing harness links pointed at the shared skill.
+
+If you roll back to 0.1.1, restore its saved user configuration before
+starting the older CLI. Use its original state directory.
 
 For the engineering tools, preview an upgrade
 with the same targets, compare changes and rerun the checks. After partial

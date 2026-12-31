@@ -197,8 +197,11 @@ JSON and stderr carries the diagnostic. Read the child exit status in
 A child that exits 124 yields an execution failure (`exit`) and CLI exit 3.
 
 The private run directory holds the authorized argv and captured streams.
-Result JSON references available stream artifacts and records `bytes`,
-`retained` and `truncated` under `command.stdout` and `command.stderr`.
+Look for `stdout` and `stderr` references in `artifacts` in the result JSON.
+When present, `command.stdout` and `command.stderr` summarize `bytes`,
+`retained` and `truncated` for each stream. An empty artifact file can have
+no stream summary. If a reference is missing, file evidence for that stream
+is unavailable.
 Each file retains up to the first 1 MiB. Byte counts describe the bytes
 collected. A pipe that fails to close can leave capture incomplete. Inspect
 the files privately before relying on output, especially when it is truncated.

@@ -120,6 +120,10 @@ the Nightly CLI.
 
 ## Select a profile by category
 
+If a 0.1.1 manager still uses the shared user file, wait until you retire
+it before adding `[categories]`. Version 0.1.1 rejects that table during
+profile resolution, even when it uses a separate state directory.
+
 Add a `[categories]` table to the **user** file. Project files cannot set
 category mappings. Each value names an existing profile. For example, with
 the profiles from [example.toml](../example.toml), use the following mapping.

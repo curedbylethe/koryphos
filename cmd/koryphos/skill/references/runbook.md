@@ -3,12 +3,29 @@
 ## Start work
 
 From a Git checkout with a commit, give the writer a separate worktree. Use an absolute path for the brief. See the [implementation brief](implementation-brief.md).
+Choose an unused run ID, branch name and worktree path.
 
 ```sh
-git worktree add -b feat/parser ../parser HEAD
-koryphos run create parser-run -limit 2
-koryphos worker start parser-run parser -brief "$HOME/briefs/parser.md" -tree ../parser -dry-run
+revision=$(git rev-parse --verify HEAD) &&
+  git worktree add -b feat/parser ../parser "$revision" &&
+  koryphos run create parser-run -limit 2 &&
+  koryphos worker start parser-run parser -brief "$HOME/briefs/parser.md" -tree ../parser -dry-run &&
+  git -C ../parser rev-parse --show-toplevel HEAD &&
+  git -C ../parser branch --show-current
+```
+
+If any command fails, stop and resolve the failure before launching. After
+the preview succeeds, check the worker settings and confirm that Git shows
+the new `../parser` worktree, branch `feat/parser` and commit `$revision`.
+Only then run the launch block.
+
+```sh
 koryphos worker start parser-run parser -brief "$HOME/briefs/parser.md" -tree ../parser
+```
+
+After a successful start, wait for the worker.
+
+```sh
 koryphos worker wait parser-run parser -timeout 60s
 ```
 
@@ -36,9 +53,11 @@ and artifacts.
 Keep the command worktree free of all worker reservations, including readers.
 A run has one command slot in addition to its worker slots. Check `result`
 for child status, cleanup, Git evidence and private stream references.
-Inspect the capture counts and truncation flags. Each stream retains up
-to 1 MiB. A zero child exit can still be followed by a failed checkout
-check. Preserve any changes for inspection.
+Inspect the capture counts and truncation flags when present. An empty
+stream artifact can have no summary. Use the available artifact references
+to check the files. A missing reference leaves that stream's file evidence
+unavailable. Each stream retains up to 1 MiB. A zero child exit can still
+be followed by a failed checkout check. Preserve any changes for inspection.
 
 After verifying a completed check and its current clean revision, use
 `koryphos command accept RUN whitespace -revision SHA`. A dependent task

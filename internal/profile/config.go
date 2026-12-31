@@ -18,6 +18,8 @@ import (
 // Settings holds the options for a worker. Empty strings and zero concurrency
 // in overrides inherit values from the lower-priority layers.
 type Settings struct {
+	Category      string `json:"category,omitempty" toml:"-"`
+	Profile       string `json:"profile,omitempty" toml:"-"`
 	Harness       string `json:"harness" toml:"harness"`
 	Model         string `json:"model" toml:"model"`
 	Effort        string `json:"effort" toml:"effort"`
@@ -51,20 +53,46 @@ type config struct {
 	Placement   string              `toml:"placement"`
 	Profiles    map[string]Settings `toml:"profiles"`
 	Accounts    map[string]string   `toml:"accounts"`
+	Categories  map[string]string   `toml:"categories"`
 }
 
 const defaultName = "default"
 
 var identifier = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*$`)
+var categories = []string{"exploration", "mechanical", "implementation", "review", "research", "documentation"}
 
 // Resolve overlays the named profile from each file and then applies invocation
 // and worker settings, in increasing order of priority.
 func Resolve(root, name string, invocation, worker Settings) (Settings, error) {
+	return ResolveWorker(root, &name, "", invocation, worker)
+}
+
+// ResolveWorker uses the user category mapping when no profile was explicitly
+// selected. Category and profile metadata are recorded only for category starts.
+func ResolveWorker(root string, explicitProfile *string, category string, invocation, worker Settings) (Settings, error) {
+	if err := allowedValue("category", category, categories...); err != nil {
+		return Settings{}, err
+	}
 	user, project, err := readConfigs(root)
 	if err != nil {
 		return Settings{}, err
 	}
-	return resolve(name, user, project, invocation, worker)
+	name := user.Categories[category]
+	if explicitProfile != nil {
+		name = *explicitProfile
+	}
+	if name == "" {
+		name = defaultName
+	}
+	settings, err := resolve(name, user, project, invocation, worker)
+	if err != nil {
+		return Settings{}, err
+	}
+	if category != "" {
+		settings.Category = category
+		settings.Profile = name
+	}
+	return settings, nil
 }
 
 func resolve(name string, user, project config, invocation, worker Settings) (Settings, error) {
@@ -267,6 +295,21 @@ func (cfg config) validateKeys(meta toml.MetaData, project bool) error {
 			if len(key) == 2 && (!identifier.MatchString(key[1]) || !absolutePath(cfg.Accounts[key[1]])) {
 				return fmt.Errorf("account %q requires an identifier and an absolute CODEX_HOME", key[1])
 			}
+		case key[0] == "categories":
+			if project {
+				return fmt.Errorf("categories are user-only")
+			}
+			if len(key) == 2 {
+				if key[1] == "" {
+					return fmt.Errorf("category name must be nonempty")
+				}
+				if err := allowedValue("category", key[1], categories...); err != nil {
+					return err
+				}
+				if !identifier.MatchString(cfg.Categories[key[1]]) {
+					return fmt.Errorf("category %q requires a profile name", key[1])
+				}
+			}
 		case key[0] == "profiles":
 			if len(key) >= 2 && !identifier.MatchString(key[1]) {
 				return fmt.Errorf("invalid profile name %q. Use ASCII letters, digits, underscores and hyphens, with no leading hyphen", key[1])
@@ -314,7 +357,7 @@ func unknownSetting(key string, inProfile, project bool) error {
 			accepted += ", account, native_profile"
 		}
 	} else if !project {
-		accepted += ", accounts"
+		accepted += ", accounts, categories"
 	}
 	return fmt.Errorf("unknown setting %s. Accepted keys are %s", key, accepted)
 }

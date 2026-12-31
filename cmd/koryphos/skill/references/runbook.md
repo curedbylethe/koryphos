@@ -3,6 +3,10 @@
 ## Start work
 
 From a Git checkout with a commit, give the writer a separate worktree. Use an absolute path for the brief. See the [implementation brief](implementation-brief.md).
+Before previewing routes, use `koryphos profiles list -details` to inspect
+configured profile guidance and effort restrictions without running probes.
+See [economical execution](economical-execution.md) for profile selection
+and verification ownership.
 Choose an unused run ID, branch name and worktree path.
 
 ```sh
@@ -53,6 +57,15 @@ successful batch. Use `worker wait` for a single task. On worker exit 3 or
 124, read the saved task and diagnostic. On command execution failure,
 read the result.
 
+## Reassess pending work
+
+When a completed investigation, implementation, review or experiment changes
+an assumption, identify the pending tasks that depended on it. Narrow,
+consolidate, reorder or defer those tasks as the evidence warrants. Keep
+the objective and acceptance criteria, record consequential decisions and
+ask the user about material changes to the outcome or authorization.
+See [evidence-driven replanning](economical-execution.md#reassess-pending-work-when-evidence-changes).
+
 ## Recover a routing stop
 
 Read the saved route decisions and predecessor evidence. Policy can skip
@@ -81,6 +94,11 @@ session receipt, the same worktree identity, branch, checkpoint, role and
 account. Use a brief distinct across the lineage after trimming outer
 whitespace. The lineage allows two continuations and a 30-minute idle
 limit. Preview the actual start and inspect `session.mode` and its reason.
+
+If follow-up fixes are likely, keep the worker's revision unchanged until
+remediation completes or the eligible successor takes over at that
+checkpoint. This preserves the revision check for continuation. Review
+acceptance still requires a clean, published commit.
 
 A reported Codex task can still hold its native session. Close the prior
 session and wait for process exit. Koryphos checks other recorded holders

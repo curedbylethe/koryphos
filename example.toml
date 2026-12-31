@@ -40,13 +40,17 @@ placement = "tab"
 # Set the run limit explicitly to admit more than two workers.
 concurrency = 6
 
-# Accounts and native profiles are user-config-only. Example user settings:
+# The following commented settings belong in the user config only.
+# They illustrate user preferences for the engineer profile above.
 # [accounts]
 # team = "/absolute/path/to/codex-home"
 #
 # [profiles.engineer]
 # account = "team"
 # native_profile = "work"
+# minimum_effort = "low"
+# maximum_effort = "high"
+# guidance = "Use for bounded changes in familiar packages with clear acceptance criteria."
 
 # Routing is opt-in. Uncomment these tables only in the user config.
 # Define the referenced profiles in that same file. A string keeps legacy

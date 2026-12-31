@@ -13,7 +13,9 @@
 - Whether to return a final message or write a report file
 
 A read-only reviewer gets the manager's gate results and returns the report
-as its final message. For a local command gate, include the exact revision,
+as its final message. Use trustworthy manager-owned verification evidence
+for the exact candidate revision. Investigate specific gaps and give a
+reason for any identical comprehensive rerun. For a local command gate, include the exact revision,
 outcome, relevant artifact evidence and any capture limits. The manager
 checks freshness and accepts the command separately from the review verdict.
 Reads through external tools may require network or cache permissions.
@@ -24,7 +26,12 @@ Check the whole change against the criteria and in-scope inputs. Report the resu
 
 ## Targeted review
 
-Provide the original blocking findings, the remediation diff and the affected behavior. Verify those fixes and check for regressions in that behavior. Apply the same criteria and carry earlier decisions forward.
+Provide the confirmed findings, the remediation diff and the affected
+behavior. Verify those fixes and check for plausible regressions. Apply
+the same criteria and carry forward earlier decisions, including rejected
+findings. Reopen rejected findings only on new evidence or changed
+assumptions. Escalate persistent disagreements instead of repeating
+equivalent review rounds.
 
 ## Findings and decisions
 

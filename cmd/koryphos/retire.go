@@ -37,6 +37,12 @@ func (c cli) retire(runID, taskID, reason string, confirmStopped bool) (*runs.Ta
 		}
 		observeWorkerCompletion(current, check.record)
 		current.Checkpoint(revision)
+		if record, err := recordedTerminal(current); err == nil {
+			if check.exited {
+				record.Status = "exited"
+			}
+			run.ObserveReviewerLaunch(current, preDeliveryStartupFailure(record, current.Attempts[current.Attempt]))
+		}
 		return run.Retire(taskID, reason)
 	})
 	if err != nil {
@@ -47,6 +53,7 @@ func (c cli) retire(runID, taskID, reason string, confirmStopped bool) (*runs.Ta
 
 type retirementCheck struct {
 	confirmed bool
+	exited    bool
 	record    terminalRecord
 }
 
@@ -64,7 +71,7 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (retiremen
 	if record.Status == "exited" {
 		c.verifyPendingSessionExit(task, &record)
 		if record.Status == "exited" {
-			return retirementCheck{}, nil
+			return retirementCheck{exited: true}, nil
 		}
 	}
 	observed, inspectErr := c.observe(record)
@@ -73,7 +80,7 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (retiremen
 		exit.Terminal = observed
 		c.verifyPendingSessionExit(task, &exit)
 		if exit.Status == "exited" {
-			return retirementCheck{}, nil
+			return retirementCheck{exited: true}, nil
 		}
 		return retirementCheck{}, errors.New("resumed worker exit is unverified")
 	}
@@ -85,7 +92,7 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (retiremen
 		var gone bool
 		gone, processErr = c.terminal.processGone(record.ProcessIdentity)
 		if gone && processErr == nil {
-			return retirementCheck{record: next}, nil
+			return retirementCheck{record: next, exited: true}, nil
 		}
 	}
 

@@ -141,10 +141,12 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 				task.State, task.Blocker = "uncertain", "launch could not be verified. Run resume to reconcile the worker"
 			default:
 				applyObservation(task, &record, nil)
+				run.ObserveReviewerLaunch(task, record.Status == "exited" && record.Dispatch == stopped)
 			}
 		case record.Status == "exited" && c.routeWorkerStopped(record):
 			record.ExitVerified = true
 			applyObservation(task, &record, nil)
+			run.ObserveReviewerLaunch(task, record.Status == "exited" && record.Dispatch == stopped)
 			if task.Session.Mode == runs.SessionResumed {
 				task.InvalidateSession(runs.SessionMissing)
 			}
@@ -158,6 +160,7 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 			}
 		default:
 			applyObservation(task, &record, nil)
+			run.ObserveReviewerLaunch(task, record.Status == "exited" && record.Dispatch == stopped)
 		}
 		if record.ID != "" {
 			return storeTerminal(task, record)

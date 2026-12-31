@@ -299,10 +299,12 @@ func applyRunProbes(run *runs.Run, samples []runProbe) error {
 		}
 		terminal, state, blocker := task.Terminal, task.State, task.Blocker
 		staleFrom := task.StaleFrom
+		before, _ := recordedTerminal(task)
 		if err := saveTerminalObservation(task, sample.record, sample.err, ""); err != nil {
 			return err
 		}
-		changed = changed || !sameJSON(terminal, task.Terminal) || state != task.State ||
+		observed := observeDispatchAttribution(run, task, before)
+		changed = changed || observed || !sameJSON(terminal, task.Terminal) || state != task.State ||
 			blocker != task.Blocker || staleFrom != task.StaleFrom
 	}
 	if !changed {

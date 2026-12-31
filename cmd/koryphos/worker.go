@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -48,11 +49,25 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		next := set.Int("next", 0, "next attempt number for a new instruction")
 		file := set.String("brief", "", "brief file")
 		overBudget := set.String("over-budget", "", "reason for an extra review round")
+		var attribution runs.AttemptAttribution
+		bindAttemptAttribution(set, &attribution)
 		if err := parse(set, args); err != nil {
 			return nil, err
 		}
-		if *next == 0 && *overBudget != "" {
-			return nil, errors.New("-over-budget requires -next")
+		if *next == 0 && set.NFlag() != 0 {
+			var needsNext bool
+			set.Visit(func(f *flag.Flag) {
+				switch f.Name {
+				case "review-scope", "candidate", "cause", "because":
+					needsNext = true
+				}
+			})
+			if *overBudget != "" {
+				return nil, errors.New("-over-budget requires -next")
+			}
+			if needsNext {
+				return nil, errors.New("review attribution flags require -next")
+			}
 		}
 		brief, err := readInput("brief", *file)
 		if err != nil {
@@ -63,7 +78,10 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 			return nil, err
 		}
 		if *next != 0 {
-			task, err = c.followUp(runID, task, *next, brief, *overBudget)
+			if err := validateAttemptAttribution(set, attribution, task.Reviews != "", true); err != nil {
+				return nil, err
+			}
+			task, err = c.followUp(runID, task, *next, brief, *overBudget, attribution)
 			if err != nil {
 				return nil, err
 			}
@@ -113,15 +131,19 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		return c.workerResult(runID, taskID, args)
 	case "report":
 		file := set.String("file", "", "report file")
+		revision := set.String("revision", "", "clean candidate Git revision")
 		confirmStopped := set.Bool("confirm-stopped", false, "verify terminal exit before reporting")
 		if err := parse(set, args); err != nil {
 			return nil, err
 		}
 		var report string
-		var fileProvided bool
+		var fileProvided, revisionProvided bool
 		set.Visit(func(f *flag.Flag) {
 			if f.Name == "file" {
 				fileProvided = true
+			}
+			if f.Name == "revision" {
+				revisionProvided = true
 			}
 		})
 		if fileProvided {
@@ -131,7 +153,10 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 				return nil, err
 			}
 		}
-		return c.report(runID, taskID, report, *confirmStopped)
+		if revisionProvided && *revision == "" {
+			return nil, errors.New("-revision requires a full Git SHA")
+		}
+		return c.report(runID, taskID, report, *confirmStopped, *revision)
 	case "retire":
 		reason := set.String("reason", "", "reason for retiring the worker")
 		confirmStopped := set.Bool("confirm-stopped", false, "confirm the worker stopped when no identity can be verified")
@@ -140,33 +165,13 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 		}
 		return c.retire(runID, taskID, *reason, *confirmStopped)
 	case "review":
-		revision := set.String("revision", "", "reviewed Git revision")
-		if err := parse(set, args); err != nil {
-			return nil, err
-		}
-		if *revision == "" {
-			return nil, errors.New("-revision is required")
-		}
-		if _, err := refreshGit(runID); err != nil {
-			return nil, err
-		}
-		run, err := runs.Update(runID, func(run *runs.Run) error {
-			task := run.Tasks[taskID]
-			if task == nil || task.State != "reported" || strings.TrimSpace(task.Report) == "" {
-				return fmt.Errorf("task %q requires an explicit report before review", taskID)
-			}
-			return run.Review(taskID, *revision)
-		})
-		if err != nil {
-			return nil, err
-		}
-		return run.Tasks[taskID], nil
+		return reviewDisposition(runID, taskID, args)
 	default:
 		return nil, fmt.Errorf("unknown worker command %q", action)
 	}
 }
 
-func (c cli) followUp(runID string, task *runs.Task, next int, instruction, overBudget string) (*runs.Task, error) {
+func (c cli) followUp(runID string, task *runs.Task, next int, instruction, overBudget string, attribution ...runs.AttemptAttribution) (*runs.Task, error) {
 	if task.Attempt+1 != next || (task.State != "active" && task.State != "blocked" && task.State != "uncertain") {
 		return nil, errors.New("expected next attempt on a live task")
 	}
@@ -232,7 +237,7 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 		if err := run.CheckSessionBrief(current, digest); err != nil {
 			return err
 		}
-		if err := run.FollowUp(current, brief, overBudget); err != nil {
+		if err := run.FollowUp(current, brief, overBudget, attribution...); err != nil {
 			return err
 		}
 		current.SaveInstructionDigest(digest)
@@ -251,7 +256,7 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 	return run.Tasks[task.ID], nil
 }
 
-func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Task, error) {
+func (c cli) report(runID, taskID, report string, confirmStopped bool, revision ...string) (*runs.Task, error) {
 	previous, err := loadTask(runID, taskID)
 	if err != nil {
 		return nil, err
@@ -287,7 +292,7 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		}
 	}
 
-	revision := runs.ProbeCheckpointRevision(runID, previous)
+	checkpoint := runs.ProbeCheckpointRevision(runID, previous)
 	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
 		task := run.Tasks[taskID]
 		if task == nil || !sameSnapshot(task, previous) {
@@ -317,21 +322,38 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		if entry.Evidence.Timing.ReportedAt.IsZero() && task.Report == "" {
 			entry.Evidence.Timing.ReportedAt = time.Now().UTC()
 		}
-		task.Checkpoint(revision)
+		task.Checkpoint(checkpoint)
 		entry.Evidence.ReportSource = claimSource
 		task.SaveAttempt(task.Attempt, entry)
+		candidateReport := len(revision) != 0 && revision[0] != ""
+		if candidateReport {
+			if task.State == "reviewed" && strings.EqualFold(task.Reviewed, revision[0]) {
+				return fmt.Errorf("task %q already accepted revision %s", taskID, task.Reviewed)
+			}
+			if err := run.PublishCandidate(task, revision[0]); err != nil {
+				return err
+			}
+		}
+		run.ObserveReviewerLaunch(task, record.Status == "exited" && record.Dispatch == stopped)
 		if confirmStopped && task.State == "stale" {
 			applyObservation(task, &record, nil)
 			task.Report = report
+			if candidateReport {
+				task.State, task.Blocker, task.StaleFrom, task.StaleReason = "reported", "", "", ""
+			}
 			return nil
 		}
 		switch task.State {
 		case "active", "blocked", "uncertain", "failed", "reported":
-			task.Report, task.State, task.Blocker = report, "reported", ""
-			return nil
+		case "stale", "reviewed":
+			if !candidateReport || (task.State == "stale" && task.StaleFrom != "reported" && task.StaleFrom != "reviewed") {
+				return fmt.Errorf("cannot report task %q in state %s", taskID, task.State)
+			}
 		default:
 			return fmt.Errorf("cannot report task %q in state %s", taskID, task.State)
 		}
+		task.Report, task.State, task.Blocker, task.StaleFrom, task.StaleReason = report, "reported", "", "", ""
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -390,8 +412,9 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	sessionOptions.bind(set)
 	var routeOptions routeFlags
 	routeOptions.bind(set)
-	cause := set.String("cause", "", "recorded routing outcome or review_escalation")
-	because := set.String("because", "", "evidence reference for the routing outcome")
+	var attribution runs.AttemptAttribution
+	bindAttemptAttribution(set, &attribution)
+	nonReview := set.Bool("non-review", false, "exclude this objective from review analytics")
 	cooldown := set.String("cooldown-until", "", "manager-confirmed cooldown end and unchanged quota scope for rate_limit_reached (RFC3339)")
 	reconciliation := set.String("reconcile-delivery", "", "evidence reference confirming the original brief's unresolved delivery has been reconciled")
 	token := set.String("route-token", "", "require the same decision as this preview token")
@@ -408,6 +431,12 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	request, err := routeOptions.request(set)
 	if err != nil {
 		return nil, err
+	}
+	if err := validateAttemptAttribution(set, attribution, *reviews != "", false); err != nil {
+		return nil, err
+	}
+	if *nonReview && *reviews != "" {
+		return nil, errors.New("-non-review cannot be combined with -reviews")
 	}
 	if *reviews == "" && *overBudget != "" {
 		return nil, errors.New("-over-budget requires -reviews")
@@ -444,7 +473,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if common != run.Repo {
 		return nil, errors.New("worker tree belongs to a different Git repository")
 	}
-	next, err := c.routePredecessor(run, *replaces, *cause, *because, *cooldown, *reconciliation, &request, *reviews, brief)
+	next, err := c.routePredecessor(run, *replaces, attribution.Cause, attribution.Because, *cooldown, *reconciliation, &request, *reviews, brief)
 	if err != nil {
 		return nil, err
 	}
@@ -477,6 +506,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	reservation := runs.Reservation{
 		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Replaces: *replaces,
 		Reviews: *reviews, OverBudget: *overBudget, Session: session,
+		Attribution: attribution, NonReview: *nonReview,
 	}
 	if *dryRun {
 		return previewSession(run, reservation, selection)
@@ -534,6 +564,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		next = routeContinuation{previous: saved, ref: runID + "/" + task.ID, action: action, evidence: evidence}
 		reservation.ID = routeSuccessorID(taskID, next.ref, saved.Route.AttemptsUsed+1)
 		reservation.Replaces = next.ref
+		reservation.Attribution.Cause, reservation.Attribution.Because = "", ""
 		request.RequireRoutedTrust = true
 		rechecked, err := profile.ResolveRoute(context.Background(), project, worktree, request)
 		if err != nil {
@@ -585,7 +616,14 @@ func (c cli) startCandidate(runID string, request runs.Reservation, selection ro
 	}
 	request.Brief = prepareBrief(settings, request.Brief)
 	request.Config, request.Limit = config, settings.Concurrency
-	request.Producer = runs.AttemptProducer{Kind: "worker", Profile: candidate.Name, Harness: settings.Harness}
+	request.Producer = runs.AttemptProducer{
+		Kind: "worker", Profile: candidate.Name, Harness: settings.Harness,
+		Category: selection.Plan.Category, RouteSource: selection.Source,
+	}
+	if request.Route != nil && request.Attribution.Cause == "" {
+		request.Attribution.Cause = request.Route.Record.Cause
+		request.Attribution.Because = request.Route.Record.EvidenceRef
+	}
 	reserved, err := runs.Reserve(runID, request)
 	if err != nil {
 		return nil, err
@@ -702,15 +740,27 @@ func loadTask(runID, taskID string) (*runs.Task, error) {
 }
 
 func updateTask(runID, taskID string, change func(*runs.Task) error) (*runs.Task, error) {
-	return runs.UpdateTask(runID, taskID, func(task *runs.Task) error {
-		previous := task.Terminal
+	run, err := runs.Update(runID, func(run *runs.Run) error {
+		task := run.Tasks[taskID]
+		if task == nil {
+			return fmt.Errorf("unknown task %q in run %q", taskID, runID)
+		}
+		before := *task
+		terminal, _ := recordedTerminal(task)
 		if err := change(task); err != nil {
 			return err
 		}
 		// Ledger indentation and storeTerminal use different JSON formatting.
-		if sameJSON(task.Terminal, previous) {
-			task.Terminal = previous
+		if sameJSON(task.Terminal, before.Terminal) {
+			task.Terminal = before.Terminal
+		}
+		if !observeDispatchAttribution(run, task, terminal) && reflect.DeepEqual(before, *task) {
+			return runs.ErrUnchanged
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return run.Tasks[taskID], nil
 }

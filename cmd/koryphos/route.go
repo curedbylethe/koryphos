@@ -327,6 +327,13 @@ func routeUnconfirmedBriefs(run *runs.Run, task *runs.Task) (map[string]bool, er
 
 func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown, reconciliation string, request *profile.RouteRequest, reviews, brief string) (routeContinuation, error) {
 	if ref == "" {
+		if attributionCause(cause) && routeEvidenceID.MatchString(because) {
+			cause, because = "", ""
+		}
+		if cause == "review_escalation" && reviews != "" && routeEvidenceID.MatchString(because) &&
+			request.Phase == "" && cooldown == "" && reconciliation == "" {
+			return routeContinuation{}, nil
+		}
 		if cause != "" || because != "" || cooldown != "" || reconciliation != "" ||
 			(request.Phase != "" && request.Phase != profile.InitialPhase) {
 			return routeContinuation{}, errors.New("a phase transition, routing outcome, or delivery reconciliation requires -replaces")
@@ -371,6 +378,9 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown, reco
 		}
 	}
 	next.evidence.DeliveryUncertain = next.evidence.DeliveryUncertain || next.unconfirmedBriefs[digest]
+	if attributionCause(cause) && routeEvidenceID.MatchString(because) {
+		cause, because = "", ""
+	}
 	if cause == "" {
 		if because != "" || cooldown != "" || (prior != nil && (request.Phase != prior.Phase || request.Category != prior.Category)) ||
 			(prior == nil && request.Phase != "" && request.Phase != profile.InitialPhase) {
@@ -650,6 +660,7 @@ func (c cli) recordRouteOutcome(runID string, task *runs.Task, evidence runs.Rou
 			return errors.New("worker changed while recording routing evidence")
 		}
 		run.AddRouteOutcome(current, evidence, action, reason)
+		run.ObserveReviewerLaunch(current, evidence.Confirmed && evidence.BeforeDelivery && evidence.Outcome == runs.StartupFailure)
 		return nil
 	})
 	if err != nil {

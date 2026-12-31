@@ -242,7 +242,7 @@ func (c cli) command(args []string) (any, error) {
 		}
 	case "doctor":
 		set := flags("doctor")
-		name := set.String("profile", "", "worker profile to check (empty checks the local connection and available tools)")
+		name := set.String("profile", "", "worker profile to check. Without -engineering, omit -profile to check the local connection and available tools. With -engineering, -profile \"\" resolves the default profile and skips transport checks.")
 		engineering := set.Bool("engineering", false, "report read-only engineering setup evidence, optionally scoped by -profile")
 		if err := parse(set, args[1:]); err != nil {
 			return nil, err

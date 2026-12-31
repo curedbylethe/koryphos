@@ -214,8 +214,24 @@ func TestDoctorEngineeringProfiles(t *testing.T) {
 	if err := os.Symlink(git, filepath.Join(bin, "git")); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command("git", "init").CombinedOutput(); err != nil {
+	sentinel := t.TempDir()
+	t.Setenv("GIT_DIR", sentinel)
+	cmd := exec.Command("git", "init")
+	cmd.Env = []string{}
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "GIT_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init: %s (%v)", out, err)
+	}
+	entries, err := os.ReadDir(sentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("git init wrote into the external GIT_DIR: %v", entries)
 	}
 	a, b := filepath.Join(home, "a"), filepath.Join(home, "other", "b")
 	link, target := filepath.Join(home, "alias"), filepath.Join(home, "other", "child")

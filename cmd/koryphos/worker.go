@@ -160,19 +160,26 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 	if task.Attempt+1 != next || (task.State != "active" && task.State != "blocked" && task.State != "uncertain") {
 		return nil, errors.New("expected next attempt on a live task")
 	}
-	brief, err := prepareRecordedBrief(task, instruction)
+	prefix, err := prepareRecordedBrief(task, "")
 	if err != nil {
 		return nil, err
 	}
+	brief := prefix + instruction
 	digest := runs.InstructionDigest(instruction)
 	for attempt := 1; attempt <= task.Attempt; attempt++ {
-		repeated := task.InstructionDigestForAttempt(attempt) == digest
+		savedDigest := task.InstructionDigestForAttempt(attempt)
+		repeated := savedDigest == digest
 		if !repeated && (attempt == task.Attempt || task.Attempts[attempt].Brief != "") {
 			earlier, err := attemptBrief(task, attempt)
 			if err != nil {
 				return nil, fmt.Errorf("cannot rule out a repeated brief: %w. Use worker retire and start a replacement", err)
 			}
 			repeated = earlier == strings.TrimSpace(brief)
+			if savedDigest == "" {
+				if original, ok := strings.CutPrefix(earlier, prefix); ok {
+					repeated = runs.InstructionDigest(original) == digest
+				}
+			}
 		}
 		if repeated {
 			return nil, fmt.Errorf("brief is identical to the brief of attempt %d. Use worker wait to check that attempt, or say in the new brief why the work continues", attempt)

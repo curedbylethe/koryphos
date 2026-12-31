@@ -302,7 +302,11 @@ func routeUnconfirmedBriefs(run *runs.Run, task *runs.Task) (map[string]bool, er
 	digests := make(map[string]bool)
 	for {
 		record, _ := recordedTerminal(task)
-		if digest := task.InstructionDigest(); digest != "" && routeDeliveryUncertain(task, record) {
+		if routeDeliveryUncertain(task, record) {
+			digest := task.InstructionDigest()
+			if digest == "" {
+				return nil, errors.New("cannot identify unconfirmed delivery instruction")
+			}
 			digests[digest] = true
 		}
 		if task.Route.UnconfirmedBriefDigests != nil || task.Replaces == "" {

@@ -283,6 +283,33 @@ func TestRouteFollowUpRejectsDuplicateOriginalInstruction(t *testing.T) {
 	}
 }
 
+func TestFollowUpRejectsDuplicateInstructionWithProfilePrefix(t *testing.T) {
+	for _, flag := range []string{"-workflow", "-skill"} {
+		t.Run(flag, func(t *testing.T) {
+			f := fixture(t, 3)
+			f.terminal.start = idleTestWorker
+			f.terminal.inspect = sample{state: "idle", seq: "10"}.observe
+			sends := 0
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				sends++
+				return terminal, nil
+			}
+			if err := os.WriteFile(f.brief, []byte("Repair"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, flag, "trusted")
+			f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+			if err := os.WriteFile(f.brief, []byte("  Repair"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			requireCLIError(t, f.terminal, "identical to the brief of attempt 1", "worker", "send", "run", "task", "-next", "2", "-brief", f.brief)
+			if sends != 1 || mustTask(t, "task").Attempt != 1 {
+				t.Fatalf("duplicate advanced the attempt or sent another brief, sends %d", sends)
+			}
+		})
+	}
+}
+
 func TestRouteRateLimitRequiresReconciledSameBinding(t *testing.T) {
 	f := fixture(t, 3)
 	routeVerifiedProcessExit(&f.terminal)
@@ -524,6 +551,43 @@ func TestRouteReplacementDoesNotSubstituteUnconfirmedBrief(t *testing.T) {
 	}
 }
 
+func TestRouteReplacementRejectsUnidentifiedLegacyFollowUp(t *testing.T) {
+	f := fixture(t, 3)
+	routeVerifiedProcessExit(&f.terminal)
+	writeRouteFixture(t, "on_unavailable = 'fallback'", "")
+	routeCatalog(t, "first-model")
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = sample{state: "idle", seq: "10"}.observe
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, errors.New("interrupted submission")
+	}
+	followUp := nextBrief(t, f.brief, 2)
+	checkWorkerResult(t, f.terminal, attentionExit, "task", "submission is unconfirmed",
+		"worker", "send", "run", "task", "-next", "2", "-brief", followUp)
+	if _, err := runs.Update("run", func(run *runs.Run) error {
+		route := run.Tasks["task"].Route
+		route.AttemptBriefDigests = nil
+		route.UnconfirmedBriefDigests = nil
+		route.ReservedBriefDigest = ""
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.terminal.inspect = sample{status: "exited"}.observe
+	mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "worker stopped")
+	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		t.Error("launched a replacement without identifying the unconfirmed instruction")
+		return transport.Terminal{ID: name, Status: "exited"}, nil
+	}
+	requireCLIError(t, f.terminal, "cannot identify unconfirmed delivery instruction", "worker", "start", "run", "next",
+		"-replaces", "task", "-brief", followUp)
+}
+
 func TestRouteContradictoryExitWithoutProcessIdentity(t *testing.T) {
 	f := fixture(t, 3)
 	writeRouteFixture(t, "on_startup_failure = 'fallback'", "")
@@ -637,6 +701,7 @@ func TestRouteTokenBindsInheritedHomeSymlinks(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			f := fixture(t, 3)
+			routeVerifiedProcessExit(&f.terminal)
 			writeRouteFixture(t, "on_unavailable = 'fallback'", "")
 			editRouteFixture(t, func(config string) string {
 				return strings.ReplaceAll(config, "account = 'team'\n", "")
@@ -656,7 +721,12 @@ func TestRouteTokenBindsInheritedHomeSymlinks(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			retarget(t.TempDir())
+			home := t.TempDir()
+			canonical, err := filepath.EvalSymlinks(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retarget(home)
 			preview := readRoutePreview(t, f.terminal, "profiles", "route", "-category", "implementation")
 			retarget(t.TempDir())
 			f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
@@ -665,6 +735,36 @@ func TestRouteTokenBindsInheritedHomeSymlinks(t *testing.T) {
 			}
 			requireCLIError(t, f.terminal, "route decision changed", "worker", "start", "run", "task",
 				"-brief", f.brief, "-category", "implementation", "-route-token", preview.Route.Token)
+
+			retarget(home)
+			other := t.TempDir()
+			t.Setenv("ROUTE_TEST_HOME_LINK", link)
+			t.Setenv("ROUTE_TEST_OTHER_HOME", other)
+			t.Setenv("ROUTE_TEST_FIRST_PROBE", filepath.Join(t.TempDir(), "probed"))
+			bin := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
+			script := `#!/bin/sh
+set -e
+if [ -f "$ROUTE_TEST_FIRST_PROBE" ]; then
+    /bin/rm "$ROUTE_TEST_HOME_LINK"
+    /bin/ln -s "$ROUTE_TEST_OTHER_HOME" "$ROUTE_TEST_HOME_LINK"
+else
+    : > "$ROUTE_TEST_FIRST_PROBE"
+fi
+printf '%s\n' '{"models":[{"slug":"first-model"}]}'
+`
+			if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			f.terminal.start = func(name, _, _, _, _ string, argv []string) (transport.Terminal, error) {
+				target, err := os.Readlink(link)
+				if err != nil || target != other || !slices.Contains(argv, "CODEX_HOME="+canonical) {
+					t.Errorf("launch did not pin the preflight home after retarget: %v, %q, %v", argv, target, err)
+				}
+				return transport.Terminal{ID: name, Status: "exited"}, nil
+			}
+			checkWorkerResult(t, f.terminal, attentionExit, "task", "terminal exited", "worker", "start", "run", "task",
+				"-brief", f.brief, "-category", "implementation", "-route-token", preview.Route.Token)
+
 			routeCatalog(t, "second-model")
 			next := readRoutePreview(t, f.terminal, "profiles", "route", "-category", "implementation")
 			if len(next.Route.Decisions) != 2 || next.Route.Decisions[1].Reason != "account_continuity_unverified" {

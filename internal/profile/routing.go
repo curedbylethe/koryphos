@@ -222,11 +222,7 @@ func (cfg config) checkRouteCycles() error {
 				}
 				return fmt.Errorf("routing %q: invalid escalation destination %q: %w", from.category+"/"+from.phase, category+"/"+phase, err)
 			}
-			to := node{category, phase}
-			if to == from && policy.EscalateTo == "" {
-				continue // An implicit continuation within a phase cannot escalate.
-			}
-			if err := visit(to); err != nil {
+			if err := visit(node{category, phase}); err != nil {
 				return err
 			}
 		}
@@ -280,8 +276,19 @@ func (cfg config) routePolicy(category, phase string) RoutePolicy {
 		if names := cfg.categories[phase]; len(names) != 0 {
 			policy.Profiles = names
 		}
-		policy.apply(cfg.policies[phase])
-		policy.apply(cfg.policies[category+"/"+phase])
+		phasePolicy, local := cfg.policies[phase], cfg.policies[category+"/"+phase]
+		// An inherited escalation into this phase is spent unless the phase
+		// supplies a destination or explicitly configures the outcome again.
+		if phasePolicy["escalate_to"] == nil && local["escalate_to"] == nil {
+			switch phase {
+			case "remediation":
+				policy.OnDefect = "stop"
+			case "review":
+				policy.OnReviewEscalation = "stop"
+			}
+		}
+		policy.apply(phasePolicy)
+		policy.apply(local)
 	}
 	return policy
 }
@@ -351,9 +358,10 @@ func ResolveRoute(ctx context.Context, root, tree string, request RouteRequest) 
 		return RoutePlan{}, err
 	}
 	for i := range plan.Candidates {
-		candidate := &plan.Candidates[i]
-		candidate.homeDigest = previewHomeDigest(candidate.accountHome, candidate.Settings.Harness, tree)
-		candidate.preflight(ctx, tree, plan.Routed, !plan.Explicit && plan.Policy.OnUnavailable == "fallback")
+		plan.Candidates[i].resolvePreviewHome(tree)
+	}
+	for i := range plan.Candidates {
+		plan.Candidates[i].preflight(ctx, tree, plan.Routed, !plan.Explicit && plan.Policy.OnUnavailable == "fallback")
 	}
 	return plan, nil
 }
@@ -545,8 +553,9 @@ func (c Candidate) PhaseBlock(previous Settings, previousBinding string) string 
 	return ""
 }
 
-func previewHomeDigest(home, harness, tree string) [sha256.Size]byte {
-	if home == "" && harness == "codex" {
+func (c *Candidate) resolvePreviewHome(tree string) {
+	home := c.accountHome
+	if home == "" && c.Settings.Harness == "codex" {
 		home = os.Getenv("CODEX_HOME")
 		if home == "" {
 			if userHome, err := os.UserHomeDir(); err == nil {
@@ -560,9 +569,12 @@ func previewHomeDigest(home, harness, tree string) [sha256.Size]byte {
 		}
 		if canonical, err := filepath.EvalSymlinks(home); err == nil {
 			home = canonical
+			if c.accountHome == "" {
+				c.accountHome = canonical
+			}
 		}
 	}
-	return sha256.Sum256([]byte(home))
+	c.homeDigest = sha256.Sum256([]byte(home))
 }
 
 func (c Candidate) PreviewToken() string {

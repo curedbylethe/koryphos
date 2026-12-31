@@ -168,3 +168,17 @@ escalate_to = 'implementation'
 		t.Fatalf("nested escalation cycle = %v", err)
 	}
 }
+
+func TestRouteExplicitSamePhaseEscalationFailsParsing(t *testing.T) {
+	root, user, _ := testConfig(t)
+	writeFile(t, user, `
+[routing.implementation]
+max_attempts = 3
+on_defect = 'escalate'
+[routing.implementation.remediation]
+on_defect = 'escalate'
+`, 0600)
+	if _, err := List(root); err == nil || !strings.Contains(err.Error(), `escalation cycle at "implementation/remediation"`) {
+		t.Fatalf("same-phase escalation = %v", err)
+	}
+}

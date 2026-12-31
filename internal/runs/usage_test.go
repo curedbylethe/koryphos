@@ -12,7 +12,7 @@ var testUsageBinding = UsageBinding{Run: "run", Task: "task", Attempt: 2, Launch
 func usageReceipt(id string) UsageReceipt {
 	binding := testUsageBinding
 	return UsageReceipt{Run: binding.Run, Task: binding.Task, Attempt: binding.Attempt, LaunchID: binding.LaunchID,
-		Harness: binding.Harness, Account: binding.Account, Scope: "attempt", Source: "harness",
+		Harness: binding.Harness, Account: &binding.Account, Scope: "attempt", Source: "harness",
 		ReceiptID: id, CacheSemantic: "unknown", ReasoningSemantic: "unknown", Coverage: "complete"}
 }
 
@@ -33,7 +33,7 @@ func TestUsageRejectsInvalidReceipts(t *testing.T) {
 		"wrong harness":        func(r *UsageReceipt) { r.Harness = "claude" },
 		"late attempt":         func(r *UsageReceipt) { r.Attempt-- },
 		"old launch":           func(r *UsageReceipt) { r.LaunchID = "launch1" },
-		"cross-account ID":     func(r *UsageReceipt) { r.Account = "other" },
+		"cross-account ID":     func(r *UsageReceipt) { r.Account = usageValue("other") },
 		"session scope":        func(r *UsageReceipt) { r.Scope = "session" },
 		"account scope":        func(r *UsageReceipt) { r.Scope = "account" },
 		"quota scope":          func(r *UsageReceipt) { r.Scope = "account_quota" },
@@ -49,9 +49,10 @@ func TestUsageRejectsInvalidReceipts(t *testing.T) {
 		"missing generation":   func(r *UsageReceipt) { r.Cumulative.Generation = "" },
 		"missing baseline":     func(r *UsageReceipt) { r.Cumulative.Baseline = nil },
 		"negative baseline":    func(r *UsageReceipt) { r.Cumulative.Baseline = usageValue(int64(-1)) },
-		"negative value":       func(r *UsageReceipt) { r.Cumulative.Value = -1 },
+		"negative value":       func(r *UsageReceipt) { r.Cumulative.Value = usageValue(int64(-1)) },
 		"negative previous":    func(r *UsageReceipt) { r.Cumulative.Previous = usageValue(int64(-1)) },
-		"counter reset":        func(r *UsageReceipt) { r.Cumulative.Value = 9 },
+		"previous before base": func(r *UsageReceipt) { r.Cumulative.Previous = usageValue(int64(9)) },
+		"counter reset":        func(r *UsageReceipt) { r.Cumulative.Value = usageValue(int64(9)) },
 		"counter regression":   func(r *UsageReceipt) { r.Cumulative.Previous = usageValue(int64(12)) },
 		"invalid cost basis":   func(r *UsageReceipt) { r.Cost.Basis = "" },
 		"NaN cost":             func(r *UsageReceipt) { r.Cost.Amount = usageValue(math.NaN()) },
@@ -62,7 +63,7 @@ func TestUsageRejectsInvalidReceipts(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			first := usageReceipt("same")
 			receipt := first
-			receipt.Cumulative = &CumulativeCounter{Generation: "generation", Baseline: usageValue(int64(10)), Value: 11}
+			receipt.Cumulative = &CumulativeCounter{Generation: "generation", Baseline: usageValue(int64(10)), Value: usageValue(int64(11))}
 			receipt.Cost = &UsageCost{Basis: "provider_reported", Currency: "USD", Amount: usageValue(1.0)}
 			change(&receipt)
 			if err := ValidateUsageReceipt(testUsageBinding, receipt); err == nil {
@@ -73,10 +74,41 @@ func TestUsageRejectsInvalidReceipts(t *testing.T) {
 			}
 		})
 	}
-	receipt, expected := usageReceipt("unaliased"), testUsageBinding
-	expected.Account, receipt.Account = "", ""
-	if err := ValidateUsageReceipt(expected, receipt); err != nil {
-		t.Fatal(err)
+}
+
+func TestUsageRequiredWireFields(t *testing.T) {
+	const base = `{"run":"run","task":"task","attempt":2,"launch_id":"launch2","harness":"codex","scope":"attempt","source":"harness","receipt_id":"wire","cache_semantic":"unknown","reasoning_semantic":"unknown","coverage":"complete"`
+	const counter = `,"cumulative":{"generation":"a","baseline":0`
+	for _, tc := range []struct {
+		name, fields, account string
+		valid, zero           bool
+	}{
+		{name: "omitted account"},
+		{name: "null account", fields: `,"account":null`},
+		{name: "whitespace account", fields: `,"account":"  "`},
+		{name: "whitespace binding", fields: `,"account":"  "`, account: "  "},
+		{name: "untrimmed alias", fields: `,"account":"work "`, account: "work "},
+		{name: "explicit empty account", fields: `,"account":""`, valid: true},
+		{name: "explicit alias", fields: `,"account":"work"`, account: "work", valid: true},
+		{name: "omitted value", fields: `,"account":""` + counter + `}`},
+		{name: "null value", fields: `,"account":""` + counter + `,"value":null}`},
+		{name: "explicit zero value", fields: `,"account":""` + counter + `,"value":0}`, valid: true, zero: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var receipt UsageReceipt
+			if err := json.Unmarshal([]byte(base+tc.fields+`}`), &receipt); err != nil {
+				t.Fatal(err)
+			}
+			binding := testUsageBinding
+			binding.Account = tc.account
+			got, err := AggregateUsageReceipts(binding, []UsageReceipt{receipt})
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid = %t, got error %v", tc.valid, err)
+			}
+			if tc.zero && (got.CumulativeDelta == nil || *got.CumulativeDelta != 0) {
+				t.Fatalf("expected cumulative delta of zero, got %+v", got)
+			}
+		})
 	}
 }
 
@@ -98,6 +130,10 @@ func TestUsageMissingZeroAndReplay(t *testing.T) {
 		t.Fatalf("aggregate = %+v", summary)
 	}
 	second.Coverage = "unknown"
+	if summary := usageSummary(t, []UsageReceipt{first, second}); summary.Coverage != "partial" {
+		t.Fatalf("partial count coverage = %q", summary.Coverage)
+	}
+	second.CachedInputTokens = usageValue(int64(0))
 	if summary := usageSummary(t, []UsageReceipt{first, second}); summary.Coverage != "unknown" {
 		t.Fatalf("mixed coverage = %q", summary.Coverage)
 	}
@@ -119,16 +155,18 @@ func TestUsageMissingZeroAndReplay(t *testing.T) {
 
 func TestUsageCumulativeHighWater(t *testing.T) {
 	first, second := usageReceipt("first"), usageReceipt("second")
-	first.Cumulative = &CumulativeCounter{Generation: "a", Baseline: usageValue(int64(10)), Value: 15}
-	second.Cumulative = &CumulativeCounter{Generation: "a", Baseline: usageValue(int64(10)), Value: 20, Previous: usageValue(int64(15))}
+	first.Cumulative = &CumulativeCounter{Generation: "a", Baseline: usageValue(int64(10)), Value: usageValue(int64(15))}
+	second.Cumulative = &CumulativeCounter{Generation: "a", Baseline: usageValue(int64(10)), Value: usageValue(int64(20)), Previous: usageValue(int64(15))}
 	summary := usageSummary(t, []UsageReceipt{first, second, first})
 	if summary.CumulativeDelta == nil || *summary.CumulativeDelta != 10 || summary.Coverage != "complete" || summary.InputTokens != nil {
 		t.Fatalf("cumulative usage = %+v", summary)
 	}
 	for name, counter := range map[string]CumulativeCounter{
-		"generation change": {"b", usageValue(int64(10)), 20, nil},
-		"changed baseline":  {"a", usageValue(int64(11)), 20, nil},
-		"out of order":      {"a", usageValue(int64(10)), 14, nil},
+		"generation change": {"b", usageValue(int64(10)), usageValue(int64(20)), nil},
+		"changed baseline":  {"a", usageValue(int64(11)), usageValue(int64(20)), nil},
+		"out of order":      {"a", usageValue(int64(10)), usageValue(int64(14)), nil},
+		"stale previous":    {"a", usageValue(int64(10)), usageValue(int64(20)), usageValue(int64(14))},
+		"jumped previous":   {"a", usageValue(int64(10)), usageValue(int64(20)), usageValue(int64(16))},
 	} {
 		t.Run(name, func(t *testing.T) {
 			second.Cumulative = &counter
@@ -136,6 +174,17 @@ func TestUsageCumulativeHighWater(t *testing.T) {
 				t.Fatal("inconsistent counter series accepted")
 			}
 		})
+	}
+}
+
+func TestUsagePartialReceiptFields(t *testing.T) {
+	first, second := usageReceipt("first"), usageReceipt("second")
+	first.InputTokens = usageValue(int64(2))
+	first.Cost = &UsageCost{Amount: usageValue(1.0), Currency: "USD", Basis: "provider_reported"}
+	got := usageSummary(t, []UsageReceipt{first, second, first})
+	if got.Coverage != "partial" || got.InputTokens == nil || *got.InputTokens != 2 ||
+		got.BilledCost != nil || got.CostStatus != "unavailable" {
+		t.Fatalf("partial receipt fields = %+v", got)
 	}
 }
 

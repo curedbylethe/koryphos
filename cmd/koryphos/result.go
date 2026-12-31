@@ -207,13 +207,11 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 		Artifacts: []runs.ArtifactReference{},
 		Usage: resultUsage{
 			Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
-			Status: "unavailable", Coverage: "none", Basis: "unattributed_interactive_session",
-			Reason: "interactive_launch_has_no_attributed_usage_receipt",
+			Status: "unavailable", Coverage: "none",
 		},
 	}
 	if task.Command != nil {
-		result.Usage.Basis = "command_no_inference"
-		result.Usage.Reason = "native_command_does_not_invoke_model"
+		result.Producer.Kind = "command"
 	}
 	brief := entry.Brief
 	var terminal terminalRecord
@@ -227,7 +225,6 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 			result.ReportedClaims = &resultClaims{Text: task.Report, Source: source}
 		}
 		if task.Command != nil {
-			result.Producer.Kind = "command"
 			result.Command = &task.Command.Execution
 			result.Outcome.State, result.Outcome.StaleFrom = task.State, task.StaleFrom
 			result.Blockers = runs.AttemptBlockers{Message: task.Blocker, StaleReason: task.StaleReason}
@@ -242,8 +239,16 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 	if result.Producer.Kind == "" {
 		result.Producer.Kind = "worker"
 	}
-	if result.Producer.Kind == "worker" && result.Producer.Harness == "" {
-		result.Producer.Harness = responseHarness(task, terminal)
+	switch result.Producer.Kind {
+	case "command":
+		result.Usage.Basis, result.Usage.Reason = "command_unmeasured", "command_usage_not_measured"
+	case "worker":
+		result.Usage.Basis, result.Usage.Reason = "unattributed_interactive_session", "interactive_launch_has_no_attributed_usage_receipt"
+		if result.Producer.Harness == "" {
+			result.Producer.Harness = responseHarness(task, terminal)
+		}
+	default:
+		result.Usage.Basis, result.Usage.Reason = "unattributed_producer", "producer_usage_not_measured"
 	}
 	addArtifact := func(artifact runs.ArtifactReference) {
 		if run.ArtifactAvailable(artifact.Path) {

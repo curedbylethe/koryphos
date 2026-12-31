@@ -122,9 +122,12 @@ func CheckProfile(ctx context.Context, root, name string) (CheckResult, error) {
 	return result, nil
 }
 
-// Quota labels are display names and identifiers. Reject paths, email addresses,
-// and control characters before copying any part of the parsed payload.
-var quotaLabel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._()+:-]*$`)
+var (
+	quotaGroupName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
+	quotaBucketID  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$`)
+	quotaWindow    = regexp.MustCompile(`(?i)^([0-9]+(m|min|h|hr|d|w)|hourly|daily|weekly|monthly)$`)
+	quotaSensitive = regexp.MustCompile(`(?i)bearer|basic|token|secret|password|apikey|api_key|api-key|sk-|ghp_|gho_|ya29\.|aiza|xox|error|failed|unauthorized|forbidden|exception`)
+)
 
 func checkAntigravityQuota(parent context.Context, root, binary string) *AccountQuota {
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
@@ -156,11 +159,11 @@ func checkAntigravityQuota(parent context.Context, root, binary string) *Account
 		return quota
 	}
 	for _, group := range reply.Command.Data.Groups {
-		if !quotaLabel.MatchString(group.Name) || group.Buckets == nil {
+		if !quotaGroupName.MatchString(group.Name) || quotaSensitive.MatchString(group.Name) || group.Buckets == nil {
 			return quota
 		}
 		for _, bucket := range group.Buckets {
-			if !quotaLabel.MatchString(bucket.ID) || !quotaLabel.MatchString(bucket.Window) {
+			if !quotaBucketID.MatchString(bucket.ID) || quotaSensitive.MatchString(bucket.ID) || !quotaWindow.MatchString(bucket.Window) {
 				return quota
 			}
 			if fraction := bucket.RemainingFraction; fraction != nil &&

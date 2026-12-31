@@ -12,6 +12,7 @@ import (
 
 func TestQuotaAntigravity(t *testing.T) {
 	const success = `{"status":"SUCCESS","command":{"name":"usage","data":{"account":"private@example.test","groups":[{"name":"Gemini Pro","buckets":[{"id":"daily","window":"24h","remaining_fraction":0.0,"reset_time":"2026-12-31T12:00:00Z"},{"id":"weekly","window":"7d"}]}]}}}`
+	longLabel := strings.Repeat("q", 65)
 	for _, tc := range []struct {
 		name, payload, status, reason string
 		script                        string
@@ -26,6 +27,10 @@ func TestQuotaAntigravity(t *testing.T) {
 		{name: "missing buckets", payload: `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini"}]}}}`, status: unverified, reason: "unrecognized_payload"},
 		{name: "email in label", payload: strings.Replace(success, "Gemini Pro", "private@example.test", 1), status: unverified, reason: "unrecognized_payload"},
 		{name: "path in label", payload: strings.Replace(success, "Gemini Pro", "/tmp/private", 1), status: unverified, reason: "unrecognized_payload"},
+		{name: "credential in group", payload: strings.Replace(success, "Gemini Pro", "Bearer example-private-token", 1), status: unverified, reason: "unrecognized_payload"},
+		{name: "credential in bucket", payload: strings.Replace(success, "daily", "sk-example-private-token", 1), status: unverified, reason: "unrecognized_payload"},
+		{name: "diagnostic in window", payload: strings.Replace(success, "24h", "Error reading quota", 1), status: unverified, reason: "unrecognized_payload"},
+		{name: "overlong group", payload: strings.Replace(success, "Gemini Pro", longLabel, 1), status: unverified, reason: "unrecognized_payload"},
 		{name: "wrong command", payload: strings.Replace(success, `"usage"`, `"models"`, 1), status: unverified, reason: "unrecognized_payload"},
 		{name: "missing groups", payload: `{"status":"SUCCESS","command":{"name":"usage","data":{}}}`, status: unverified, reason: "unrecognized_payload"},
 		{name: "malformed JSON", payload: "raw stdout private@example.test", status: unverified, reason: "unrecognized_payload"},
@@ -75,7 +80,8 @@ esac
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, forbidden := range []string{"private", "raw stdout", "raw stderr", `"usage":`, `"tokens":`, `"cost":`} {
+			for _, forbidden := range []string{"private", "raw stdout", "raw stderr", `"usage":`, `"tokens":`, `"cost":`,
+				"Bearer", "sk-example", "Error reading quota", longLabel} {
 				if strings.Contains(string(data), forbidden) {
 					t.Errorf("quota exported %q in %s", forbidden, data)
 				}

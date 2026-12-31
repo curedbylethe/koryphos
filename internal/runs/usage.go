@@ -9,7 +9,7 @@ import (
 )
 
 // UsageBinding identifies the attempt and launch that may supply usage.
-// An empty account alias must match an empty receipt alias.
+// An empty account alias must match an explicit empty receipt alias.
 type UsageBinding struct {
 	Run      string
 	Task     string
@@ -27,7 +27,7 @@ type UsageReceipt struct {
 	LaunchID          string             `json:"launch_id"`
 	Scope             string             `json:"scope"`
 	Harness           string             `json:"harness"`
-	Account           string             `json:"account"`
+	Account           *string            `json:"account"`
 	ReceiptID         string             `json:"receipt_id"`
 	InputTokens       *int64             `json:"input_tokens,omitempty"`
 	CachedInputTokens *int64             `json:"cached_input_tokens,omitempty"`
@@ -48,7 +48,7 @@ type UsageReceipt struct {
 type CumulativeCounter struct {
 	Generation string `json:"generation"`
 	Baseline   *int64 `json:"baseline"`
-	Value      int64  `json:"value"`
+	Value      *int64 `json:"value"`
 	Previous   *int64 `json:"previous,omitempty"`
 }
 
@@ -85,7 +85,9 @@ func ValidateUsageReceipt(expected UsageBinding, receipt UsageReceipt) error {
 		return errors.New("usage receipt requires a positive attempt and attempt scope")
 	}
 	if receipt.Run != expected.Run || receipt.Task != expected.Task || receipt.Attempt != expected.Attempt ||
-		receipt.Harness != expected.Harness || receipt.Account != expected.Account || receipt.LaunchID != expected.LaunchID {
+		receipt.Harness != expected.Harness || receipt.LaunchID != expected.LaunchID ||
+		receipt.Account == nil || strings.TrimSpace(*receipt.Account) != *receipt.Account ||
+		strings.TrimSpace(expected.Account) != expected.Account || *receipt.Account != expected.Account {
 		return errors.New("usage receipt does not match the attempt binding")
 	}
 	if !slices.Contains([]string{"subset_of_input", "disjoint_from_input", "unknown"}, receipt.CacheSemantic) ||
@@ -103,8 +105,8 @@ func ValidateUsageReceipt(expected UsageBinding, receipt UsageReceipt) error {
 	}
 	if counter := receipt.Cumulative; counter != nil {
 		if strings.TrimSpace(counter.Generation) == "" || counter.Baseline == nil || *counter.Baseline < 0 ||
-			counter.Value < *counter.Baseline ||
-			(counter.Previous != nil && (*counter.Previous < 0 || counter.Value < *counter.Previous)) {
+			counter.Value == nil || *counter.Value < 0 || *counter.Value < *counter.Baseline ||
+			(counter.Previous != nil && (*counter.Previous < *counter.Baseline || *counter.Value < *counter.Previous)) {
 			return errors.New("usage receipt has an invalid or regressing cumulative counter")
 		}
 	}
@@ -124,6 +126,7 @@ func ValidateUsageReceipt(expected UsageBinding, receipt UsageReceipt) error {
 func AggregateUsageReceipts(expected UsageBinding, receipts []UsageReceipt) (UsageSummary, error) {
 	summary := UsageSummary{Coverage: "unknown", CacheSemantic: "unknown", ReasoningSemantic: "unknown", CostStatus: "unavailable"}
 	seen := make(map[string]UsageReceipt)
+	var unique []UsageReceipt
 	var highWater *CumulativeCounter
 	var costs []UsageCost
 	for _, receipt := range receipts {
@@ -142,9 +145,11 @@ func AggregateUsageReceipts(expected UsageBinding, receipts []UsageReceipt) (Usa
 			continue
 		}
 		seen[receipt.ReceiptID] = receipt
+		unique = append(unique, receipt)
 		if counter := receipt.Cumulative; counter != nil {
 			if highWater != nil && (counter.Generation != highWater.Generation ||
-				*counter.Baseline != *highWater.Baseline || counter.Value < highWater.Value) {
+				*counter.Baseline != *highWater.Baseline || *counter.Value < *highWater.Value ||
+				(counter.Previous != nil && *counter.Previous != *highWater.Value)) {
 				return UsageSummary{}, errors.New("inconsistent usage counter series")
 			}
 			highWater = counter
@@ -155,7 +160,7 @@ func AggregateUsageReceipts(expected UsageBinding, receipts []UsageReceipt) (Usa
 		if receipt.Model != "" {
 			summary.Models = append(summary.Models, receipt.Model)
 		}
-		if len(seen) == 1 {
+		if len(unique) == 1 {
 			summary.Coverage = receipt.Coverage
 			summary.CacheSemantic = receipt.CacheSemantic
 			summary.ReasoningSemantic = receipt.ReasoningSemantic
@@ -174,7 +179,8 @@ func AggregateUsageReceipts(expected UsageBinding, receipts []UsageReceipt) (Usa
 		total **int64
 		count *int64
 	}
-	for _, receipt := range seen {
+	present := make(map[**int64]int)
+	for _, receipt := range unique {
 		counts := []tokenTotal{
 			{&summary.InputTokens, receipt.InputTokens},
 			{&summary.OutputTokens, receipt.OutputTokens},
@@ -198,25 +204,32 @@ func AggregateUsageReceipts(expected UsageBinding, receipts []UsageReceipt) (Usa
 				return UsageSummary{}, errors.New("usage token total exceeds int64")
 			}
 			**field.total += *field.count
+			present[field.total]++
+		}
+	}
+	for _, count := range present {
+		if count < len(unique) {
+			summary.Coverage = "partial"
+			break
 		}
 	}
 	summary.CacheTotalsAvailable = summary.CachedInputTokens != nil || summary.CacheWriteTokens != nil
 	summary.ReasoningTotalsAvailable = summary.ReasoningTokens != nil
 	if highWater != nil {
-		delta := highWater.Value - *highWater.Baseline
+		delta := *highWater.Value - *highWater.Baseline
 		summary.CumulativeDelta = &delta
 	}
 	slices.Sort(summary.Models)
 	summary.Models = slices.Compact(summary.Models)
 	var err error
-	summary.BilledCost, summary.CostStatus, err = aggregateUsageCost(costs)
+	summary.BilledCost, summary.CostStatus, err = aggregateUsageCost(len(unique), costs)
 	if err != nil {
 		return UsageSummary{}, err
 	}
 	return summary, nil
 }
 
-func aggregateUsageCost(costs []UsageCost) (*UsageCost, string, error) {
+func aggregateUsageCost(uniqueCount int, costs []UsageCost) (*UsageCost, string, error) {
 	if len(costs) == 0 {
 		return nil, "unavailable", nil
 	}
@@ -230,6 +243,9 @@ func aggregateUsageCost(costs []UsageCost) (*UsageCost, string, error) {
 	case "estimate":
 		return nil, "estimate_only", nil
 	case "unknown":
+		return nil, "unavailable", nil
+	}
+	if len(costs) < uniqueCount {
 		return nil, "unavailable", nil
 	}
 	for _, cost := range costs {

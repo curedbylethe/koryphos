@@ -70,7 +70,7 @@ func commandName(example string) string {
 	words := strings.Fields(example)
 	if len(words) >= 2 {
 		switch words[0] {
-		case "worker", "skill", "run", "profiles":
+		case "worker", "skill", "run", "profiles", "command":
 			return strings.Join(words[:2], " ")
 		}
 	}

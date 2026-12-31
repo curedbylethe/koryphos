@@ -511,6 +511,9 @@ func loadTask(runID, taskID string) (*runs.Task, error) {
 	if task == nil {
 		return nil, fmt.Errorf("unknown task %q in run %q", taskID, runID)
 	}
+	if task.Command != nil {
+		return nil, fmt.Errorf("task %q is a command; see result or command help", taskID)
+	}
 	return task, nil
 }
 

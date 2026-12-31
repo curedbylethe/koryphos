@@ -29,6 +29,8 @@ func (r *Run) taskObjective(id, reviews, replaces, objective string) (string, er
 		return "", fmt.Errorf("task %q cannot review itself", id)
 	case target == nil:
 		return "", fmt.Errorf("unknown review target %q in run %q", reviews, r.ID)
+	case target.Command != nil:
+		return "", fmt.Errorf("use command accept for task %q", reviews)
 	case target.Reviews != "":
 		return "", fmt.Errorf("task %q cannot review reviewer %q", id, reviews)
 	case replaces != "" && objective != target.Objective:
@@ -120,6 +122,9 @@ func (r *Run) Objectives() ([]ObjectiveStatus, error) {
 	}
 	histories := make(map[string]*history)
 	for _, task := range r.Tasks {
+		if task.Command != nil {
+			continue
+		}
 		histories[task.Objective] = &history{status: ObjectiveStatus{
 			Objective: task.Objective, Budget: reviewBudget, ExtraRounds: []ExtraRound{},
 		}}

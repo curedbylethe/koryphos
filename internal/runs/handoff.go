@@ -37,7 +37,10 @@ func (r *Run) readHandoff(ref, reviews string) (string, string, *Handoff, error)
 	if task == nil {
 		return "", "", nil, fmt.Errorf("unknown replacement task %q in run %q", taskID, runID)
 	}
-	if task.holdsSlot() {
+	if task.Command != nil {
+		return "", "", nil, fmt.Errorf("command task %q cannot be replaced by a worker", taskID)
+	}
+	if task.holdsWorktree() {
 		return "", "", nil, worktreeHolder(runID, task)
 	}
 	if task.Reviews != "" && reviews == "" {

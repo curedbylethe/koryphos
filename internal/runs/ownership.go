@@ -29,6 +29,9 @@ func configuredAccess(config json.RawMessage) string {
 }
 
 func (task *Task) access() string {
+	if task.Command != nil {
+		return writeAccess
+	}
 	if task.Access == "" {
 		return configuredAccess(task.Config)
 	}
@@ -36,14 +39,16 @@ func (task *Task) access() string {
 }
 
 func (r *Run) checkOwnership(tree, access string) error {
+	return r.checkTreeOwnership(tree, access, false)
+}
+
+func (r *Run) checkTreeOwnership(tree, access string, command bool) error {
 	var conflict error
 	err := r.eachRun(func(run *Run) {
-		if !samePath(run.Repo, r.Repo) {
-			return
-		}
+		sameRepo := samePath(run.Repo, r.Repo)
 		for _, task := range run.Tasks {
-			if conflict == nil && task.holdsSlot() && (access != readAccess || task.access() != readAccess) &&
-				samePath(tree, task.Tree) {
+			if (sameRepo || command || task.Command != nil) && conflict == nil && task.holdsWorktree() &&
+				(access != readAccess || task.access() != readAccess) && samePath(tree, task.Tree) {
 				conflict = worktreeHolder(run.ID, task)
 			}
 		}

@@ -118,6 +118,7 @@ type resultEvidence struct {
 	Task           string                   `json:"task"`
 	Attempt        int                      `json:"attempt"`
 	Producer       runs.AttemptProducer     `json:"producer"`
+	Command        *runs.CommandExecution   `json:"command,omitempty"`
 	Outcome        runs.AttemptOutcome      `json:"outcome"`
 	Timing         resultTiming             `json:"timing"`
 	Revision       resultRevision           `json:"revision"`
@@ -206,7 +207,12 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 			}
 			result.ReportedClaims = &resultClaims{Text: task.Report, Source: source}
 		}
-		if result.Producer.Kind == "" || result.Producer.Kind == "worker" {
+		if task.Command != nil {
+			result.Producer.Kind = "command"
+			result.Command = &task.Command.Execution
+			result.Outcome.State, result.Outcome.StaleFrom = task.State, task.StaleFrom
+			result.Blockers = runs.AttemptBlockers{Message: task.Blocker, StaleReason: task.StaleReason}
+		} else if result.Producer.Kind == "" || result.Producer.Kind == "worker" {
 			if saved, err := recordedTerminal(task); err == nil {
 				terminal = saved
 			}

@@ -209,6 +209,11 @@ func updateDir(id, dir string, change func(*Run) error, rename func(string, stri
 func snapshotTask(task *Task) Task {
 	snapshot := *task
 	snapshot.Deps = slices.Clone(task.Deps)
+	if task.Command != nil {
+		command := *task.Command
+		command.Dependencies = maps.Clone(command.Dependencies)
+		snapshot.Command = &command
+	}
 	snapshot.ExtraRounds = slices.Clone(task.ExtraRounds)
 	snapshot.Config = slices.Clone(task.Config)
 	snapshot.Terminal = slices.Clone(task.Terminal)
@@ -241,6 +246,12 @@ func validateRun(r *Run, id string) error {
 		if task == nil || task.ID != id {
 			return fmt.Errorf("invalid task entry %q", id)
 		}
+		if task.Command != nil {
+			if err := task.validateCommand(); err != nil {
+				return fmt.Errorf("invalid command task %q: %w", id, err)
+			}
+			continue
+		}
 		switch task.State {
 		case "reserved", "active", "uncertain", "blocked", "failed", "reported", "reviewed", "stale", "retired":
 		default:
@@ -268,7 +279,7 @@ func readRun(dir, id string) (*Run, error) {
 		return nil, err
 	}
 	for _, task := range r.Tasks {
-		if task.Objective == "" {
+		if task.Command == nil && task.Objective == "" {
 			task.Objective = id + "/" + task.ID
 		}
 		if task.Attempt == 0 {

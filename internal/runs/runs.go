@@ -2,6 +2,7 @@
 package runs
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +50,7 @@ type Task struct {
 	StaleFrom   string          `json:"stale_from,omitempty"`
 	StaleReason string          `json:"stale_reason,omitempty"`
 
+	Command  *CommandEvidence      `json:"command,omitempty"`
 	Attempts map[int]AttemptRecord `json:"attempts,omitempty"`
 }
 
@@ -163,6 +165,10 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 }
 
 func (task *Task) holdsSlot() bool {
+	return task.Command == nil && task.holdsWorktree()
+}
+
+func (task *Task) holdsWorktree() bool {
 	state := task.State
 	if state == "stale" {
 		state = task.StaleFrom
@@ -211,6 +217,9 @@ func (r *Run) Retire(id, reason string) error {
 	if task == nil {
 		return fmt.Errorf("unknown task %q", id)
 	}
+	if task.Command != nil {
+		return fmt.Errorf("use command recover for task %q", id)
+	}
 	if strings.TrimSpace(reason) == "" {
 		return fmt.Errorf("task %q needs a retirement reason", id)
 	}
@@ -232,6 +241,9 @@ func (r *Run) Review(id, revision string) error {
 	task := r.Tasks[id]
 	if task == nil {
 		return fmt.Errorf("unknown task %q", id)
+	}
+	if task.Command != nil {
+		return fmt.Errorf("use command accept for task %q", id)
 	}
 	if task.State != "reported" || strings.TrimSpace(task.Report) == "" {
 		return fmt.Errorf("task %q requires a reported state and report content", id)
@@ -271,25 +283,36 @@ type checkoutResult struct {
 
 var errCheckoutProbe = errors.New("could not verify Git checkout")
 
+type reviewKey struct {
+	id     string
+	strict bool
+}
+
 type gitEvidence struct {
 	run       *Run
 	checkouts map[string]checkoutResult
-	reviews   map[string]error
+	reviews   map[reviewKey]error
+	strict    bool
+	ctx       context.Context
 }
 
 func newEvidence(r *Run) *gitEvidence {
 	return &gitEvidence{
-		run: r, checkouts: make(map[string]checkoutResult), reviews: make(map[string]error),
+		run: r, checkouts: make(map[string]checkoutResult), reviews: make(map[reviewKey]error),
 	}
 }
 
 func (e *gitEvidence) checkout(tree string) (checkout, error) {
 	result, ok := e.checkouts[tree]
 	if !ok {
-		result.value, result.err = readCheckout(tree)
+		if e.strict {
+			result.value, result.err = checkedCommandCheckout(e.ctx, tree)
+		} else {
+			result.value, result.err = readCheckout(tree)
+		}
 		if result.value.common != "" && !samePath(result.value.common, e.run.Repo) {
 			result.err = fmt.Errorf("worktree %q belongs to Git repository %q, expected %q", tree, result.value.common, e.run.Repo)
-		} else if result.err != nil && !errors.Is(result.err, errInvalidCheckout) {
+		} else if result.err != nil && !errors.Is(result.err, errInvalidCheckout) && !errors.Is(result.err, errCommandCheckout) {
 			result.err = fmt.Errorf("%w: %w", errCheckoutProbe, result.err)
 		}
 		e.checkouts[tree] = result
@@ -333,13 +356,14 @@ func (e *gitEvidence) dependencies(task *Task) error {
 }
 
 func (e *gitEvidence) reviewed(id string) error {
-	if err, ok := e.reviews[id]; ok {
+	key := reviewKey{id, e.strict}
+	if err, ok := e.reviews[key]; ok {
 		return err
 	}
 	// A review is valid only after every ancestor has been checked.
-	e.reviews[id] = fmt.Errorf("cyclic dependency at task %q", id)
+	e.reviews[key] = fmt.Errorf("cyclic dependency at task %q", id)
 	err := e.checkReview(id)
-	e.reviews[id] = err
+	e.reviews[key] = err
 	return err
 }
 
@@ -347,6 +371,9 @@ func (e *gitEvidence) checkReview(id string) error {
 	task := e.run.Tasks[id]
 	if task == nil {
 		return fmt.Errorf("missing dependency %q", id)
+	}
+	if task.Command != nil {
+		return e.checkCommandReview(task)
 	}
 	if task.State != "reviewed" || task.Reviewed == "" || strings.TrimSpace(task.Report) == "" {
 		return fmt.Errorf("task %q has no accepted review", id)
@@ -363,6 +390,9 @@ func (e *gitEvidence) checkReview(id string) error {
 
 // FollowUp reserves the next attempt inside UpdateWithStateLock.
 func (r *Run) FollowUp(task *Task, brief, overBudget string) error {
+	if task.Command != nil {
+		return fmt.Errorf("command task %q has only one attempt", task.ID)
+	}
 	if err := r.reserveReviewRound(task, overBudget); err != nil {
 		return err
 	}

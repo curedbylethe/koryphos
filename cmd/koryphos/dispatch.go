@@ -81,6 +81,9 @@ func (c cli) pause(deadline time.Time, interval time.Duration) bool {
 
 func recordedTerminal(task *runs.Task) (terminalRecord, error) {
 	var record terminalRecord
+	if task.Command != nil {
+		return record, fmt.Errorf("task %q is a command", task.ID)
+	}
 	if len(task.Terminal) != 0 {
 		if err := json.Unmarshal(task.Terminal, &record); err != nil {
 			return record, fmt.Errorf("decode recorded terminal for %q: %w", task.ID, err)
@@ -712,7 +715,7 @@ func (c cli) resume(runID string) (*runs.Run, error) {
 	sort.Strings(ids)
 	for _, id := range ids {
 		task := run.Tasks[id]
-		if task.State == "retired" {
+		if task.Command != nil || task.State == "retired" {
 			continue
 		}
 		record, err := recordedTerminal(task)

@@ -220,10 +220,11 @@ func Command(s Settings, dir, report string, receiver ...string) ([]string, erro
 	return command(s, dir, "", report, receiver)
 }
 
-// WorkerCommand uses the pinned cwd for harness directory switches and the
-// checkout path for profile state keyed by worktree.
-func WorkerCommand(s Settings, dir, cwd string, receiver ...string) ([]string, error) {
-	return command(s, dir, cwd, "", receiver)
+// WorkerCommand requires the launcher to set the pinned working directory.
+// Harnesses resolve "." from that directory because macOS volume aliases
+// cannot be resolved component by component. Profile state uses the checkout path.
+func WorkerCommand(s Settings, dir string, receiver ...string) ([]string, error) {
+	return command(s, dir, ".", "", receiver)
 }
 
 func command(s Settings, dir, cwd, report string, receiver []string) ([]string, error) {

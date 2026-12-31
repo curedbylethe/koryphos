@@ -174,8 +174,13 @@ func TestWorkerPinnedDirectoryAtLaunch(t *testing.T) {
 		f.git(t, "worktree", "move", original, moved)
 		f.git(t, "worktree", "move", held, original)
 		requireSameDirectory(t, dir, moved)
-		if len(argv) < 3 || argv[1] != "-C" || argv[2] != dir {
-			t.Fatalf("Codex did not receive the pinned cwd: %q", argv)
+		if len(argv) < 3 || argv[1] != "-C" || argv[2] != "." {
+			t.Fatalf("Codex did not receive -C .: %q", argv)
+		}
+		cmd := exec.Command("/bin/sh", "-c", `test "$1" -ef "$2"`, "sh", argv[2], moved)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("relative harness path did not resolve to the moved checkout: %v (%s)", err, out)
 		}
 		return transport.Terminal{ID: "terminal", Name: name, Pane: pane, Status: "blocked", Kind: "trust"}, nil
 	}

@@ -426,7 +426,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		return nil, err
 	}
 	defer dir.Close()
-	argv, err := profile.WorkerCommand(settings, worktree, cwd, receiver...)
+	argv, err := profile.WorkerCommand(settings, worktree, receiver...)
 	if err != nil {
 		return nil, err
 	}

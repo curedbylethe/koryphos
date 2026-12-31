@@ -651,6 +651,55 @@ func TestSessionPreDispatchDriftFallback(t *testing.T) {
 	}
 }
 
+func TestSessionPreDispatchSettingsChangedRefusesFallback(t *testing.T) {
+	for _, drift := range []string{"effort bounds", "effort bounds and revision", "route plan and revision"} {
+		t.Run(drift, func(t *testing.T) {
+			f := sessionFixtureWithProfile(t, "read-only", "[profiles.default]\neffort = 'high'\n")
+			start := []string{"worker", "start", "run", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task", "-fallback-fresh"}
+			preview := readRoutePreview(t, f.terminal, append(slices.Clone(start), "-dry-run")...)
+			if preview.Route.Token == "" {
+				t.Fatal("expected a token before changing settings")
+			}
+			launches := 0
+			f.terminal.start = func(name, _, _, _, _ string, argv []string) (transport.Terminal, error) {
+				launches++
+				if launches != 1 || !slices.Contains(argv, privateSession) {
+					t.Fatalf("unexpected launch %d", launches)
+				}
+				return transport.Terminal{ID: name, Name: name, Status: "idle"}, nil
+			}
+			f.terminal.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+				if strings.Contains(drift, "revision") {
+					f.git(t, "commit", "--allow-empty", "-m", "HEAD drift before the first send")
+				}
+				config := "[profiles.default]\neffort = 'medium'\nmaximum_effort = 'medium'\n"
+				if drift == "route plan and revision" {
+					config = "[profiles.default]\neffort = 'high'\nguidance = 'updated advice'\n"
+				}
+				writeProfileConfig(t, config)
+				return doneTerminal(terminal, true)
+			}
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				t.Fatal("sent a brief after the route changed")
+				return terminal, nil
+			}
+			code, out, stderr := invoke(f.terminal, append(start, "-route-token", preview.Route.Token)...)
+			if code != 1 || out != "" || !strings.Contains(stderr, runs.SessionSettingsChanged.Error()) || launches != 1 {
+				t.Fatalf("start = (%d, %q, %q), launches=%d", code, out, stderr, launches)
+			}
+			run, err := runs.Load("run")
+			if err != nil {
+				t.Fatal(err)
+			}
+			task := run.Tasks["new"]
+			record, err := recordedTerminal(task)
+			if err != nil || record.Dispatch != pending || len(run.Tasks) != 2 || !task.Attempts[1].Evidence.Timing.DispatchAt.IsZero() {
+				t.Fatalf("dispatch or fallback was reserved after settings changed: %+v, %v", record, err)
+			}
+		})
+	}
+}
+
 func TestSessionUncertainDeliveryNoFallback(t *testing.T) {
 	f := sessionFixture(t, "read-only")
 	sends, launches := 0, 0
@@ -1308,11 +1357,147 @@ max_attempts = 2
 
 func TestSessionGuidanceRedactionPreservesConfigJSON(t *testing.T) {
 	raw := json.RawMessage(`{"guidance":null,"sequence":9007199254740993,"extra":[{"guidance":"use id\u0022x","flag":true}]}`)
-	task := &runs.Task{Config: raw}
+	overrides := profile.Settings{Guidance: `use id"x`}
+	task := &runs.Task{Config: raw, Session: &runs.SessionAffinity{
+		Resolution: &runs.SessionResolution{Invocation: overrides, Worker: overrides},
+	}}
 	ids := map[string]bool{`id"x`: true}
 	public := redactSessionOutput(task, ids, nil).(*runs.Task)
 	want := `{"extra":[{"flag":true,"guidance":"use [redacted session]"}],"guidance":null,"sequence":9007199254740993}`
 	if string(public.Config) != want || !strings.Contains(string(task.Config), `id\u0022x`) {
 		t.Fatalf("public config = %s, stored config = %s", public.Config, task.Config)
+	}
+	if public.Session.Resolution.Invocation.Guidance != "use [redacted session]" ||
+		public.Session.Resolution.Worker.Guidance != "use [redacted session]" ||
+		task.Session.Resolution.Invocation != overrides || task.Session.Resolution.Worker != overrides {
+		t.Fatal("session resolution guidance was exposed or the original overrides changed")
+	}
+}
+
+func TestGuidanceRedactionAcrossPublicOutputs(t *testing.T) {
+	canonical, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(canonical, alias); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(alias, "nested")
+	guidance := fmt.Sprintf("Advisory: use %s, %s, %s with %s", alias, child, canonical, privateSession)
+	f := sessionFixtureWithProfile(t, "read-only", fmt.Sprintf(`[accounts]
+alias = %q
+nested = %q
+[profiles.default]
+sandbox = "read-only"
+guidance = %q
+[routing]
+max_attempts = 2
+`, alias, child, guidance))
+	f.terminal.doctor = func() (string, error) { return "fixture transport", nil }
+	f.terminal.read = func(transport.Terminal) (string, error) { return "", nil }
+	writeProfileTestFile(t, filepath.Join(os.Getenv("HOME"), "bin", "codex"), "#!/bin/sh\nexit 0\n", 0700)
+	mustInvoke(t, f.terminal, "run", "create", "sibling")
+	mustInvoke(t, f.terminal, "worker", "start", "sibling", "other", "-brief", f.brief)
+	stored, err := runs.Load("sibling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeArgs := []string{"profiles", "route"}
+	checks := []struct {
+		args []string
+		code int
+		min  int
+	}{
+		{[]string{"worker", "start", "sibling", "preview", "-brief", f.brief, "-dry-run"}, 0, 3},
+		{[]string{"worker", "start", "sibling", "stop", "-brief", f.brief, "-worker-sandbox", "workspace-write"}, attentionExit, 2},
+		{routeArgs, 0, 3},
+		{[]string{"profiles", "list", "-details"}, 0, 1},
+		{[]string{"doctor", "-profile", "default"}, 0, 1},
+		{[]string{"status", "sibling"}, 0, 3},
+		{[]string{"worker", "inspect", "sibling", "other"}, 0, 2},
+	}
+	assertRedacted := func(want string) {
+		t.Helper()
+		for _, check := range checks {
+			code, out, stderr := invoke(f.terminal, check.args...)
+			var value any
+			if err := json.Unmarshal([]byte(out), &value); err != nil || code != check.code {
+				t.Fatalf("%v = (%d, %q, %q), decode: %v", check.args, code, out, stderr, err)
+			}
+			count := 0
+			var visit func(any)
+			visit = func(value any) {
+				switch node := value.(type) {
+				case map[string]any:
+					for key, child := range node {
+						if key == "guidance" {
+							count++
+							if child != want {
+								t.Errorf("%v guidance = %q, want %q", check.args, child, want)
+							}
+						} else if key != "sources" {
+							visit(child)
+						}
+					}
+				case []any:
+					for _, child := range node {
+						visit(child)
+					}
+				}
+			}
+			visit(value)
+			if count < check.min || strings.Contains(out+stderr, privateSession) ||
+				strings.Contains(out+stderr, alias) || strings.Contains(out+stderr, canonical) {
+				t.Errorf("%v exposed guidance or skipped a surface (found %d guidance fields)", check.args, count)
+			}
+		}
+	}
+	plan, err := profile.ResolveRoute(context.Background(), f.repo, f.repo, profile.RouteRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawToken := chooseRoute(plan, routeContinuation{}, "", "", f.repo).Token
+	assertRedacted("Advisory: use [redacted account path], [redacted account path], [redacted account path] with [redacted session]")
+	mustInvoke(t, f.terminal, "run", "create", "damaged")
+	dir, err := runs.Dir("damaged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger := filepath.Join(dir, "run.json")
+	original, err := os.ReadFile(ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeProfileTestFile(t, ledger, "{broken", 0600)
+	assertRedacted("[redacted: incomplete session lookup]")
+	for _, args := range [][]string{routeArgs, {"worker", "start", "sibling", "preview", "-brief", f.brief, "-dry-run"}} {
+		code, out, stderr := invoke(f.terminal, args...)
+		var preview routePreview
+		if code != 0 || json.Unmarshal([]byte(out), &preview) != nil || rawToken == "" || preview.Route.Token != rawToken {
+			t.Fatalf("%v preview token changed after redaction: (%d, %s, %q)", args, code, out, stderr)
+		}
+	}
+	writeProfileTestFile(t, ledger, string(original), 0600)
+	if err := os.Chmod(ledger, 0644); err != nil {
+		t.Fatal(err)
+	}
+	assertRedacted("[redacted: incomplete session lookup]")
+	// Doctor without a profile carries no guidance. A damaged ledger must
+	// not suppress its transport diagnostic.
+	doctor := f.terminal
+	doctor.doctor = func() (string, error) { return "", errors.New("transport unavailable") }
+	if code, _, stderr := invoke(doctor, "doctor"); code != 1 || strings.TrimSpace(stderr) != "transport unavailable" {
+		t.Fatalf("doctor without guidance = (%d, %q)", code, stderr)
+	}
+
+	saved, err := runs.Load("sibling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := saved.Tasks["other"]
+	if task.Route.Settings.Guidance != guidance || !sameJSON(task.Config, stored.Tasks["other"].Config) ||
+		saved.RouteDecisions[0].Profile.Settings.Guidance != guidance {
+		t.Fatal("public output changed the stored guidance")
 	}
 }

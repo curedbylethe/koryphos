@@ -156,24 +156,28 @@ func previewSessionPlan(run *runs.Run, request runs.Reservation, selection route
 	return run.PreviewSession(request)
 }
 
+type sessionStartPreview struct {
+	routePreview
+	Session sessionPreview `json:"session"`
+}
+
+type sessionPreview struct {
+	Predecessor       string                   `json:"predecessor,omitempty"`
+	Mode              string                   `json:"mode"`
+	ReuseCount        int                      `json:"reuse_count"`
+	ExpiresAt         time.Time                `json:"expires_at,omitzero"`
+	Reason            string                   `json:"reason"`
+	InvalidatedReason runs.SessionInvalidation `json:"invalidated_reason,omitempty"`
+	SessionRedacted   bool                     `json:"session_redacted"`
+}
+
 func (c cli) previewSession(run *runs.Run, request runs.Reservation, selection routeSelection) (any, error) {
 	plan, err := previewSessionPlan(run, request, selection)
 	if err != nil {
 		return nil, err
 	}
-	type preview struct {
-		Predecessor       string                   `json:"predecessor,omitempty"`
-		Mode              string                   `json:"mode"`
-		ReuseCount        int                      `json:"reuse_count"`
-		ExpiresAt         time.Time                `json:"expires_at,omitzero"`
-		Reason            string                   `json:"reason"`
-		InvalidatedReason runs.SessionInvalidation `json:"invalidated_reason,omitempty"`
-		SessionRedacted   bool                     `json:"session_redacted"`
-	}
-	return struct {
-		routePreview
-		Session preview `json:"session"`
-	}{selection.preview(), preview{plan.Predecessor, plan.Mode, plan.ReuseCount, plan.ExpiresAt, plan.Reason, plan.InvalidatedReason, true}}, nil
+	return sessionStartPreview{selection.preview(),
+		sessionPreview{plan.Predecessor, plan.Mode, plan.ReuseCount, plan.ExpiresAt, plan.Reason, plan.InvalidatedReason, true}}, nil
 }
 
 // launchSessionWorker holds the launch claim through startup. Do not retain
@@ -364,10 +368,18 @@ func (c cli) prepareSessionFallback(runID string, task *runs.Task) (*runs.Task, 
 	})
 }
 
-func (c cli) finishSessionStart(runID string, request runs.Reservation, selection routeSelection, next routeContinuation, pane string, task *runs.Task, startErr error) (*runs.Task, error) {
+func (c cli) finishSessionStart(runID string, request runs.Reservation, selection routeSelection, next routeContinuation, pane string, task *runs.Task, startErr error, recheck func() (profile.RoutePlan, error)) (*runs.Task, error) {
 	if !canFallbackSession(task) {
 		return task, startErr
 	}
+	if task.Session.InvalidatedReason == runs.SessionSettingsChanged {
+		return nil, runs.SessionSettingsChanged
+	}
+	rechecked, err := recheck()
+	if err != nil || !sameRoutePlan(selection.Plan, rechecked) {
+		return nil, fmt.Errorf("%w: route revalidation failed before fresh session fallback", runs.SessionSettingsChanged)
+	}
+	selection.Plan = rechecked
 	original, err := c.prepareSessionFallback(runID, task)
 	if err == nil {
 		var fresh *runs.Task
@@ -408,7 +420,9 @@ func (c cli) dispatchSessionBrief(runID string, task *runs.Task, instruction str
 		ID: saved.ID, Tree: saved.Tree, Brief: instruction, Deps: saved.Deps,
 		Session: &runs.SessionAdmission{InstructionDigest: runs.InstructionDigest(instruction)},
 	}
-	return c.finishSessionStart(runID, request, selection, next, pane, saved, dispatchErr)
+	return c.finishSessionStart(runID, request, selection, next, pane, saved, dispatchErr, func() (profile.RoutePlan, error) {
+		return resolveSessionRoute(saved)
+	})
 }
 
 func (c cli) verifyPendingSessionExit(task *runs.Task, record *terminalRecord) {
@@ -507,14 +521,18 @@ type workerInspection struct {
 	Screen string     `json:"screen"`
 }
 
-func privateSessionRedactor(ids map[string]bool) *strings.Replacer {
+func privateSessionReplacements(ids map[string]bool) []string {
 	ordered := slices.Sorted(maps.Keys(ids))
 	slices.SortStableFunc(ordered, func(a, b string) int { return len(b) - len(a) })
 	var pairs []string
 	for _, id := range ordered {
 		pairs = append(pairs, id, "[redacted session]")
 	}
-	return strings.NewReplacer(pairs...)
+	return pairs
+}
+
+func privateSessionRedactor(ids map[string]bool) *strings.Replacer {
+	return strings.NewReplacer(privateSessionReplacements(ids)...)
 }
 
 func sessionOutputRedactor(private map[string]bool, lookupErr error) func(string) string {
@@ -529,20 +547,61 @@ func sessionOutputRedactor(private map[string]bool, lookupErr error) func(string
 	}
 }
 
+func guidanceRedactor(private map[string]bool, lookupErr error) func(string) string {
+	if lookupErr != nil {
+		return sessionOutputRedactor(private, lookupErr)
+	}
+	var replace func(string) string
+	return func(value string) string {
+		if value == "" {
+			return value
+		}
+		if replace == nil {
+			homes, err := profile.AccountHomes()
+			if err != nil {
+				replace = func(string) string { return "[redacted: incomplete account lookup]" }
+			} else {
+				pairs := make([]string, 0, 2*(len(homes)+len(private)))
+				for _, path := range homes {
+					pairs = append(pairs, path, "[redacted account path]")
+				}
+				pairs = append(pairs, privateSessionReplacements(private)...)
+				replace = strings.NewReplacer(pairs...).Replace
+			}
+		}
+		return replace(value)
+	}
+}
+
+// Only these public outputs can carry guidance without a run ID.
+func outputHasGuidance(value any) bool {
+	switch v := value.(type) {
+	case routePreview:
+		return v.hasGuidance()
+	case sessionStartPreview:
+		return v.hasGuidance()
+	case []profile.ProfileSummary:
+		return slices.ContainsFunc(v, func(summary profile.ProfileSummary) bool { return summary.Settings.Guidance != "" })
+	case doctorResult:
+		return v.CheckResult != nil && v.Settings.Guidance != ""
+	}
+	return false
+}
+
 func redactSessionOutput(value any, private map[string]bool, lookupErr error) any {
 	redact := sessionOutputRedactor(private, lookupErr)
-	redactConfig := len(private) > 0 || lookupErr != nil
+	redactGuidance := guidanceRedactor(private, lookupErr)
 	redactTurn := redact
 	if lookupErr != nil {
 		redactTurn = func(string) string { return "" }
 	}
 	switch v := value.(type) {
 	case *runs.Task:
-		return publicSessionTask(v, redact, redactTurn, redactConfig)
+		return publicSessionTask(v, redact, redactTurn, redactGuidance)
 	case *runs.Run:
-		return publicSessionRun(v, redact, redactTurn, redactConfig)
+		return publicSessionRun(v, redact, redactTurn, redactGuidance)
 	case runStatus:
-		v.Run = publicSessionRun(v.Run, redact, redactTurn, redactConfig)
+		v.Run = publicSessionRun(v.Run, redact, redactTurn, redactGuidance)
 		if v.objectivesErrorBounded {
 			v.ObjectivesError = privateSessionRedactor(private).Replace(v.ObjectivesError)
 		} else {
@@ -559,7 +618,25 @@ func redactSessionOutput(value any, private map[string]bool, lookupErr error) an
 		return v
 	case workerInspection:
 		v.Screen = redact(v.Screen)
-		v.Task = publicSessionTask(v.Task, redact, redactTurn, redactConfig)
+		v.Task = publicSessionTask(v.Task, redact, redactTurn, redactGuidance)
+		return v
+	case routePreview:
+		return publicRoutePreview(v, redactGuidance)
+	case sessionStartPreview:
+		v.routePreview = publicRoutePreview(v.routePreview, redactGuidance)
+		return v
+	case []profile.ProfileSummary:
+		public := slices.Clone(v)
+		for i := range public {
+			public[i].Settings.Guidance = redactGuidance(public[i].Settings.Guidance)
+		}
+		return public
+	case doctorResult:
+		if v.CheckResult != nil {
+			check := *v.CheckResult
+			check.Settings.Guidance = redactGuidance(check.Settings.Guidance)
+			v.CheckResult = &check
+		}
 		return v
 	case workerResponse:
 		if private[v.Session] || lookupErr != nil {
@@ -606,24 +683,40 @@ func sessionOutputRun(args []string) string {
 	return ""
 }
 
-func publicSessionRun(run *runs.Run, redact, redactTurn func(string) string, redactConfig bool) *runs.Run {
+func publicRoutePreview(v routePreview, redactGuidance func(string) string) routePreview {
+	v.Guidance = redactGuidance(v.Guidance)
+	v.Route.Plan.Candidates = slices.Clone(v.Route.Plan.Candidates)
+	for i := range v.Route.Plan.Candidates {
+		settings := &v.Route.Plan.Candidates[i].Settings
+		settings.Guidance = redactGuidance(settings.Guidance)
+	}
+	v.Route.Decisions = publicRouteDecisions(v.Route.Decisions, redactGuidance)
+	return v
+}
+
+func publicRouteDecisions(decisions []runs.RouteDecision, redactGuidance func(string) string) []runs.RouteDecision {
+	public := slices.Clone(decisions)
+	for i := range public {
+		decision := &public[i]
+		if decision.Profile != nil && decision.Profile.Settings.Guidance != "" {
+			candidate := *decision.Profile
+			candidate.Settings.Guidance = redactGuidance(candidate.Settings.Guidance)
+			decision.Profile = &candidate
+		}
+	}
+	return public
+}
+
+func publicSessionRun(run *runs.Run, redact, redactTurn, redactGuidance func(string) string) *runs.Run {
 	if run == nil {
 		return nil
 	}
 	public := *run
 	public.Tasks = make(map[string]*runs.Task, len(run.Tasks))
 	for id, task := range run.Tasks {
-		public.Tasks[id] = publicSessionTask(task, redact, redactTurn, redactConfig)
+		public.Tasks[id] = publicSessionTask(task, redact, redactTurn, redactGuidance)
 	}
-	public.RouteDecisions = slices.Clone(run.RouteDecisions)
-	for i := range public.RouteDecisions {
-		decision := &public.RouteDecisions[i]
-		if decision.Profile != nil && decision.Profile.Settings.Guidance != "" {
-			candidate := *decision.Profile
-			candidate.Settings.Guidance = redact(candidate.Settings.Guidance)
-			decision.Profile = &candidate
-		}
-	}
+	public.RouteDecisions = publicRouteDecisions(run.RouteDecisions, redactGuidance)
 	if run.Attribution != nil {
 		attribution := *run.Attribution
 		attribution.Candidates = maps.Clone(attribution.Candidates)
@@ -667,29 +760,35 @@ func publicExtraRounds(rounds []runs.ExtraRound, redact func(string) string) []r
 	return public
 }
 
-func publicSessionTask(task *runs.Task, redact, redactTurn func(string) string, redactConfig bool) *runs.Task {
+func publicSessionTask(task *runs.Task, redact, redactTurn, redactGuidance func(string) string) *runs.Task {
 	if task == nil {
 		return nil
 	}
 	public := *task
 	if task.Route != nil && task.Route.Settings.Guidance != "" {
 		route := *task.Route
-		route.Settings.Guidance = redact(route.Settings.Guidance)
+		route.Settings.Guidance = redactGuidance(route.Settings.Guidance)
 		public.Route = &route
 	}
-	if len(task.Config) != 0 && redactConfig {
+	if len(task.Config) != 0 {
 		var config any
 		decoder := json.NewDecoder(bytes.NewReader(task.Config))
 		decoder.UseNumber()
 		if err := decoder.Decode(&config); err != nil {
 			public.Config = nil
-		} else if redactConfigGuidance(config, redact) {
+		} else if redactConfigGuidance(config, redactGuidance) {
 			public.Config, _ = json.Marshal(config)
 		}
 	}
 	if task.Session != nil {
 		session := *task.Session
 		session.SessionID = ""
+		if session.Resolution != nil {
+			resolution := *session.Resolution
+			resolution.Invocation.Guidance = redactGuidance(resolution.Invocation.Guidance)
+			resolution.Worker.Guidance = redactGuidance(resolution.Worker.Guidance)
+			session.Resolution = &resolution
+		}
 		public.Session = &session
 	}
 	public.Blocker = redact(public.Blocker)

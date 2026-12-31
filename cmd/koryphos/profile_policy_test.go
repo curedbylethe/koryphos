@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/curedbylethe/koryphos/internal/profile"
+	"github.com/curedbylethe/koryphos/internal/runs"
 	"github.com/curedbylethe/koryphos/internal/transport"
 )
 
@@ -208,6 +209,123 @@ func TestEffortBoundsRequireExplicitEffort(t *testing.T) {
 	route := readRoutePreview(t, f.terminal, "profiles", "route")
 	if route.Effort != "high" || route.Route.Plan.Candidates[0].Sources["effort"] != "project_profile" {
 		t.Fatal("project effort did not satisfy user bounds")
+	}
+}
+
+func TestEffortBoundsRecheckedForFollowUp(t *testing.T) {
+	for _, tc := range []struct{ name, initial, current, diagnostic string }{
+		{"tightened minimum", "effort = 'medium'\nminimum_effort = 'low'\n", "minimum_effort = 'high'\n", "below minimum_effort"},
+		{"tightened maximum", "effort = 'high'\nmaximum_effort = 'xhigh'\n", "maximum_effort = 'medium'\n", "above maximum_effort"},
+		{"new bounds and inherited effort", "", "minimum_effort = 'medium'\n", "inherited harness effort"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixture(t, 3)
+			const header = "[profiles.engineer]\n"
+			writeProfileConfig(t, header+tc.initial)
+			f.terminal.start = idleTestWorker
+			f.terminal.inspect = sample{state: "done", seq: "10"}.observe
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				return terminal, nil
+			}
+			mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-profile", "engineer", "-brief", f.brief)
+			f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+			mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+			before := mustTask(t, "task")
+			if record, err := recordedTerminal(before); err != nil || record.Status != "idle" || record.Turn != finished {
+				t.Fatalf("fixture worker is not idle with a finished turn: %+v, %v", record, err)
+			}
+
+			writeProfileConfig(t, header+tc.current)
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				t.Fatal("sent a follow-up outside the current effort bounds")
+				return terminal, nil
+			}
+			code, out, stderr := invoke(f.terminal, "worker", "send", "run", "task", "-next", "2", "-brief", nextBrief(t, f.brief, 2))
+			after := mustTask(t, "task")
+			if code != 1 || out != "" || !strings.Contains(stderr, tc.diagnostic) ||
+				after.Attempt != 1 || after.State != before.State || !sameJSON(after.Terminal, before.Terminal) {
+				t.Fatalf("follow-up = (%d, %q, %q), task state=%q, attempt=%d", code, out, stderr, after.State, after.Attempt)
+			}
+		})
+	}
+}
+
+func TestEffortBoundsRecheckedForPendingSend(t *testing.T) {
+	for _, followUp := range []bool{false, true} {
+		name := "initial"
+		if followUp {
+			name = "follow-up"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := fixture(t, 3)
+			writeProfileConfig(t, "[profiles.default]\neffort = 'high'\nmaximum_effort = 'xhigh'\n")
+			f.terminal.start = blockedTestWorker
+			brief := f.brief
+			if followUp {
+				f.terminal.start = idleTestWorker
+				f.terminal.inspect = sample{state: "done", seq: "10"}.observe
+				f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+					return terminal, nil
+				}
+				mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", brief)
+				f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+				mustInvoke(t, f.terminal, "worker", "wait", "run", "task")
+				first := true
+				f.terminal.inspect = func(terminal transport.Terminal, details bool) (transport.Terminal, error) {
+					if first {
+						first = false
+						return sample{state: "done", seq: "11"}.observe(terminal, details)
+					}
+					return sample{status: "blocked", seq: "12"}.observe(terminal, details)
+				}
+				brief = nextBrief(t, brief, 2)
+			}
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				t.Fatal("sent a pending brief")
+				return terminal, nil
+			}
+			args := []string{"worker", "start", "run", "task", "-brief", brief}
+			if followUp {
+				args[1] = "send"
+				args = append(args, "-next", "2")
+			}
+			if code, _, stderr := invoke(f.terminal, args...); code != attentionExit {
+				t.Fatalf("park pending brief = (%d, %q)", code, stderr)
+			}
+			before := mustTask(t, "task")
+			if record, err := recordedTerminal(before); err != nil || record.Dispatch != pending {
+				t.Fatalf("fixture brief is not pending: %+v, %v", record, err)
+			}
+
+			writeProfileConfig(t, "[profiles.default]\neffort = 'medium'\nmaximum_effort = 'medium'\n")
+			f.terminal.inspect = sample{state: "idle", seq: "13"}.observe
+			code, out, stderr := invoke(f.terminal, "worker", "send", "run", "task", "-brief", brief)
+			after := mustTask(t, "task")
+			if code != 1 || out != "" || !strings.Contains(stderr, "above maximum_effort") ||
+				after.Attempt != before.Attempt || after.State != before.State || !sameJSON(after.Terminal, before.Terminal) ||
+				!after.Attempts[after.Attempt].Evidence.Timing.DispatchAt.IsZero() {
+				t.Fatalf("pending send = (%d, %q, %q), task state=%q, attempt=%d", code, out, stderr, after.State, after.Attempt)
+			}
+		})
+	}
+}
+
+func TestRunCreateWithBoundOnlyDefaultProfile(t *testing.T) {
+	f := fixture(t, 3)
+	writeProfileConfig(t, "concurrency = 2\n[profiles.default]\nconcurrency = 3\nminimum_effort = 'medium'\nmaximum_effort = 'high'\n")
+	writeProfileTestFile(t, ".koryphos.toml", "concurrency = 4\n[profiles.default]\nconcurrency = 5\n", 0600)
+	mustInvoke(t, f.terminal, "run", "create", "demo")
+	run, err := runs.Load("demo")
+	if err != nil || run.Limit != 5 {
+		t.Fatalf("run create did not use project default concurrency: %+v, %v", run, err)
+	}
+	start := []string{"worker", "start", "demo", "task", "-brief", f.brief, "-dry-run"}
+	if code, _, stderr := invoke(f.terminal, start...); code != 1 || !strings.Contains(stderr, "inherited harness effort") {
+		t.Fatalf("dry run with inherited effort = (%d, %q)", code, stderr)
+	}
+	dry := readRoutePreview(t, f.terminal, append(start, "-effort", "medium")...)
+	if dry.Effort != "medium" || dry.Concurrency != 5 {
+		t.Fatalf("dry run settings = %+v", dry.Settings)
 	}
 }
 

@@ -784,19 +784,41 @@ func PrivateSessionIDs(runID string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	private := make(map[string]bool)
-	collect := func(sibling *Run) {
-		for _, task := range sibling.Tasks {
+	return privateSessionIDs(filepath.Dir(run.dir), run)
+}
+
+// AllPrivateSessionIDs includes native session IDs from every saved run.
+func AllPrivateSessionIDs() (map[string]bool, error) {
+	home, err := stateHome()
+	if err != nil {
+		return nil, err
+	}
+	app, err := stateAppDir(home)
+	if err != nil {
+		return nil, err
+	}
+	return privateSessionIDs(app, nil)
+}
+
+func privateSessionIDs(app string, current *Run) (map[string]bool, error) {
+	var private map[string]bool
+	collect := func(run *Run) {
+		for _, task := range run.Tasks {
 			task.nativeSessions(func(id string) bool {
+				if private == nil {
+					private = make(map[string]bool)
+				}
 				private[id] = true
 				return false
 			})
 		}
 	}
-	collect(run)
-	err = run.scanRuns(func(sibling *Run) {
-		if sibling != run {
-			collect(sibling)
+	if current != nil {
+		collect(current)
+	}
+	err := scanRuns(app, current, func(run *Run) {
+		if run != current {
+			collect(run)
 		}
 	}, true)
 	return private, err

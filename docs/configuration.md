@@ -136,6 +136,7 @@ and `antigravity`, use advisory guidance. Koryphos rejects bounds for those
 harnesses because they have no defined effort ordering.
 
 Write `guidance` as preference data for choosing a profile and effort.
+Keep credentials, account paths, and other sensitive data out of `guidance`.
 Koryphos never executes it, treats it as authorization, injects it into a
 worker brief or harness arguments, or lets it override enforced settings.
 The following user-file example shows illustrative user preferences for

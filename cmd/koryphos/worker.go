@@ -230,6 +230,9 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 		if current == nil || !sameSnapshot(current, task) || current.Tree != task.Tree || current.Branch != task.Branch {
 			return errors.New("worker changed while verifying follow-up eligibility")
 		}
+		if err := validateTaskEffortBounds(current); err != nil {
+			return err
+		}
 		observeWorkerCompletion(current, currentRecord)
 		history := current.Attempts[current.Attempt]
 		history.Evidence.Outcome, history.Evidence.Blockers = workerOutcome(current, currentRecord)
@@ -545,7 +548,9 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	for {
 		task, startErr := c.startCandidate(runID, reservation, selection, next, targetPane, cwd, dir)
 		if session.Predecessor != "" {
-			return c.finishSessionStart(runID, reservation, selection, next, targetPane, task, startErr)
+			return c.finishSessionStart(runID, reservation, selection, next, targetPane, task, startErr, func() (profile.RoutePlan, error) {
+				return profile.ResolveRoute(context.Background(), routeProject(worktree, common), worktree, request)
+			})
 		}
 		if task == nil || task.Route == nil || startErr == nil {
 			return task, startErr
@@ -707,6 +712,20 @@ func prepareRecordedBrief(task *runs.Task, brief string) (string, error) {
 		return "", fmt.Errorf("read recorded worker settings: %w", err)
 	}
 	return prepareBrief(settings, brief), nil
+}
+
+func validateTaskEffortBounds(task *runs.Task) error {
+	name := task.Attempts[1].Evidence.Producer.Profile
+	if task.Route != nil && task.Route.SelectedProfile != "" {
+		name = task.Route.SelectedProfile
+	}
+	var recorded profile.Settings
+	if len(task.Config) != 0 {
+		if err := json.Unmarshal(task.Config, &recorded); err != nil {
+			return fmt.Errorf("read recorded worker settings: %w", err)
+		}
+	}
+	return profile.ValidateCurrentEffortBounds(name, recorded)
 }
 
 func prepareBrief(settings profile.Settings, brief string) string {

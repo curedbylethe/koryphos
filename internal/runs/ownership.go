@@ -167,7 +167,7 @@ func (r *Run) checkTreeOwnership(tree, access string, check ownershipCheck) (wor
 }
 
 func (r *Run) eachRun(visit func(*Run)) error {
-	return r.scanRuns(visit, false)
+	return scanRuns(filepath.Dir(r.dir), r, visit, false)
 }
 
 // ErrLedgerLoad marks a failure while loading a run ledger.
@@ -227,10 +227,12 @@ func PublicLedgerLoadError(err error) (string, bool) {
 	return strings.Join(messages, "; "), true
 }
 
-func (r *Run) scanRuns(visit func(*Run), keepGoing bool) error {
-	app := filepath.Dir(r.dir)
+func scanRuns(app string, current *Run, visit func(*Run), keepGoing bool) error {
 	entries, err := os.ReadDir(app)
 	if err != nil {
+		if current == nil && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 	var failed error
@@ -238,8 +240,8 @@ func (r *Run) scanRuns(visit func(*Run), keepGoing bool) error {
 		if !entry.IsDir() {
 			continue
 		}
-		run := r
-		if id := entry.Name(); id != r.ID {
+		run := current
+		if id := entry.Name(); current == nil || id != current.ID {
 			dir := filepath.Join(app, id)
 			// A run may be created concurrently, but its first ledger is empty.
 			if _, err := os.Lstat(filepath.Join(dir, ledgerName)); errors.Is(err, os.ErrNotExist) {

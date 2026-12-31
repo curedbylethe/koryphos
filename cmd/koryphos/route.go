@@ -58,6 +58,16 @@ type routePreview struct {
 	Route     routeSelection `json:"route"`
 }
 
+func (v routePreview) hasGuidance() bool {
+	return v.Guidance != "" ||
+		slices.ContainsFunc(v.Route.Plan.Candidates, func(candidate profile.Candidate) bool {
+			return candidate.Settings.Guidance != ""
+		}) ||
+		slices.ContainsFunc(v.Route.Decisions, func(decision runs.RouteDecision) bool {
+			return decision.Profile != nil && decision.Profile.Settings.Guidance != ""
+		})
+}
+
 type routeSelection struct {
 	Plan      profile.RoutePlan    `json:"plan"`
 	Selected  string               `json:"selected_profile,omitempty"`
@@ -247,6 +257,8 @@ func sameRoutePlan(first, second profile.RoutePlan) bool {
 	before, _ := json.Marshal(first.Policy)
 	after, _ := json.Marshal(second.Policy)
 	return string(before) == string(after) && first.Category == second.Category && first.Phase == second.Phase &&
+		first.Source == second.Source && first.Routed == second.Routed && first.Explicit == second.Explicit &&
+		first.BudgetConfigured == second.BudgetConfigured &&
 		slices.EqualFunc(first.Candidates, second.Candidates, func(a, b profile.Candidate) bool {
 			return a.PreviewToken() == b.PreviewToken()
 		})

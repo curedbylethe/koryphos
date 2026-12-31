@@ -161,6 +161,12 @@ type runStatus struct {
 	objectivesErrorBounded bool
 }
 
+type doctorResult struct {
+	Transport string          `json:"transport"`
+	Available map[string]bool `json:"available"`
+	*profile.CheckResult
+}
+
 func execute(args []string, stdout, stderr io.Writer, terminal terminalAPI) int {
 	return executeWithInput(args, os.Stdin, stdout, stderr, terminal)
 }
@@ -237,6 +243,8 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 	var lookupErr error
 	if runID := sessionOutputRun(args); positional(runID) {
 		private, lookupErr = runs.PrivateSessionIDs(runID)
+	} else if runID == "" && outputHasGuidance(value) {
+		private, lookupErr = runs.AllPrivateSessionIDs()
 	}
 	if err == nil || result.value != nil {
 		err = errors.Join(err, json.NewEncoder(stdout).Encode(redactSessionOutput(value, private, lookupErr)))
@@ -296,11 +304,7 @@ func (c cli) command(args []string) (any, error) {
 			_, lookupErr := profile.Executable(name)
 			available[name] = lookupErr == nil
 		}
-		result := struct {
-			Transport string          `json:"transport"`
-			Available map[string]bool `json:"available"`
-			*profile.CheckResult
-		}{Transport: evidence, Available: available}
+		result := doctorResult{Transport: evidence, Available: available}
 		if !profileSelected {
 			return result, transportErr
 		}
@@ -513,11 +517,11 @@ func createRun(id string, args []string) (*runs.Run, error) {
 		return nil, err
 	}
 	if set.NFlag() == 0 {
-		settings, err := profile.Resolve(root, "default", profile.Settings{}, profile.Settings{})
+		concurrency, err := profile.DefaultConcurrency(root)
 		if err != nil {
 			return nil, err
 		}
-		*limit = settings.Concurrency
+		*limit = concurrency
 	}
 	if *limit < 1 {
 		return nil, errors.New("run limit must be positive")

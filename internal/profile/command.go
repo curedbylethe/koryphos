@@ -93,6 +93,13 @@ func (s Settings) validateEffortBounds() error {
 	return nil
 }
 
+func (s Settings) requireExplicitEffort() error {
+	if (s.MinimumEffort != "" || s.MaximumEffort != "") && s.Effort == "" {
+		return fmt.Errorf("%w: inherited harness effort cannot satisfy configured effort bounds. Set an explicit effort within the permitted range", ErrEffortBounds)
+	}
+	return nil
+}
+
 func allowedValue(name, value string, allowed ...string) error {
 	if value != "" && !oneOf(value, allowed...) {
 		return fmt.Errorf("unsupported %s %q. Accepted values are %s", name, value, strings.Join(allowed, ", "))
@@ -227,8 +234,8 @@ func (s Settings) validate() error {
 	if err := s.validateValues(); err != nil {
 		return err
 	}
-	if (s.MinimumEffort != "" || s.MaximumEffort != "") && s.Effort == "" {
-		return fmt.Errorf("%w: inherited harness effort cannot satisfy configured effort bounds. Set an explicit effort within the permitted range", ErrEffortBounds)
+	if err := s.requireExplicitEffort(); err != nil {
+		return err
 	}
 	if s.Harness == "antigravity" && s.Model == "" {
 		return fmt.Errorf("Antigravity requires an explicit model ID. Select one from agy models")

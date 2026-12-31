@@ -62,7 +62,10 @@ type config struct {
 	policies       map[string]policyPatch
 }
 
-const defaultName = "default"
+const (
+	defaultName        = "default"
+	defaultConcurrency = 4
+)
 
 var identifier = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*$`)
 var categories = []string{"exploration", "mechanical", "implementation", "review", "research", "documentation"}
@@ -81,6 +84,49 @@ func ResolveWorker(root string, explicitProfile *string, category string, invoca
 		return Settings{}, err
 	}
 	return route.Candidates[0].Settings, nil
+}
+
+// DefaultConcurrency resolves the run limit without requiring launch settings.
+func DefaultConcurrency(root string) (int, error) {
+	user, project, err := readConfigs(root)
+	if err != nil {
+		return 0, err
+	}
+	limit := defaultConcurrency
+	for _, concurrency := range []int{
+		user.Concurrency, user.Profiles[defaultName].Concurrency,
+		project.Concurrency, project.Profiles[defaultName].Concurrency,
+	} {
+		if concurrency != 0 {
+			limit = concurrency
+		}
+	}
+	return limit, nil
+}
+
+// ValidateCurrentEffortBounds checks the worker's launch effort against current user policy.
+func ValidateCurrentEffortBounds(name string, recorded Settings) error {
+	user, err := readUserConfig()
+	if err != nil {
+		return err
+	}
+	if name == "" {
+		name = defaultName
+	}
+	current := user.Profiles[name]
+	if current.MinimumEffort == "" && current.MaximumEffort == "" {
+		return nil
+	}
+	recorded = recorded.withHarnessDefaults()
+	recorded.MinimumEffort, recorded.MaximumEffort = current.MinimumEffort, current.MaximumEffort
+	err = recorded.validateEffortBounds()
+	if err == nil && len(recorded.orderedEfforts()) == 0 {
+		err = fmt.Errorf("harness %q does not support ordered effort bounds", recorded.Harness)
+	}
+	if err != nil {
+		return fmt.Errorf("profile %q: %w: %w", name, ErrEffortBounds, err)
+	}
+	return recorded.requireExplicitEffort()
 }
 
 func resolve(name string, user, project config, invocation, worker Settings) (Settings, error) {
@@ -106,7 +152,7 @@ func resolveSettings(name string, user, project config, invocation, worker Setti
 		scope    string
 		settings Settings
 	}{
-		{"built_in", Settings{Placement: "tab", Concurrency: 4}},
+		{"built_in", Settings{Placement: "tab", Concurrency: defaultConcurrency}},
 		{"user", Settings{Concurrency: user.Concurrency, Placement: user.Placement}},
 		{"user_profile", userSettings},
 		{"project", Settings{Concurrency: project.Concurrency, Placement: project.Placement}},
@@ -255,6 +301,28 @@ func readUserConfig() (config, error) {
 		return config{}, fmt.Errorf("XDG_CONFIG_HOME must be absolute")
 	}
 	return readConfig(pathUnder(dir, "koryphos/config.toml"), false)
+}
+
+// AccountHomes returns configured account paths and their resolvable canonical forms.
+func AccountHomes() ([]string, error) {
+	user, err := readUserConfig()
+	if err != nil {
+		return nil, err
+	}
+	homes := make(map[string]bool)
+	for _, path := range user.Accounts {
+		homes[path] = true
+		if canonical, err := filepath.EvalSymlinks(path); err == nil {
+			homes[canonical] = true
+		}
+	}
+	paths := make([]string, 0, len(homes))
+	for path := range homes {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	slices.SortStableFunc(paths, func(a, b string) int { return len(b) - len(a) })
+	return paths, nil
 }
 
 func readConfig(path string, project bool) (config, error) {

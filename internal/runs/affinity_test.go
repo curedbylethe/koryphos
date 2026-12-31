@@ -48,6 +48,32 @@ func setAffinityResponse(t *testing.T, runID, id string) {
 	})
 }
 
+func TestSessionAllPrivateIDs(t *testing.T) {
+	t.Run("missing state", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "state")
+		t.Setenv("XDG_STATE_HOME", home)
+		if ids, err := AllPrivateSessionIDs(); ids != nil || err != nil {
+			t.Fatalf("missing state returned %v, %v", ids, err)
+		}
+		if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("state directory was created or could not be checked: %v", err)
+		}
+	})
+	t.Run("damaged sibling retains known IDs", func(t *testing.T) {
+		_, tree, _ := makeAffinitySource(t)
+		damaged, err := Create("aaa-damaged", tree, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(damaged.dir, ledgerName), []byte("{broken"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if ids, err := AllPrivateSessionIDs(); !ids[affinityTestID] || !errors.Is(err, ErrLedgerLoad) {
+			t.Fatalf("lookup did not retain known IDs with a bounded load error: %v, %v", ids, err)
+		}
+	})
+}
+
 func TestSessionAffinityInvalidations(t *testing.T) {
 	tests := []struct {
 		name   string

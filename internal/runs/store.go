@@ -32,25 +32,40 @@ func checkName(name string) error {
 
 // Dir returns the absolute path for a run without creating it.
 func Dir(id string) (string, error) {
-	stateHome := os.Getenv("XDG_STATE_HOME")
-	if stateHome == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		stateHome = filepath.Join(home, ".local", "state")
+	home, err := stateHome()
+	if err != nil {
+		return "", err
 	}
-	return runDir(stateHome, id)
+	return runDir(home, id)
+}
+
+func stateHome() (string, error) {
+	if dir := os.Getenv("XDG_STATE_HOME"); dir != "" {
+		return dir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "state"), nil
 }
 
 func runDir(stateHome, id string) (string, error) {
 	if err := checkName(id); err != nil {
 		return "", err
 	}
-	if !filepath.IsAbs(stateHome) {
-		return "", fmt.Errorf("state home must be absolute: %q", stateHome)
+	app, err := stateAppDir(stateHome)
+	if err != nil {
+		return "", err
 	}
-	return filepath.Join(stateHome, "koryphos", id), nil
+	return filepath.Join(app, id), nil
+}
+
+func stateAppDir(home string) (string, error) {
+	if !filepath.IsAbs(home) {
+		return "", fmt.Errorf("state home must be absolute: %q", home)
+	}
+	return filepath.Join(home, "koryphos"), nil
 }
 
 // Create initializes a new ledger. Repo records the canonical common Git directory.

@@ -18,22 +18,40 @@ func TestEventFeedRolloverAndPaging(t *testing.T) {
 	reserveTask(t, run.ID, "worker", filepath.Dir(run.Repo))
 	first := run.EventPage(nil, 0).Cursor
 
-	// Change the same worker's supervision condition repeatedly, across
-	// independent durable commits.
-	for i := 0; i < EventCapacity+8; i++ {
+	change := func(task *Task, i int) {
+		task.State = "blocked"
+		if i%2 == 1 {
+			task.State = "active"
+		}
+		task.Blocker = fmt.Sprintf("private diagnostic %d", i)
+	}
+	current, err := Load(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Generate history below the cap in memory, then exercise durable
+	// commits at the cap and through repeated rollover.
+	worker := current.Tasks["worker"]
+	before := make(map[string]Task, 1)
+	const seed = EventCapacity - 2 // The reservation already produced one event.
+	for i := range seed {
+		before[worker.ID] = snapshotTask(worker)
+		change(worker, i)
+		current.appendEvents(before, current.UpdatedAt)
+	}
+	if err := writeRun(current.dir, current, os.Rename); err != nil {
+		t.Fatal(err)
+	}
+	for i := seed; i < EventCapacity+8; i++ {
 		_, err := UpdateTask(run.ID, "worker", func(task *Task) error {
-			task.State = "blocked"
-			if i%2 == 1 {
-				task.State = "active"
-			}
-			task.Blocker = fmt.Sprintf("private diagnostic %d", i)
+			change(task, i)
 			return nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	current, err := Load(run.ID)
+	current, err = Load(run.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

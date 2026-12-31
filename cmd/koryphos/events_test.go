@@ -692,15 +692,68 @@ func TestRunWaitDeadlineWithContextTransport(t *testing.T) {
 	if err := os.WriteFile(path, []byte(content), 0700); err != nil {
 		t.Fatal(err)
 	}
-	started := time.Now()
-	code, out, stderr := invoke(systemTerminal, "run", "wait", "run", "-timeout", "1200ms")
-	var page runs.EventPage
-	if err := json.Unmarshal([]byte(out), &page); err != nil || code != 124 ||
-		time.Since(started) > 3*time.Second || !reflect.DeepEqual(before, page) {
-		t.Fatalf("transport deadline = (%d, %s, %q), elapsed %s, decode %v", code, out, stderr, time.Since(started), err)
+	api := systemTerminal
+	probeErr := make(chan error, 1)
+	api.inspectContext = func(ctx context.Context, term transport.Terminal, pending bool) (transport.Terminal, error) {
+		observed, err := transport.InspectContext(ctx, term, pending)
+		select {
+		case probeErr <- err:
+		default:
+		}
+		return observed, err
 	}
-	if _, err := os.Stat(marker); err != nil {
-		t.Fatalf("deadline test did not enter the subprocess: %v", err)
+
+	// Expire the wait once the real transport child is running.
+	parent, stop := context.WithCancel(t.Context())
+	deadline, expire := context.WithCancelCause(parent)
+	done := make(chan struct{})
+	var page runs.EventPage
+	var err error
+	go func() {
+		defer close(done)
+		page, err = (cli{api}).waitRunUntil(parent, deadline, "run", nil)
+	}()
+	defer func() {
+		stop()
+		<-done
+	}()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	startup := time.NewTimer(5 * time.Second)
+	defer startup.Stop()
+	for {
+		if _, statErr := os.Stat(marker); statErr == nil {
+			break
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatal(statErr)
+		}
+		select {
+		case <-ticker.C:
+		case <-done:
+			t.Fatalf("wait returned before entering transport: %v", err)
+		case <-startup.C:
+			t.Fatal("transport subprocess did not start")
+		}
+	}
+	expire(context.DeadlineExceeded)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("wait did not return after the transport deadline")
+	}
+	var result resultError
+	if !errors.As(err, &result) || result.code != deadlineExit ||
+		!errors.Is(result.error, context.DeadlineExceeded) || !reflect.DeepEqual(before, page) {
+		t.Fatalf("transport deadline = (%+v, %v)", page, err)
+	}
+	// The probe's own deadline must not be what stopped the subprocess.
+	select {
+	case err := <-probeErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("transport did not observe wait cancellation: %v", err)
+		}
+	default:
+		t.Fatal("wait returned before the transport probe finished")
 	}
 }
 
@@ -1154,7 +1207,6 @@ func TestRunWaitCLIReapsSiblingProbe(t *testing.T) {
 	t.Setenv("KORY_EVENT_TEST_MARKER", marker)
 	writeRunWaitCMUX(t, path, `[{"app":"codex","state":"done","updated_seq":"12"}]`)
 	cmd := turnProcess(t, "run", "wait", "run", "-timeout", "3s")
-	cmd.Env = append(cmd.Env, "GORACE=atexit_sleep_ms=0")
 	out, err := cmd.CombinedOutput()
 	data, readErr := os.ReadFile(marker)
 	if readErr != nil {

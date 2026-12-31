@@ -152,12 +152,17 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		// that the worker's current turn or delivery has changed.
 		if attempt == task.Attempt && knownAttempt == 0 {
 			record.Turn = finished
+			before := record
 			if record.Dispatch == sending {
 				recordDelivery(task, "response", task.Attempts[attempt].Response.ReceivedAt)
 				record.Dispatch = submitted // Only a delivered brief gets an answer.
 				applyObservation(task, &record, nil)
 			}
-			return storeTerminal(task, record)
+			if err := storeTerminal(task, record); err != nil {
+				return err
+			}
+			observeDispatchAttribution(run, task, before)
+			return nil
 		}
 		return nil
 	})

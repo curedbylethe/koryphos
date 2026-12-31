@@ -107,3 +107,185 @@ func TestWorkerAttributionReviewDisposition(t *testing.T) {
 		t.Fatalf("result attribution = %+v", noReport)
 	}
 }
+
+func setReviewerDelivery(t *testing.T, delivered bool) {
+	t.Helper()
+	if _, err := updateTask("run", "reviewer", func(task *runs.Task) error {
+		entry := task.Attempts[task.Attempt]
+		if delivered {
+			entry.Evidence.Timing.Delivered = runs.Observation{At: time.Now().UTC(), Source: "transport"}
+		} else {
+			entry.Evidence.Timing.Delivered = runs.Observation{}
+			entry.Response = nil
+		}
+		task.SaveAttempt(task.Attempt, entry)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAttributionReviewerDeliveryScopeAndInfraRetryFollowUp(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-revision", f.revision)
+	tree := filepath.Join(t.TempDir(), "reviewer")
+	f.git(t, "worktree", "add", "-b", "reviewer", tree)
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = sample{state: "done", seq: "20"}.observe
+	mustInvoke(t, f.terminal, "worker", "start", "run", "reviewer", "-tree", tree, "-brief", f.brief,
+		"-reviews", "task", "-review-scope", "full", "-candidate", f.revision, "-profile", "default")
+	review := []string{"worker", "review", "run", "task", "-revision", f.revision}
+	// An undelivered reviewer cannot record a conclusive disposition.
+	setReviewerDelivery(t, false)
+	for _, decision := range []string{"changes-requested", "accept"} {
+		code, _, stderr := invoke(f.terminal, append(review, "-decision", decision,
+			"-reviewer", "reviewer", "-scope", "full", "-finding", "finding-1")...)
+		if code != 1 || !strings.Contains(stderr, "no confirmed delivery") {
+			t.Fatalf("undelivered %s = exit %d, %s", decision, code, stderr)
+		}
+	}
+	setReviewerDelivery(t, true)
+	if code, _, stderr := invoke(f.terminal, append(review, "-decision", "changes-requested",
+		"-reviewer", "reviewer", "-scope", "targeted", "-finding", "finding-1")...); code != 1 ||
+		!strings.Contains(stderr, "conflicts with reviewer scope") {
+		t.Fatalf("conflicting scope = exit %d, %s", code, stderr)
+	}
+	mustInvoke(t, f.terminal, append(review, "-decision", "changes-requested",
+		"-reviewer", "reviewer", "-scope", "full", "-finding", "finding-1")...)
+	// Operator-attested acceptance without -reviewer still works.
+	mustInvoke(t, f.terminal, append(review, "-decision", "accept", "-scope", "targeted")...)
+	// An explicit infra_retry follow-up records a follow_up retry, distinct
+	// from resend and replacement retries.
+	f.terminal.inspect = sample{state: "done", seq: "21"}.observe
+	mustInvoke(t, f.terminal, "worker", "wait", "run", "reviewer")
+	mustInvoke(t, f.terminal, "worker", "send", "run", "reviewer", "-next", "2",
+		"-brief", nextBrief(t, f.brief, 2), "-cause", "infra_retry", "-because", "evidence-1")
+	run, err := runs.Load("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(run.Attribution.Retries) != 1 || run.Attribution.Retries[0].Kind != "follow_up" ||
+		run.Attribution.Retries[0].Attempt != 2 {
+		t.Fatalf("retries = %+v", run.Attribution.Retries)
+	}
+	if got := run.Analytics().Attribution; got.Retries["follow_up"] != 1 {
+		t.Fatalf("analytics retries = %+v", got.Retries)
+	}
+}
+
+func TestAttributionReceiptFirstResendRecordedOnce(t *testing.T) {
+	submittedFixture(t)
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		record, err := recordedTerminal(task)
+		if err != nil {
+			return err
+		}
+		record.Dispatch = sending
+		entry := task.Attempts[task.Attempt]
+		entry.Evidence.SubmissionRefused = true
+		entry.Evidence.Timing.Delivered = runs.Observation{}
+		task.SaveAttempt(task.Attempt, entry)
+		task.State = "uncertain"
+		return storeTerminal(task, record)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The response receipt confirms delivery before any transport confirmation.
+	deliverTurn(t, codexPayload(t, "session", "one", "answer", "secret prompt"))
+	countResends := func() int {
+		run, err := runs.Load("run")
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, retry := range run.Attribution.Retries {
+			if retry.Kind == "resend" {
+				count++
+			}
+		}
+		return count
+	}
+	if count := countResends(); count != 1 {
+		t.Fatalf("resend retries after receipt = %d", count)
+	}
+	// A repeated observation of the same transition never duplicates it.
+	if _, err := runs.Update("run", func(run *runs.Run) error {
+		observeDispatchAttribution(run, run.Tasks["task"], terminalRecord{Dispatch: sending})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if count := countResends(); count != 1 {
+		t.Fatalf("resend retries after replay = %d", count)
+	}
+}
+
+func TestAttributionRunWaitReviewerStartupFailed(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-revision", f.revision)
+	tree := filepath.Join(t.TempDir(), "reviewer")
+	f.git(t, "worktree", "add", "-b", "reviewer", tree)
+	if _, err := runs.Reserve("run", runs.Reservation{
+		ID: "reviewer", Tree: tree, Brief: "review brief", Reviews: "task",
+		Attribution: runs.AttemptAttribution{Scope: "targeted"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := updateTask("run", "reviewer", func(task *runs.Task) error {
+		task.State = "blocked"
+		return storeTerminal(task, terminalRecord{
+			Terminal: transport.Terminal{ID: "reviewer-terminal", Status: "blocked"},
+			Dispatch: pending,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := runs.Load("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := run.Tasks["reviewer"]
+	record, err := recordedTerminal(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Status = "exited"
+	// This is the observation path run wait applies to probe samples.
+	if _, err := runs.Update("run", func(current *runs.Run) error {
+		return applyRunProbes(current, []runProbe{{task: task, runStart: run.CreatedAt, record: record}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run, err = runs.Load("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	launches := run.Attribution.ReviewerLaunches
+	if len(launches) != 1 || launches[0].Outcome != "startup_failed" {
+		t.Fatalf("reviewer launches = %+v", launches)
+	}
+}
+
+func TestAttributionReviewEscalationPhaseWithoutReplaces(t *testing.T) {
+	f := submittedFixture(t)
+	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-revision", f.revision)
+	tree := filepath.Join(t.TempDir(), "reviewer")
+	f.git(t, "worktree", "add", "-b", "reviewer", tree)
+	f.terminal.start = idleTestWorker
+	f.terminal.inspect = sample{state: "done", seq: "20"}.observe
+	base := []string{"worker", "start", "run", "reviewer", "-tree", tree, "-brief", f.brief,
+		"-reviews", "task", "-review-scope", "full", "-candidate", f.revision, "-profile", "default",
+		"-cause", "review_escalation", "-because", "nonexistent"}
+	code, _, stderr := invoke(f.terminal, append(base, "-category", "review", "-phase", "review")...)
+	if code != 1 || !strings.Contains(stderr, "requires -replaces") {
+		t.Fatalf("explicit phase = exit %d, %s", code, stderr)
+	}
+	if run, err := runs.Load("run"); err != nil || run.Tasks["reviewer"] != nil {
+		t.Fatalf("rejected start created reviewer: %+v, %v", run.Tasks["reviewer"], err)
+	}
+	// Omitting -phase on an initial reviewer still succeeds.
+	mustInvoke(t, f.terminal, base...)
+}

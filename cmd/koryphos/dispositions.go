@@ -120,15 +120,30 @@ func observeDispatchAttribution(run *runs.Run, task *runs.Task, before terminalR
 		return false
 	}
 	entry := task.Attempts[task.Attempt]
+	changed := false
 	if before.Dispatch == sending && after.Dispatch == pending && !entry.Evidence.SubmissionRefused {
 		entry.Evidence.SubmissionRefused = true
 		task.SaveAttempt(task.Attempt, entry)
-	}
-	changed := false
-	if before.Dispatch == sending && after.Dispatch == submitted && entry.Evidence.SubmissionRefused &&
-		entry.Evidence.Timing.Delivered.Source == "transport" {
-		run.RecordInfraRetry(task, "resend", fmt.Sprintf("%s/%s/%d", run.ID, task.ID, task.Attempt))
 		changed = true
+	}
+	// A refused submission confirmed by either transport or a response receipt
+	// is one resend retry per attempt; never record it twice.
+	if before.Dispatch == sending && after.Dispatch == submitted && entry.Evidence.SubmissionRefused &&
+		(entry.Evidence.Timing.Delivered.Source == "transport" || entry.Evidence.Timing.Delivered.Source == "response") {
+		trigger := fmt.Sprintf("%s/%s/%d", run.ID, task.ID, task.Attempt)
+		recorded := false
+		if run.Attribution != nil {
+			for _, retry := range run.Attribution.Retries {
+				if retry.Kind == "resend" && retry.TaskID == task.ID && retry.Attempt == task.Attempt {
+					recorded = true
+					break
+				}
+			}
+		}
+		if !recorded {
+			run.RecordInfraRetry(task, "resend", trigger)
+			changed = true
+		}
 	}
 	failed := after.Status == "exited" && (after.Dispatch == stopped || after.Dispatch == pending) &&
 		entry.Evidence.Timing.Delivered.At.IsZero() && entry.Response == nil

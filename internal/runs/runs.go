@@ -479,6 +479,9 @@ func (r *Run) FollowUp(task *Task, brief, overBudget string, attribution ...Atte
 		ReviewScope: scope, TargetCandidate: target, Cause: options.Cause, Because: options.Because,
 		Timing: AttemptTiming{ReservedAt: time.Now().UTC()},
 	}})
+	if options.Cause == "infra_retry" {
+		r.RecordInfraRetry(task, "follow_up", options.Because)
+	}
 	if task.Reviews != "" {
 		task.Report = ""
 	}

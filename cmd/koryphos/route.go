@@ -332,7 +332,7 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown, reco
 			cause, because = "", ""
 		}
 		if cause == "review_escalation" && reviews != "" && routeEvidenceID.MatchString(because) &&
-			(request.Phase == "" || request.Phase == "review") && cooldown == "" && reconciliation == "" {
+			request.Phase == "" && cooldown == "" && reconciliation == "" {
 			return routeContinuation{}, nil
 		}
 		if cause != "" || because != "" || cooldown != "" || reconciliation != "" ||

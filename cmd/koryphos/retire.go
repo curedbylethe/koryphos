@@ -35,6 +35,12 @@ func (c cli) retire(runID, taskID, reason string, confirmStopped bool) (*runs.Ta
 			return errors.New("worker changed while verifying retirement eligibility")
 		}
 		observeWorkerCompletion(current, check.record)
+		record, _ := recordedTerminal(current)
+		entry := current.Attempts[current.Attempt]
+		failed := (check.record.Status == "exited" || record.Status == "exited") &&
+			record.Dispatch != submitted && check.record.Dispatch != submitted &&
+			entry.Evidence.Timing.Delivered.At.IsZero() && entry.Response == nil
+		run.ObserveReviewerLaunch(current, failed)
 		return run.Retire(taskID, reason)
 	})
 	if err != nil {

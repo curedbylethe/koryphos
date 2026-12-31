@@ -346,7 +346,8 @@ func (r *Run) ObserveReviewerLaunch(task *Task, startupFailed bool) bool {
 			continue
 		}
 		if launch.Outcome == "unresolved" {
-			if !task.Attempts[task.Attempt].Evidence.Timing.Delivered.At.IsZero() {
+			if !task.Attempts[task.Attempt].Evidence.Timing.Delivered.At.IsZero() ||
+				task.Attempts[task.Attempt].Response != nil {
 				launch.Outcome = "started"
 				return true
 			}
@@ -437,6 +438,16 @@ func (r *Run) RecordDisposition(id string, request DispositionRequest) error {
 		}
 		reviewerAttempt = reviewer.Attempt
 		reviewerEvidence = reviewer.Attempts[reviewerAttempt].Evidence
+		if conclusive(request.Decision) {
+			entry := reviewer.Attempts[reviewerAttempt]
+			if reviewerEvidence.Timing.Delivered.At.IsZero() && entry.Response == nil {
+				return fmt.Errorf("reviewer %q has no confirmed delivery", request.Reviewer)
+			}
+			if reviewerEvidence.ReviewScope != "" && request.Scope != "" &&
+				request.Scope != reviewerEvidence.ReviewScope {
+				return fmt.Errorf("review scope %q conflicts with reviewer scope %q", request.Scope, reviewerEvidence.ReviewScope)
+			}
+		}
 		if scope == "" {
 			scope = reviewerEvidence.ReviewScope
 		}

@@ -3,6 +3,7 @@ package runs
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"math"
 	"regexp"
 	"slices"
@@ -394,6 +395,9 @@ type AttributionSummary struct {
 	Retries              map[string]int               `json:"retries"`
 	ReviewerLaunches     map[string]int               `json:"reviewer_launches"`
 	Exceptions           int                          `json:"exceptions"`
+	RemediationAttempts  int                          `json:"remediation_attempts"`
+	Replacements         int                          `json:"replacements"`
+	Escalations          int                          `json:"escalations"`
 	Acceptances          int                          `json:"acceptances"`
 	LegacyAcceptances    int                          `json:"legacy_acceptances"`
 	PostAcceptanceChecks map[string]int               `json:"post_acceptance_checks"`
@@ -412,6 +416,11 @@ type AttributionProducerSummary struct {
 	ReviewerLaunches int    `json:"reviewer_launches"`
 }
 
+type escalationAttempt struct {
+	key     string // run/task/attempt
+	because string
+}
+
 type objectiveAttribution struct {
 	candidates   map[string]ReviewCandidate
 	inherited    map[string]bool
@@ -423,6 +432,12 @@ type objectiveAttribution struct {
 	acceptances  []CanonicalAcceptance
 	checks       []PostAcceptanceCheck
 	remediation  time.Time
+	// remediationAttempts, replacements and escalationAttempts are deduplicated
+	// across runs by run/task[/attempt] so a successor run never recounts work
+	// its originating objective run already counted.
+	remediationAttempts map[string]bool
+	replacements        map[string]bool
+	escalationAttempts  map[string]escalationAttempt
 }
 
 func (r *Run) attributionHistory(objectives map[string]*objectiveAttribution) error {
@@ -432,14 +447,33 @@ func (r *Run) attributionHistory(objectives map[string]*objectiveAttribution) er
 		}
 		for _, task := range source.Tasks {
 			h := objectives[task.Objective]
-			if h == nil || task.Reviews != "" {
+			if h == nil {
 				continue
 			}
-			for _, attempt := range task.Attempts {
+			if task.Replaces != "" {
+				if h.replacements == nil {
+					h.replacements = make(map[string]bool)
+				}
+				h.replacements[source.ID+"/"+task.ID] = true
+			}
+			for number, attempt := range task.Attempts {
 				e := attempt.Evidence
-				if (e.Cause == "remediation" || e.Cause == string(ConfirmedDefect)) &&
-					!e.Timing.ReservedAt.IsZero() && (h.remediation.IsZero() || e.Timing.ReservedAt.Before(h.remediation)) {
-					h.remediation = e.Timing.ReservedAt
+				key := fmt.Sprintf("%s/%s/%d", source.ID, task.ID, number)
+				switch e.Cause {
+				case "remediation", string(ConfirmedDefect):
+					if h.remediationAttempts == nil {
+						h.remediationAttempts = make(map[string]bool)
+					}
+					h.remediationAttempts[key] = true
+					if task.Reviews == "" && !e.Timing.ReservedAt.IsZero() &&
+						(h.remediation.IsZero() || e.Timing.ReservedAt.Before(h.remediation)) {
+						h.remediation = e.Timing.ReservedAt
+					}
+				case "review_escalation":
+					if h.escalationAttempts == nil {
+						h.escalationAttempts = make(map[string]escalationAttempt)
+					}
+					h.escalationAttempts[key] = escalationAttempt{key: key, because: e.Because}
 				}
 			}
 		}
@@ -565,9 +599,17 @@ func summarizeAttribution(objectives map[string]*objectiveAttribution) Attributi
 	type producer struct{ profile, harness, category, source string }
 	groups := make(map[producer]*AttributionProducerSummary)
 	group := func(profile, harness, category, source string) *AttributionProducerSummary {
-		key := producer{profile, harness, category, source}
+		// Only producer identifiers are exported; a hand-crafted snapshot must
+		// not leak arbitrary or private paths through any dimension.
+		safe := func(value string) string {
+			if producerIdentifier.MatchString(value) {
+				return value
+			}
+			return ""
+		}
+		key := producer{safe(profile), safe(harness), safe(category), safe(source)}
 		if groups[key] == nil {
-			groups[key] = &AttributionProducerSummary{Profile: profile, Harness: harness, Category: category, RouteSource: source}
+			groups[key] = &AttributionProducerSummary{Profile: key.profile, Harness: key.harness, Category: key.category, RouteSource: key.source}
 		}
 		return groups[key]
 	}
@@ -577,6 +619,31 @@ func summarizeAttribution(objectives map[string]*objectiveAttribution) Attributi
 		summary.Defects += len(h.defects)
 		summary.Exceptions += len(h.exceptions)
 		summary.Acceptances += len(h.acceptances)
+		summary.RemediationAttempts += len(h.remediationAttempts)
+		summary.Replacements += len(h.replacements)
+		// Escalations count each explicit escalate disposition once, plus each
+		// distinct review_escalation attempt not already linked to one: an
+		// attempt is linked when its because names the disposition ID or it is
+		// the disposition's reviewer task/attempt. Linked attempts never add.
+		escalateIDs := make(map[string]bool)
+		linkedAttempts := make(map[string]bool)
+		for _, disposition := range h.dispositions {
+			if disposition.Decision != "escalate" {
+				continue
+			}
+			escalateIDs[disposition.ID] = true
+			if disposition.ReviewerTask != "" {
+				runID, _, _ := strings.Cut(disposition.ID, "/")
+				linkedAttempts[fmt.Sprintf("%s/%s/%d", runID, disposition.ReviewerTask, disposition.ReviewerAttempt)] = true
+			}
+		}
+		summary.Escalations += len(escalateIDs)
+		for _, attempt := range h.escalationAttempts {
+			if escalateIDs[attempt.because] || linkedAttempts[attempt.key] {
+				continue
+			}
+			summary.Escalations++
+		}
 		for _, c := range h.candidates {
 			group(c.Profile, c.Harness, c.Category, c.RouteSource).Candidates++
 		}
@@ -680,7 +747,8 @@ func (r *Run) ObjectiveAttribution(objective string) (*AttributionSummary, error
 
 func objectiveAttributionSummary(h *objectiveAttribution) *AttributionSummary {
 	if len(h.candidates)+len(h.dispositions)+len(h.defects)+len(h.retries)+len(h.launches)+
-		len(h.exceptions)+len(h.acceptances)+len(h.checks) == 0 {
+		len(h.exceptions)+len(h.acceptances)+len(h.checks)+len(h.remediationAttempts)+
+		len(h.replacements)+len(h.escalationAttempts) == 0 {
 		return nil
 	}
 	summary := summarizeAttribution(map[string]*objectiveAttribution{"": h})

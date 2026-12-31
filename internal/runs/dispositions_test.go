@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func attributionWorktree(t *testing.T, repo, branch string) string {
@@ -14,6 +15,15 @@ func attributionWorktree(t *testing.T, repo, branch string) string {
 	tree := filepath.Join(t.TempDir(), branch)
 	testGit(t, repo, "worktree", "add", "-b", branch, tree)
 	return tree
+}
+
+func loadTestRun(t *testing.T, id string) *Run {
+	t.Helper()
+	r, err := Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
 func publishAttributionCandidate(t *testing.T, run, task string) *Run {
@@ -297,5 +307,191 @@ func TestFirstPassUnknownForReplacementAndBlockingRemediation(t *testing.T) {
 				t.Fatalf("first pass decision = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestAttributionReviewerDeliveryScopeAndOperatorAttested(t *testing.T) {
+	repo := testRepo(t)
+	origin := testRun(t, repo, 8)
+	for _, id := range []string{"work", "other"} {
+		tree := attributionWorktree(t, repo, id)
+		if _, err := Reserve(origin.ID, Reservation{ID: id, Tree: tree}); err != nil {
+			t.Fatal(err)
+		}
+		publishAttributionCandidate(t, origin.ID, id)
+	}
+	if _, err := Reserve(origin.ID, Reservation{
+		ID: "reader", Tree: attributionWorktree(t, repo, "reader"), Reviews: "work",
+		Attribution: AttemptAttribution{Scope: "targeted"},
+		Producer:    AttemptProducer{Profile: "reader"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	record := func(decision, scope string, findings ...string) error {
+		_, err := Update(origin.ID, func(r *Run) error {
+			return r.RecordDisposition("work", DispositionRequest{
+				Revision: r.Tasks["work"].Start, Decision: decision, Reviewer: "reader",
+				Scope: scope, FindingIDs: findings,
+			})
+		})
+		return err
+	}
+	// An undelivered reviewer cannot create defects or accept conclusively.
+	for _, tc := range []struct{ decision, scope string }{
+		{"changes_requested", "targeted"}, {"accept", "targeted"},
+	} {
+		if err := record(tc.decision, tc.scope, "finding-1"); err == nil ||
+			!strings.Contains(err.Error(), "no confirmed delivery") {
+			t.Fatalf("%s by undelivered reviewer = %v", tc.decision, err)
+		}
+	}
+	origin = updateRun(t, origin.ID, func(r *Run) error {
+		reader := r.Tasks["reader"]
+		entry := reader.Attempts[reader.Attempt]
+		entry.Evidence.Timing.Delivered = Observation{At: time.Now().UTC(), Source: "transport"}
+		reader.SaveAttempt(reader.Attempt, entry)
+		return nil
+	})
+	if err := record("changes_requested", "full", "finding-1"); err == nil ||
+		!strings.Contains(err.Error(), "conflicts with reviewer scope") {
+		t.Fatalf("conflicting scope = %v", err)
+	}
+	// A response receipt also confirms delivery when transport timing is absent.
+	origin = updateRun(t, origin.ID, func(r *Run) error {
+		reader := r.Tasks["reader"]
+		entry := reader.Attempts[reader.Attempt]
+		entry.Evidence.Timing.Delivered = Observation{}
+		entry.Response = &Response{Attempt: reader.Attempt}
+		reader.SaveAttempt(reader.Attempt, entry)
+		return nil
+	})
+	if err := record("changes_requested", "targeted", "finding-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Operator-attested decisions without a reviewer still work.
+	origin = recordAttributionDisposition(t, origin.ID, "other", "accept", "full")
+	if len(origin.Attribution.Defects) != 1 {
+		t.Fatalf("defects = %+v", origin.Attribution.Defects)
+	}
+}
+
+func TestAttributionFollowUpInfraRetry(t *testing.T) {
+	repo := testRepo(t)
+	r := testRun(t, repo, 3)
+	reserveTask(t, r.ID, "work", repo)
+	r = updateRun(t, r.ID, func(r *Run) error {
+		return r.FollowUp(r.Tasks["work"], "second brief", "", AttemptAttribution{
+			Cause: "infra_retry", Because: "evidence-1",
+		})
+	})
+	if len(r.Attribution.Retries) != 1 || r.Attribution.Retries[0].Kind != "follow_up" ||
+		r.Attribution.Retries[0].Attempt != 2 {
+		t.Fatalf("retries = %+v", r.Attribution.Retries)
+	}
+	if got := r.Analytics().Attribution; got.Retries["follow_up"] != 1 || got.Retries["replacement"] != 0 ||
+		got.Retries["resend"] != 0 {
+		t.Fatalf("attribution retries = %+v", got.Retries)
+	}
+}
+
+func TestAttributionCrossRunRemediationReplacementEscalation(t *testing.T) {
+	repo := testRepo(t)
+	origin := testRun(t, repo, 8)
+	successor, err := Create("successor", repo, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := attributionWorktree(t, repo, "work")
+	if _, err := Reserve(origin.ID, Reservation{ID: "work", Tree: tree}); err != nil {
+		t.Fatal(err)
+	}
+	publishAttributionCandidate(t, origin.ID, "work")
+	for _, repair := range []struct{ id, replaces, finding string }{
+		{"repair-one", origin.ID + "/work", "finding-1"},
+		{"repair-two", successor.ID + "/repair-one", "finding-2"},
+	} {
+		if _, err := Reserve(successor.ID, Reservation{
+			ID: repair.id, Tree: attributionWorktree(t, repo, repair.id), Replaces: repair.replaces,
+			Attribution: AttemptAttribution{Cause: "remediation", Because: repair.finding},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		updateRun(t, successor.ID, func(r *Run) error {
+			r.Tasks[repair.id].State = "failed"
+			return nil
+		})
+	}
+	origin = loadTestRun(t, origin.ID)
+	if a := origin.Analytics().Attribution; a.RemediationAttempts != 2 || a.Replacements != 2 {
+		t.Fatalf("origin remediation/replacements = %+v", a)
+	}
+	if a := loadTestRun(t, successor.ID).Analytics().Attribution; a.RemediationAttempts != 0 || a.Replacements != 0 || a.Escalations != 0 {
+		t.Fatalf("successor double counted: %+v", a)
+	}
+	reserveReviewer := func(id, because string) {
+		t.Helper()
+		if _, err := Reserve(origin.ID, Reservation{
+			ID: id, Tree: attributionWorktree(t, repo, id), Reviews: "work",
+			Attribution: AttemptAttribution{Cause: "review_escalation", Because: because},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reserveReviewer("reader-one", "evidence-1")
+	origin = loadTestRun(t, origin.ID)
+	if a := origin.Analytics().Attribution; a.Escalations != 1 {
+		t.Fatalf("unlinked escalation attempt = %+v", a)
+	}
+	// An escalate disposition naming this reviewer links the attempt: still one.
+	origin = updateRun(t, origin.ID, func(r *Run) error {
+		return r.RecordDisposition("work", DispositionRequest{
+			Revision: r.Tasks["work"].Start, Decision: "escalate", Reviewer: "reader-one",
+		})
+	})
+	escID := origin.Attribution.Dispositions[len(origin.Attribution.Dispositions)-1].ID
+	if a := origin.Analytics().Attribution; a.Escalations != 1 {
+		t.Fatalf("linked escalation = %+v", a)
+	}
+	reserveReviewer("reader-two", escID)
+	origin = loadTestRun(t, origin.ID)
+	if a := origin.Analytics().Attribution; a.Escalations != 1 {
+		t.Fatalf("because-linked escalation = %+v", a)
+	}
+	reserveReviewer("reader-three", "evidence-2")
+	origin = loadTestRun(t, origin.ID)
+	if a := origin.Analytics().Attribution; a.Escalations != 2 {
+		t.Fatalf("second unlinked escalation = %+v", a)
+	}
+}
+
+func TestAttributionProducerPrivacy(t *testing.T) {
+	h := &objectiveAttribution{candidates: map[string]ReviewCandidate{
+		"c1": {ProducerTask: "run/work/1", Profile: "/Users/secret/profile", Harness: "codex",
+			Category: "../private", RouteSource: "a/b"},
+	}}
+	summary := summarizeAttribution(map[string]*objectiveAttribution{"run/work": h})
+	if len(summary.Producers) != 1 {
+		t.Fatalf("producers = %+v", summary.Producers)
+	}
+	p := summary.Producers[0]
+	if p.Profile != "" || p.Category != "" || p.RouteSource != "" || p.Harness != "codex" || p.Candidates != 1 {
+		t.Fatalf("producer dimensions = %+v", p)
+	}
+}
+
+func TestAttributionWorktreeDirtyStagedRenameWithSpaces(t *testing.T) {
+	repo := testRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "old name.txt"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, repo, "add", "old name.txt")
+	testGit(t, repo, "commit", "-m", "add file")
+	testGit(t, repo, "mv", "old name.txt", "new name.txt")
+	if err := os.WriteFile(filepath.Join(repo, "another dirty.txt"), []byte("y"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dirty, count, err := worktreeDirty(repo)
+	if err != nil || !dirty || count < 2 {
+		t.Fatalf("worktreeDirty = (%v, %d, %v)", dirty, count, err)
 	}
 }

@@ -75,7 +75,8 @@ func TestSessionFlags(t *testing.T) {
 
 func TestSessionResumeNewReceiverAndRedaction(t *testing.T) {
 	f := sessionFixture(t, "read-only")
-	deliverTurn(t, codexPayload(t, privateSession, "first", "completed "+privateSession, "secret prompt"))
+	deliverTurn(t, codexPayload(t, privateSession, "prior-"+privateSession, "prior response", "secret prompt"))
+	deliverTurn(t, codexPayload(t, privateSession, "turn-"+privateSession, "completed "+privateSession, "secret prompt"))
 	mustInvoke(t, f.terminal, "worker", "report", "run", "task")
 	if _, err := updateTask("run", "task", func(task *runs.Task) error {
 		task.Blocker = "diagnostic " + privateSession
@@ -84,10 +85,11 @@ func TestSessionResumeNewReceiverAndRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	results := [][]string{{"result", "run", "task"}, {"worker", "result", "run", "task"}}
-	for _, output := range results {
+	for _, output := range append(slices.Clone(results), []string{"status", "run"}) {
 		code, out, stderr := invoke(f.terminal, output...)
-		if code != 0 || stderr != "" || !strings.Contains(out, `"session":"`+privateSession+`"`) {
-			t.Fatalf("unclaimed %v = %d, %s, %q", output, code, out, stderr)
+		if code != 0 || stderr != "" || strings.Contains(out, privateSession) ||
+			!strings.Contains(out, `"turn":"turn-[redacted session]"`) {
+			t.Fatalf("receipt redaction %v = %d, %s, %q", output, code, out, stderr)
 		}
 	}
 	mustInvoke(t, f.terminal, "run", "create", "other")
@@ -116,6 +118,65 @@ func TestSessionResumeNewReceiverAndRedaction(t *testing.T) {
 	task, err := loadTask("other", "new")
 	if err != nil || task.Session.SessionID != privateSession || task.Session.Predecessor != "run/task" {
 		t.Fatalf("saved affinity = %+v, %v", task, err)
+	}
+}
+
+func TestSessionRedactionWithUnreadableSibling(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	const unknown = "undiscovered-native-session"
+	const placeholder = "[redacted: incomplete session lookup]"
+	text := "diagnostic " + privateSession + " " + unknown
+	deliverTurn(t, codexPayload(t, privateSession, unknown, text, "secret prompt"))
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		record, err := recordedTerminal(task)
+		if err != nil {
+			return err
+		}
+		record.Kind, record.Reply = text, text
+		task.Terminal, err = json.Marshal(record)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, f.terminal, "run", "create", "continuation")
+	mustInvoke(t, f.terminal, "worker", "start", "continuation", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "run/task")
+	mustInvoke(t, f.terminal, "run", "create", "aaa")
+	mustInvoke(t, f.terminal, "run", "create", "observer")
+	dir, err := runs.Dir("aaa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "run.json"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"run", "observer"} {
+		ids, err := runs.PrivateSessionIDs(id)
+		if err == nil || !ids[privateSession] {
+			t.Fatalf("lookup for %s: %v, %v", id, ids, err)
+		}
+	}
+	f.terminal.read = func(transport.Terminal) (string, error) { return text, nil }
+	for _, args := range [][]string{
+		{"status", "run"},
+		{"worker", "inspect", "run", "task"},
+		{"result", "run", "task"},
+		{"worker", "result", "run", "task"},
+	} {
+		code, out, stderr := invoke(f.terminal, args...)
+		if code != 0 || stderr != "" || !strings.Contains(out, placeholder) ||
+			strings.Contains(out, privateSession) || strings.Contains(out, unknown) {
+			t.Fatalf("%v = %d, %s, %q", args, code, out, stderr)
+		}
+		if args[0] == "status" && (!strings.Contains(out, `"kind":"`+placeholder+`"`) ||
+			!strings.Contains(out, `"reply":"`+placeholder+`"`)) {
+			t.Fatalf("status terminal text was not redacted: %s", out)
+		}
+	}
+	f.terminal.read = func(transport.Terminal) (string, error) { return "", errors.New(text) }
+	code, _, stderr := invoke(f.terminal, "worker", "inspect", "run", "task")
+	if code != 1 || strings.TrimSpace(stderr) != placeholder {
+		t.Fatalf("incomplete diagnostic = %d, %q", code, stderr)
 	}
 }
 
@@ -217,6 +278,45 @@ func TestSessionUncertainDeliveryNoFallback(t *testing.T) {
 	}
 }
 
+func TestSessionAdmissionFallbackBlocksDuplicateSibling(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	if _, err := updateTask("run", "task", func(task *runs.Task) error {
+		entry := task.Attempts[1]
+		expired := time.Now().Add(-runs.SessionIdleTTL - time.Minute)
+		entry.Evidence.Timing.ReportedAt = expired
+		entry.Evidence.Timing.ResponseAt = expired
+		entry.Response.ReceivedAt = expired
+		task.SaveAttempt(1, entry)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, f.terminal, "run", "create", "sibling")
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, errors.New("unconfirmed delivery")
+	}
+	args := []string{"-brief", f.brief, "-sandbox", "read-only", "-resume-from", "run/task", "-fallback-fresh"}
+	code, _, stderr := invoke(f.terminal, append([]string{"worker", "start", "sibling", "first"}, args...)...)
+	task, err := loadTask("sibling", "first")
+	if code != attentionExit || err != nil {
+		t.Fatalf("fallback start = %d, %q, task error %v", code, stderr, err)
+	}
+	record, err := recordedTerminal(task)
+	if err != nil || record.Dispatch != sending || task.Session.Mode != runs.SessionFallbackFresh ||
+		task.Session.InvalidatedReason != runs.SessionExpired || task.Session.LineageRoot != "run/task" ||
+		task.Session.SessionID != "" || task.Session.ReuseCount != 0 {
+		t.Fatalf("fallback ledger = %+v, dispatch %q, error %v", task.Session, record.Dispatch, err)
+	}
+	f.terminal.start = func(string, string, string, string, string, []string) (transport.Terminal, error) {
+		t.Fatal("duplicate sibling was launched")
+		return transport.Terminal{}, nil
+	}
+	code, _, stderr = invoke(f.terminal, append([]string{"worker", "start", "run", "second"}, args...)...)
+	if code != 1 || !strings.Contains(stderr, "brief is identical to the brief of sibling/first") {
+		t.Fatalf("duplicate fallback = %d, %q", code, stderr)
+	}
+}
+
 func TestSessionPendingResumeRevalidatesBeforeDelivery(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -227,6 +327,7 @@ func TestSessionPendingResumeRevalidatesBeforeDelivery(t *testing.T) {
 		{"auth.json", false, false, runs.SessionSettingsChanged},
 		{"config.toml", true, true, runs.SessionSettingsChanged},
 		{"context exhausted", false, false, runs.SessionContextExhausted},
+		{"account switch", false, false, runs.SessionSettingsChanged},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := sessionFixture(t, "read-only")
@@ -248,10 +349,15 @@ func TestSessionPendingResumeRevalidatesBeforeDelivery(t *testing.T) {
 				}
 				routeFlags = []string{"-profile", "first", "-replaces", predecessor}
 			}
+			launches := 0
 			f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+				launches++
 				return transport.Terminal{ID: name, Name: name, Status: "blocked", Kind: "startup/trust"}, nil
 			}
 			args := []string{"worker", "start", "run", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", predecessor}
+			if test.name == "account switch" {
+				args = append(args, "-fallback-fresh")
+			}
 			if code, _, stderr := invoke(f.terminal, append(args, routeFlags...)...); code != attentionExit {
 				t.Fatalf("startup dialog = %d, %q", code, stderr)
 			}
@@ -263,6 +369,8 @@ func TestSessionPendingResumeRevalidatesBeforeDelivery(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
+				} else if test.name == "account switch" {
+					t.Setenv("CODEX_HOME", t.TempDir())
 				} else if err := os.WriteFile(filepath.Join(home, test.name), []byte("changed = true\n"), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -283,9 +391,82 @@ func TestSessionPendingResumeRevalidatesBeforeDelivery(t *testing.T) {
 			code, _, stderr := invoke(f.terminal, "worker", "send", "run", "new", "-brief", f.brief)
 			task := mustTask(t, "new")
 			record, err := recordedTerminal(task)
-			if code != 1 || !strings.Contains(stderr, test.want.Error()) || task.Session.InvalidatedReason != test.want ||
+			if code != 1 || !strings.Contains(stderr, test.want.Error()) || task.Session.InvalidatedReason != test.want || launches != 1 ||
 				err != nil || record.Dispatch != pending || !task.Attempts[1].Evidence.Timing.DispatchAt.IsZero() {
 				t.Fatalf("pending resume = %d, %q, dispatch=%s, invalidation=%s", code, stderr, record.Dispatch, task.Session.InvalidatedReason)
+			}
+		})
+	}
+}
+
+func TestSessionPendingProfileModelChange(t *testing.T) {
+	for _, test := range []struct {
+		harness  string
+		override bool
+	}{
+		{harness: "codex"},
+		{harness: "claude"},
+		{harness: "codex", override: true},
+	} {
+		t.Run(fmt.Sprintf("%s/override=%t", test.harness, test.override), func(t *testing.T) {
+			f := fixture(t, 4)
+			t.Setenv("CODEX_HOME", t.TempDir())
+			for _, name := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"} {
+				t.Setenv(name, "")
+			}
+			if test.harness == "claude" {
+				if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			profile := "[profiles.default]\nharness = '" + test.harness + "'\n"
+			if err := os.WriteFile(".koryphos.toml", []byte(profile), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var overrides []string
+			if test.override {
+				overrides = []string{"-model", "pinned-model"}
+			}
+			f.terminal.start = isolatedTestWorker
+			f.terminal.inspect = sample{state: "done", seq: "10"}.observe
+			sends := 0
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				sends++
+				return terminal, nil
+			}
+			mustInvoke(t, f.terminal, append([]string{"worker", "start", "run", "task", "-brief", f.brief}, overrides...)...)
+			if test.harness == "claude" {
+				payload := fmt.Sprintf(`{"hook_event_name":"Stop","session_id":%q,"last_assistant_message":"done"}`, privateSession)
+				if err := receiveTurn([]string{os.Getenv("XDG_STATE_HOME"), "run", "task"}, strings.NewReader(payload)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				deliverTurn(t, codexPayload(t, privateSession, "first", "done", "secret prompt"))
+			}
+			mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+			if err := os.WriteFile(f.brief, []byte("new follow-up instruction\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+				return transport.Terminal{ID: name, Name: name, Status: "blocked", Kind: "startup/trust"}, nil
+			}
+			args := []string{"worker", "start", "run", "new", "-brief", f.brief, "-resume-from", "task"}
+			if code, _, stderr := invoke(f.terminal, append(args, overrides...)...); code != attentionExit {
+				t.Fatalf("startup dialog = %d, %q", code, stderr)
+			}
+			if err := os.WriteFile(".koryphos.toml", []byte(profile+"model = 'another-model'\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+			code, _, stderr := invoke(f.terminal, "worker", "send", "run", "new", "-brief", f.brief)
+			task := mustTask(t, "new")
+			if test.override {
+				if code != 0 || sends != 2 || task.Session.Binding.Model != "pinned-model" {
+					t.Fatalf("explicit model = %d, %q, sends %d, model %q", code, stderr, sends, task.Session.Binding.Model)
+				}
+			} else if code != 1 || !strings.Contains(stderr, "settings_changed") || sends != 1 ||
+				task.Session.InvalidatedReason != runs.SessionSettingsChanged || !task.Attempts[1].Evidence.Timing.DispatchAt.IsZero() {
+				t.Fatalf("model drift = %d, %q, sends %d, invalidation %q", code, stderr, sends, task.Session.InvalidatedReason)
 			}
 		})
 	}

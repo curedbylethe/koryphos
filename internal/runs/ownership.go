@@ -167,11 +167,16 @@ func (r *Run) checkTreeOwnership(tree, access string, check ownershipCheck) (wor
 }
 
 func (r *Run) eachRun(visit func(*Run)) error {
+	return r.scanRuns(visit, false)
+}
+
+func (r *Run) scanRuns(visit func(*Run), keepGoing bool) error {
 	app := filepath.Dir(r.dir)
 	entries, err := os.ReadDir(app)
 	if err != nil {
 		return err
 	}
+	var failed error
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -185,12 +190,17 @@ func (r *Run) eachRun(visit func(*Run)) error {
 			}
 			run, err = Load(id)
 			if err != nil {
-				return fmt.Errorf("load run %q: %w", id, err)
+				err := fmt.Errorf("load run %q: %w", id, err)
+				if !keepGoing {
+					return err
+				}
+				failed = errors.Join(failed, err)
+				continue
 			}
 		}
 		visit(run)
 	}
-	return nil
+	return failed
 }
 
 func worktreeHolder(runID string, task *Task) error {

@@ -456,6 +456,12 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if session.Predecessor != "" && plan.Category == "review" {
 		return nil, runs.SessionReviewIsolation
 	}
+	if session.Predecessor != "" {
+		session.Resolution = &runs.SessionResolution{
+			Phase: plan.Phase, RequireRoutedTrust: request.RequireRoutedTrust,
+			Invocation: request.Invocation, Worker: request.Worker,
+		}
+	}
 	selection := chooseRoute(plan, next, runID, taskID, worktree)
 	if target := run.Tasks[*reviews]; target != nil {
 		for i := range selection.Decisions {

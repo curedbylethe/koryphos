@@ -263,13 +263,7 @@ func (c cli) dispatchSessionBrief(runID string, task *runs.Task, instruction str
 	if !canFallbackSession(saved) {
 		return saved, dispatchErr
 	}
-	var settings profile.Settings
-	if err := json.Unmarshal(saved.Config, &settings); err != nil {
-		return nil, err
-	}
-	name := saved.Attempts[1].Evidence.Producer.Profile
-	plan, err := profile.ResolveRoute(context.Background(), routeProject(saved.Tree, saved.Session.Binding.Repo), saved.Tree,
-		profile.RouteRequest{Profile: &name, Category: settings.Category, Worker: settings})
+	plan, err := resolveSessionRoute(saved)
 	if err != nil {
 		return nil, err
 	}
@@ -323,24 +317,39 @@ func pendingResume(task *runs.Task, record terminalRecord) bool {
 
 func checkSessionDispatch(run *runs.Run, task *runs.Task) (runs.SessionInvalidation, error) {
 	reason, err := run.CheckSessionDispatch(task, time.Now().UTC())
-	if reason != "" || err != nil || task.Session.Binding.Harness != "codex" {
+	if reason != "" || err != nil {
 		return reason, err
 	}
-	var settings profile.Settings
-	if err := json.Unmarshal(task.Config, &settings); err != nil || settings.Account != task.Session.Binding.Account {
-		return runs.SessionSettingsChanged, nil
-	}
-	name := task.Attempts[1].Evidence.Producer.Profile
-	phase := ""
-	if task.Route != nil {
-		phase = task.Route.Phase
-	}
-	plan, err := profile.ResolveRoute(context.Background(), routeProject(task.Tree, run.Repo), task.Tree,
-		profile.RouteRequest{Profile: &name, Phase: phase, Category: settings.Category, Worker: settings})
-	if err != nil || len(plan.Candidates) != 1 || plan.Candidates[0].SessionBinding() != task.Session.Binding.AccountBinding {
+	if _, err := resolveSessionRoute(task); err != nil {
 		return runs.SessionSettingsChanged, nil
 	}
 	return "", nil
+}
+
+func resolveSessionRoute(task *runs.Task) (profile.RoutePlan, error) {
+	var settings profile.Settings
+	binding := task.Session.Binding
+	if err := json.Unmarshal(task.Config, &settings); err != nil || !binding.MatchesSettings(settings, binding.AccountBinding) {
+		return profile.RoutePlan{}, runs.SessionSettingsChanged
+	}
+	name := task.Attempts[1].Evidence.Producer.Profile
+	request := profile.RouteRequest{Profile: &name, Category: settings.Category}
+	if task.Route != nil {
+		request.Phase = task.Route.Phase
+	}
+	if resolution := task.Session.Resolution; resolution != nil {
+		request.Phase, request.Invocation, request.Worker = resolution.Phase, resolution.Invocation, resolution.Worker
+		request.RequireRoutedTrust = resolution.RequireRoutedTrust
+	}
+	plan, err := profile.ResolveRoute(context.Background(), routeProject(task.Tree, binding.Repo), task.Tree, request)
+	if err != nil || len(plan.Candidates) != 1 {
+		return profile.RoutePlan{}, runs.SessionSettingsChanged
+	}
+	candidate := plan.Candidates[0]
+	if candidate.Status != "eligible" || !binding.MatchesSettings(candidate.Settings, candidate.SessionBinding()) {
+		return profile.RoutePlan{}, runs.SessionSettingsChanged
+	}
+	return plan, nil
 }
 
 func checkPendingResume(runID string, task *runs.Task) (*runs.Task, error) {
@@ -385,19 +394,35 @@ func privateSessionRedactor(ids map[string]bool) *strings.Replacer {
 	return strings.NewReplacer(pairs...)
 }
 
+func sessionOutputRedactor(private map[string]bool, lookupErr error) func(string) string {
+	if lookupErr == nil {
+		return privateSessionRedactor(private).Replace
+	}
+	return func(value string) string {
+		if value == "" {
+			return ""
+		}
+		return "[redacted: incomplete session lookup]"
+	}
+}
+
 func redactSessionOutput(value any, private map[string]bool, lookupErr error) any {
-	redact := privateSessionRedactor(private).Replace
+	redact := sessionOutputRedactor(private, lookupErr)
+	redactTurn := redact
+	if lookupErr != nil {
+		redactTurn = func(string) string { return "" }
+	}
 	switch v := value.(type) {
 	case *runs.Task:
-		return publicSessionTask(v, redact)
+		return publicSessionTask(v, redact, redactTurn)
 	case *runs.Run:
-		return publicSessionRun(v, redact)
+		return publicSessionRun(v, redact, redactTurn)
 	case struct {
 		*runs.Run
 		Objectives      *[]runs.ObjectiveStatus `json:"objectives,omitempty"`
 		ObjectivesError string                  `json:"objectives_error,omitempty"`
 	}:
-		v.Run = publicSessionRun(v.Run, redact)
+		v.Run = publicSessionRun(v.Run, redact, redactTurn)
 		v.ObjectivesError = redact(v.ObjectivesError)
 		if v.Objectives != nil {
 			objectives := slices.Clone(*v.Objectives)
@@ -409,23 +434,22 @@ func redactSessionOutput(value any, private map[string]bool, lookupErr error) an
 		return v
 	case workerInspection:
 		v.Screen = redact(v.Screen)
-		v.Task = publicSessionTask(v.Task, redact)
+		v.Task = publicSessionTask(v.Task, redact, redactTurn)
 		return v
 	case workerResponse:
 		if private[v.Session] || lookupErr != nil {
-			v.Text = redactSessionText(v.Text, v.Session)
 			v.Session = ""
 		}
 		v.Text = redact(v.Text)
+		v.Turn = redactTurn(v.Turn)
 		return v
 	case resultEvidence:
-		if v.Response != nil && (private[v.Response.Session] || lookupErr != nil) {
+		if v.Response != nil {
 			response := *v.Response
-			if lookupErr != nil && !private[response.Session] {
-				redactPrivate, id := redact, response.Session
-				redact = func(text string) string { return redactSessionText(redactPrivate(text), id) }
+			if private[response.Session] || lookupErr != nil {
+				response.Session = ""
 			}
-			response.Session = ""
+			response.Turn = redactTurn(response.Turn)
 			v.Response = &response
 		}
 		if v.ReportedClaims != nil {
@@ -456,38 +480,38 @@ func sessionOutputRun(args []string) string {
 	return ""
 }
 
-func publicSessionRun(run *runs.Run, redact func(string) string) *runs.Run {
+func publicSessionRun(run *runs.Run, redact, redactTurn func(string) string) *runs.Run {
 	if run == nil {
 		return nil
 	}
 	public := *run
 	public.Tasks = make(map[string]*runs.Task, len(run.Tasks))
 	for id, task := range run.Tasks {
-		public.Tasks[id] = publicSessionTask(task, redact)
+		public.Tasks[id] = publicSessionTask(task, redact, redactTurn)
 	}
 	return &public
 }
 
-func publicSessionTask(task *runs.Task, redact func(string) string) *runs.Task {
+func publicSessionTask(task *runs.Task, redact, redactTurn func(string) string) *runs.Task {
 	if task == nil {
 		return nil
 	}
 	public := *task
 	if task.Session != nil {
 		session := *task.Session
-		redactPrivate := redact
-		redact = func(text string) string { return redactPrivate(redactSessionText(text, task.Session.SessionID)) }
 		session.SessionID = ""
 		public.Session = &session
 	}
 	public.Blocker = redact(public.Blocker)
 	public.Report = redact(public.Report)
 	public.StaleReason = redact(public.StaleReason)
-	if record, err := recordedTerminal(task); err == nil {
-		kind, reply := redact(record.Kind), redact(record.Reply)
-		if kind != record.Kind || reply != record.Reply {
-			record.Kind, record.Reply = kind, reply
-			_ = storeTerminal(&public, record)
+	if len(task.Terminal) != 0 {
+		var record terminalRecord
+		if err := json.Unmarshal(task.Terminal, &record); err != nil {
+			public.Terminal = nil
+		} else {
+			record.Kind, record.Reply = redact(record.Kind), redact(record.Reply)
+			public.Terminal, _ = json.Marshal(record)
 		}
 	}
 	public.Attempts = maps.Clone(task.Attempts)
@@ -495,6 +519,7 @@ func publicSessionTask(task *runs.Task, redact func(string) string) *runs.Task {
 		if entry.Response != nil {
 			response := *entry.Response
 			response.Session = ""
+			response.Turn = redactTurn(response.Turn)
 			entry.Response = &response
 		}
 		entry.PriorTurns = slices.Clone(entry.PriorTurns)
@@ -502,6 +527,7 @@ func publicSessionTask(task *runs.Task, redact func(string) string) *runs.Task {
 		entry.Evidence.Blockers.StaleReason = redact(entry.Evidence.Blockers.StaleReason)
 		for index := range entry.PriorTurns {
 			entry.PriorTurns[index].Session = ""
+			entry.PriorTurns[index].Turn = redactTurn(entry.PriorTurns[index].Turn)
 		}
 		public.Attempts[number] = entry
 	}

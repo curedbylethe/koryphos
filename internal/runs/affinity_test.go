@@ -225,6 +225,74 @@ func TestSessionBranchingBriefLineage(t *testing.T) {
 	})
 }
 
+func TestSessionFreshFollowUpChecksConnectedLineage(t *testing.T) {
+	run, tree, request := makeAffinitySource(t)
+	bridgeTree := testRepo(t)
+	other, err := Create("other", bridgeTree, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Session = &SessionAdmission{}
+	request.Tree = bridgeTree
+	if _, err := Reserve(other.ID, request); err != nil {
+		t.Fatal(err)
+	}
+	const shared = "other-native-session"
+	setAffinityResponse(t, other.ID, request.ID)
+	updateRun(t, other.ID, func(r *Run) error {
+		bridge := r.Tasks[request.ID]
+		entry := bridge.Attempts[1]
+		entry.PriorTurns = []ResponseTurn{{Session: affinityTestID, Turn: "first"}}
+		entry.Response.Session = shared
+		bridge.SaveAttempt(1, entry)
+		return nil
+	})
+	request.Tree = tree
+	for _, withSession := range []bool{false, true} {
+		request.ID, request.Brief = "fresh", "A fresh task's first brief"
+		request.Session = nil
+		if withSession {
+			request.ID, request.Session = "fresh-affinity", &SessionAdmission{}
+		}
+		if _, err := Reserve(run.ID, request); err != nil {
+			t.Fatal(err)
+		}
+		updateRun(t, run.ID, func(r *Run) error {
+			task := r.Tasks[request.ID]
+			entry := task.Attempts[1]
+			entry.Response = &Response{Session: shared}
+			task.SaveAttempt(1, entry)
+			err := r.CheckSessionBrief(task, InstructionDigest("Implement the first change"))
+			if err == nil || !strings.Contains(err.Error(), run.ID+"/source") {
+				t.Fatalf("fresh follow-up (affinity=%t) = %v", withSession, err)
+			}
+			return nil
+		})
+	}
+}
+
+func TestSessionFallbackReservationRejectsAccountDrift(t *testing.T) {
+	run, _, request := makeAffinitySource(t)
+	request.Session.FallbackFresh = true
+	request.Session.InstructionDigest = InstructionDigest(request.Brief)
+	if _, err := Reserve(run.ID, request); err != nil {
+		t.Fatal(err)
+	}
+	updateRun(t, run.ID, func(r *Run) error {
+		source := r.Tasks[request.ID]
+		source.State = "failed"
+		source.InvalidateSession(SessionSettingsChanged)
+		return nil
+	})
+	request.ID = "fresh"
+	request.Session.FallbackFrom = "next"
+	request.Session.Predecessor = ""
+	request.Session.AccountBinding = "different-binding"
+	if _, err := Reserve(run.ID, request); !errors.Is(err, SessionSettingsChanged) {
+		t.Fatalf("fallback account drift = %v", err)
+	}
+}
+
 func TestSessionReplacementFallbackKeepsHandoffChecks(t *testing.T) {
 	t.Run("reviewer retention", func(t *testing.T) {
 		run, tree, request := makeAffinitySource(t)

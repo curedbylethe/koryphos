@@ -78,6 +78,15 @@ type SessionAffinity struct {
 	ContextExhausted  bool                `json:"context_exhausted,omitempty"`
 	Binding           SessionBinding      `json:"binding"`
 	BriefDigests      map[int]string      `json:"instruction_digests,omitempty"`
+	Resolution        *SessionResolution  `json:"resolution,omitempty"`
+}
+
+// SessionResolution preserves the explicit overrides used to resolve a resumed worker.
+type SessionResolution struct {
+	Phase              string           `json:"phase,omitempty"`
+	RequireRoutedTrust bool             `json:"require_routed_trust,omitempty"`
+	Invocation         profile.Settings `json:"invocation,omitzero"`
+	Worker             profile.Settings `json:"worker,omitzero"`
 }
 
 // SessionAdmission carries launch intent. Reserve computes the binding from the
@@ -88,6 +97,7 @@ type SessionAdmission struct {
 	AccountBinding    string
 	InstructionDigest string
 	FallbackFrom      string
+	Resolution        *SessionResolution
 }
 
 // NormalizeTaskRef makes a local task reference explicit before comparison.
@@ -119,12 +129,23 @@ func sessionBinding(repo string, task *Task, account string) SessionBinding {
 	if task.IsReview() {
 		role = "review"
 	}
-	return SessionBinding{
+	binding := SessionBinding{
 		Repo: repo, Tree: task.Tree, Identity: task.TreeIdentity, Branch: task.Branch, Head: task.Start,
-		Harness: s.Harness, Account: s.Account, AccountBinding: account, Model: s.Model,
-		Effort: s.Effort, Speed: s.Speed, Sandbox: s.Sandbox, NativeProfile: s.NativeProfile,
-		Mode: s.Mode, Skill: s.Skill, Workflow: s.Workflow, Role: role,
+		Role: role,
 	}
+	return binding.withSettings(s, account)
+}
+
+func (b SessionBinding) withSettings(s profile.Settings, account string) SessionBinding {
+	b.Harness, b.Account, b.AccountBinding = s.Harness, s.Account, account
+	b.Model, b.Effort, b.Speed = s.Model, s.Effort, s.Speed
+	b.Sandbox, b.NativeProfile, b.Mode = s.Sandbox, s.NativeProfile, s.Mode
+	b.Skill, b.Workflow = s.Skill, s.Workflow
+	return b
+}
+
+func (b SessionBinding) MatchesSettings(s profile.Settings, account string) bool {
+	return b == b.withSettings(s, account)
 }
 
 // ProbeCheckpointRevision verifies a report or retirement with bounded Git
@@ -223,11 +244,9 @@ func (r *Run) competingSession(task *Task, id string) (bool, error) {
 func (r *Run) sessionHistory() (map[string]taskLocation, error) {
 	history := make(map[string]taskLocation)
 	err := r.eachRun(func(run *Run) {
-		if samePath(r.Repo, run.Repo) {
-			for _, task := range run.Tasks {
-				loc := taskLocation{run, task}
-				history[loc.ref()] = loc
-			}
+		for _, task := range run.Tasks {
+			loc := taskLocation{run, task}
+			history[loc.ref()] = loc
 		}
 	})
 	return history, err
@@ -254,6 +273,9 @@ func (r *Run) planSession(task *Task, request SessionAdmission, now time.Time) (
 		return nil, nil, err
 	}
 	loc := history[ref]
+	if loc.task != nil && !samePath(r.Repo, loc.run.Repo) {
+		loc = taskLocation{}
+	}
 	if loc.task != nil && loc.task.IsReview() {
 		return nil, nil, SessionReviewIsolation
 	}
@@ -269,14 +291,17 @@ func (r *Run) planSession(task *Task, request SessionAdmission, now time.Time) (
 			return nil, nil, err
 		}
 	}
+	if loc.task != nil && loc.task.Command == nil {
+		plan.LineageRoot = sessionRoot(loc)
+	}
 	if reason != "" {
 		plan.Mode, plan.Reason, plan.InvalidatedReason = SessionFallbackFresh, "resume_ineligible", reason
 		return plan, loc.task, nil
 	}
 	plan.Mode, plan.Reason = SessionResumed, "eligible"
 	plan.SessionID = loc.task.Attempts[loc.task.Attempt].Response.Session
-	plan.LineageRoot = sessionRoot(loc)
-	plan.ReuseCount = sessionReuseCount(history, plan.LineageRoot, plan.SessionID) + 1
+	plan.Resolution = request.Resolution
+	plan.ReuseCount = r.sessionReuseCount(history, plan.LineageRoot, plan.SessionID) + 1
 	plan.ExpiresAt = sessionActivity(loc.task).Add(SessionIdleTTL)
 	return plan, loc.task, nil
 }
@@ -288,11 +313,11 @@ func sessionRoot(loc taskLocation) string {
 	return loc.ref()
 }
 
-func sessionReuseCount(history map[string]taskLocation, root, id string) int {
+func (r *Run) sessionReuseCount(history map[string]taskLocation, root, id string) int {
 	count := 0
 	for _, loc := range history {
 		s := loc.task.Session
-		if s != nil && s.Mode == SessionResumed && (s.LineageRoot == root || s.SessionID == id) {
+		if s != nil && s.Mode == SessionResumed && (s.LineageRoot == root || s.SessionID == id) && samePath(r.Repo, loc.run.Repo) {
 			count++
 		}
 	}
@@ -355,7 +380,7 @@ func (r *Run) resumeEligibility(task *Task, plan *SessionAffinity, loc taskLocat
 		(prior.Session != nil && prior.Session.Mode == SessionResumed && response.Session != prior.Session.SessionID) {
 		return SessionMissing, nil
 	}
-	if sessionReuseCount(history, sessionRoot(loc), response.Session) >= SessionMaxContinuations {
+	if r.sessionReuseCount(history, sessionRoot(loc), response.Session) >= SessionMaxContinuations {
 		return SessionReuseLimitExceeded, nil
 	}
 	if now.After(sessionActivity(prior).Add(SessionIdleTTL)) {
@@ -447,19 +472,43 @@ func distinctSessionBrief(history map[string]taskLocation, ref, digest, exclude 
 	if anchor.task == nil {
 		return errors.New("cannot verify session brief lineage")
 	}
-	root := sessionRoot(anchor)
-	var sessionID string
-	if anchor.task.Session != nil {
-		sessionID = anchor.task.Session.SessionID
+	links := make(map[string][]string)
+	connect := func(left, right string) {
+		if left != right && right != "" {
+			links[left] = append(links[left], right)
+			links[right] = append(links[right], left)
+		}
 	}
-	if response := anchor.task.Attempts[anchor.task.Attempt].Response; sessionID == "" && response != nil {
-		sessionID = response.Session
-	}
-	for _, ref := range slices.Sorted(maps.Keys(history)) {
-		loc := history[ref]
+	for ref, loc := range history {
 		task := loc.task
-		if ref == exclude || task.Command != nil || (sessionRoot(loc) != root &&
-			!task.nativeSessions(func(id string) bool { return id == sessionID })) {
+		if task.Command != nil {
+			continue
+		}
+		if task.Session != nil {
+			for _, related := range []string{task.Session.LineageRoot, task.Session.Predecessor} {
+				if related, err := NormalizeTaskRef(loc.run.ID, related); err == nil {
+					connect(ref, related)
+				}
+			}
+		}
+		task.nativeSessions(func(id string) bool {
+			connect(ref, "session:"+id)
+			return false
+		})
+	}
+	seen := make(map[string]bool)
+	queue := []string{ref}
+	for len(queue) != 0 {
+		ref := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if !seen[ref] {
+			seen[ref] = true
+			queue = append(queue, links[ref]...)
+		}
+	}
+	for _, ref := range slices.Sorted(maps.Keys(seen)) {
+		task := history[ref].task
+		if ref == exclude || task == nil || task.Command != nil {
 			continue
 		}
 		for attempt := 1; attempt <= task.Attempt; attempt++ {
@@ -496,14 +545,17 @@ func distinctSessionBrief(history map[string]taskLocation, ref, digest, exclude 
 }
 
 func (r *Run) CheckSessionBrief(task *Task, digest string) error {
-	if task.Session == nil || task.Session.Mode != SessionResumed {
+	session := task.Session
+	if (session == nil || (session.Predecessor == "" && session.LineageRoot == "")) &&
+		!task.nativeSessions(func(string) bool { return true }) {
 		return nil
 	}
 	history, err := r.sessionHistory()
 	if err != nil {
 		return err
 	}
-	return distinctSessionBrief(history, r.ID+"/"+task.ID, digest, "")
+	ref := r.ID + "/" + task.ID
+	return distinctSessionBrief(history, ref, digest, ref)
 }
 
 func reservationIsReview(request Reservation) bool {
@@ -528,6 +580,9 @@ func (r *Run) sessionFallbackSource(request Reservation) (*Task, error) {
 		source.Attempt != 1 || !sameSessionConfig(source.Config, request.Config) ||
 		source.Session.BriefDigests[1] != admission.InstructionDigest {
 		return nil, errors.New("session fallback is not authorized by the failed launch")
+	}
+	if admission.AccountBinding != source.Session.Binding.AccountBinding {
+		return nil, SessionSettingsChanged
 	}
 	entry := source.Attempts[1]
 	var terminal struct{ Dispatch string }
@@ -707,12 +762,18 @@ func PrivateSessionIDs(runID string) (map[string]bool, error) {
 		return nil, err
 	}
 	private := make(map[string]bool)
-	err = run.eachRun(func(run *Run) {
-		for _, task := range run.Tasks {
+	for _, task := range run.Tasks {
+		task.nativeSessions(func(id string) bool {
+			private[id] = true
+			return false
+		})
+	}
+	err = run.scanRuns(func(sibling *Run) {
+		for _, task := range sibling.Tasks {
 			if task.Session != nil && task.Session.SessionID != "" {
 				private[task.Session.SessionID] = true
 			}
 		}
-	})
+	}, true)
 	return private, err
 }

@@ -77,7 +77,7 @@ func TestTurnCodexCompleteResponse(t *testing.T) {
 		t.Fatalf("receiver = %q, %v", out, err)
 	}
 	result := readResult(t)
-	if result.Run != "run" || result.Task != "task" || result.Attempt != 1 || result.Session != "session" ||
+	if result.Run != "run" || result.Task != "task" || result.Attempt != 1 || result.Session != "" ||
 		result.Turn != "one" || result.ReceivedAt.IsZero() || result.Text != text {
 		t.Fatal("result metadata or full text differs")
 	}
@@ -104,7 +104,7 @@ func TestTurnClaudeStop(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
 		t.Fatalf("receiver = %q, %v", out, err)
 	}
-	if result := readResult(t); result.Session != "claude-session" || result.Turn != "" || result.Text != "hello\nworld" {
+	if result := readResult(t); result.Session != "" || result.Turn != "" || result.Text != "hello\nworld" {
 		t.Fatalf("Claude result = %+v", result)
 	}
 	deliver := turnProcess(t, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task")
@@ -424,7 +424,7 @@ func TestCodexTitleSession(t *testing.T) {
 			if order == "title after worker" {
 				deliverTurn(t, title)
 			}
-			if got := readResult(t); got.Session != "worker-session" || got.Text != "first response" {
+			if got := readResult(t); got.Session != "" || got.Text != "first response" {
 				t.Fatalf("worker result = %+v", got)
 			}
 			deliverTurn(t, codexPayload(t, "worker-session", "manual", "manual response", "user-typed message"))

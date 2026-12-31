@@ -225,7 +225,7 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 		err = errors.Join(err, json.NewEncoder(stdout).Encode(redactSessionOutput(value, private, lookupErr)))
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, privateSessionRedactor(private).Replace(err.Error()))
+		fmt.Fprintln(stderr, sessionOutputRedactor(private, lookupErr)(err.Error()))
 		return code
 	}
 	return 0

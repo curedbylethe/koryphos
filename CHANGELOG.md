@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-31
+
+No user-facing changes recorded.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

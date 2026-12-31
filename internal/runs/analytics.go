@@ -30,6 +30,10 @@ type analyticsUsage struct {
 	Tokens       string `json:"tokens"`
 	CachedTokens string `json:"cached_tokens"`
 	Cost         string `json:"cost"`
+	Status       string `json:"status"`
+	Basis        string `json:"basis"`
+	Reason       string `json:"reason"`
+	Coverage     string `json:"coverage"`
 }
 
 type workerAnalytics struct {
@@ -333,7 +337,11 @@ func (r *Run) Analytics() analytics {
 	result := analytics{
 		SchemaVersion: 1, Run: r.ID, Groups: []workerGroup{},
 		DependencyWait: "unavailable",
-		Usage:          analyticsUsage{Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable"},
+		Usage: analyticsUsage{
+			Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+			Status: "unavailable", Coverage: "none", Basis: "unattributed_interactive_session",
+			Reason: "interactive_launch_has_no_attributed_usage_receipt",
+		},
 	}
 	result.FirstPass, result.Attribution = r.analyticsAttribution()
 	window := interval{r.CreatedAt, r.UpdatedAt}

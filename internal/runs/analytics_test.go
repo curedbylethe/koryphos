@@ -1,6 +1,7 @@
 package runs
 
 import (
+	"encoding/json"
 	"math"
 	"testing"
 	"time"
@@ -128,8 +129,31 @@ func TestAnalyticsCoverageAndLineage(t *testing.T) {
 		t.Errorf("out-of-window utilization = %+v", a.Utilization)
 	}
 	if a.FirstPass.Status != "unavailable" || a.FirstPass.Rate != nil || a.DependencyWait != "unavailable" ||
-		a.Usage != (analyticsUsage{"unavailable", "unavailable", "unavailable"}) {
+		a.Usage != (analyticsUsage{
+			Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+			Status: "unavailable", Coverage: "none", Basis: "unattributed_interactive_session",
+			Reason: "interactive_launch_has_no_attributed_usage_receipt",
+		}) {
 		t.Errorf("unavailable evidence = %+v", a)
+	}
+	data, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Usage map[string]string `json:"usage"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"tokens": "unavailable", "cached_tokens": "unavailable", "cost": "unavailable",
+		"status": "unavailable", "coverage": "none", "basis": "unattributed_interactive_session",
+		"reason": "interactive_launch_has_no_attributed_usage_receipt",
+	} {
+		if got := wire.Usage[key]; got != want {
+			t.Errorf("analytics usage.%s = %q, want %q", key, got, want)
+		}
 	}
 }
 

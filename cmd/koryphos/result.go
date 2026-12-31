@@ -161,6 +161,10 @@ type resultUsage struct {
 	Tokens       string `json:"tokens"`
 	CachedTokens string `json:"cached_tokens"`
 	Cost         string `json:"cost"`
+	Status       string `json:"status"`
+	Basis        string `json:"basis"`
+	Reason       string `json:"reason"`
+	Coverage     string `json:"coverage"`
 }
 
 func attemptResult(runID, taskID string, args []string) (resultEvidence, error) {
@@ -201,7 +205,15 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 		Producer: evidence.Producer, Outcome: evidence.Outcome, Blockers: evidence.Blockers,
 		Timing: observedTiming(evidence.Timing), Revision: resultRevision{Reserved: reserved, Reported: evidence.ReportedRevision},
 		Artifacts: []runs.ArtifactReference{},
-		Usage:     resultUsage{Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable"},
+		Usage: resultUsage{
+			Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+			Status: "unavailable", Coverage: "none", Basis: "unattributed_interactive_session",
+			Reason: "interactive_launch_has_no_attributed_usage_receipt",
+		},
+	}
+	if task.Command != nil {
+		result.Usage.Basis = "command_no_inference"
+		result.Usage.Reason = "native_command_does_not_invoke_model"
 	}
 	brief := entry.Brief
 	var terminal terminalRecord

@@ -22,6 +22,24 @@ func exportResult(t *testing.T, args ...string) resultEvidence {
 	if result.SchemaVersion != 1 || result.Run != "run" || result.Task != "task" {
 		t.Fatalf("wrong result identity: %+v", result)
 	}
+	var wire struct {
+		Usage map[string]string `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &wire); err != nil {
+		t.Fatal(err)
+	}
+	basis, reason := "unattributed_interactive_session", "interactive_launch_has_no_attributed_usage_receipt"
+	if result.Command != nil {
+		basis, reason = "command_no_inference", "native_command_does_not_invoke_model"
+	}
+	for key, want := range map[string]string{
+		"tokens": "unavailable", "cached_tokens": "unavailable", "cost": "unavailable",
+		"status": "unavailable", "coverage": "none", "basis": basis, "reason": reason,
+	} {
+		if got := wire.Usage[key]; got != want {
+			t.Errorf("result usage.%s = %q, want %q", key, got, want)
+		}
+	}
 	return result
 }
 
@@ -61,7 +79,11 @@ func TestResultInterruptedDispatchAndApproval(t *testing.T) {
 		!recovered.Timing.ReportedAt.IsZero() || !recovered.Timing.AcceptedAt.IsZero() {
 		t.Fatalf("recovered evidence = %+v", recovered)
 	}
-	if recovered.Usage != (resultUsage{"unavailable", "unavailable", "unavailable"}) || readResult(t).Text != text {
+	if recovered.Usage != (resultUsage{
+		Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+		Status: "unavailable", Coverage: "none", Basis: "unattributed_interactive_session",
+		Reason: "interactive_launch_has_no_attributed_usage_receipt",
+	}) || readResult(t).Text != text {
 		t.Fatalf("unexpected usage or response: %+v", recovered)
 	}
 
@@ -305,5 +327,16 @@ func TestResultExportsOtherProducerEvidence(t *testing.T) {
 		result.Outcome.State != "failed" || result.Blockers.Message != "observed failure" ||
 		result.Response != nil || len(result.Artifacts) != 1 || result.Artifacts[0].Kind != "stderr" {
 		t.Fatalf("command result = %+v", result)
+	}
+}
+
+func TestResultNativeCommandUsage(t *testing.T) {
+	f := fixture(t, 1)
+	mustInvoke(t, f.terminal, "command", "run", "run", "task", "-tree", f.repo,
+		"-revision", f.revision, "-timeout", "8s", "-authorize", "--", "/usr/bin/true")
+	result := exportResult(t)
+	if result.Command == nil || result.Usage.Basis != "command_no_inference" ||
+		result.Usage.Reason != "native_command_does_not_invoke_model" {
+		t.Fatalf("native command usage = %+v", result.Usage)
 	}
 }

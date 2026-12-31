@@ -23,6 +23,7 @@ type AttemptEvidence struct {
 	Outcome           AttemptOutcome      `json:"outcome,omitzero"`
 	Blockers          AttemptBlockers     `json:"blockers,omitzero"`
 	ReportSource      string              `json:"report_source,omitempty"`
+	Usage             *UsageReceipt       `json:"usage,omitempty"`
 	Artifacts         []ArtifactReference `json:"artifacts,omitempty"`
 }
 

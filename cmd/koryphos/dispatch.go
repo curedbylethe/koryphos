@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,22 +17,23 @@ import (
 )
 
 type terminalAPI struct {
-	process     func(string) transport.ProcessIdentity
-	processGone func(transport.ProcessIdentity) (bool, error)
-	doctor      func() (string, error)
-	start       func(string, string, string, string, string, []string) (transport.Terminal, error)
-	findWorker  func(string, string, string) (transport.Terminal, error)
-	inspect     func(transport.Terminal, bool) (transport.Terminal, error)
-	send        func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
-	now         func() time.Time
-	sleep       func(time.Duration)
-	read        func(transport.Terminal) (string, error)
+	process        func(string) transport.ProcessIdentity
+	processGone    func(transport.ProcessIdentity) (bool, error)
+	doctor         func() (string, error)
+	start          func(string, string, string, string, string, []string) (transport.Terminal, error)
+	findWorker     func(string, string, string) (transport.Terminal, error)
+	inspect        func(transport.Terminal, bool) (transport.Terminal, error)
+	inspectContext func(context.Context, transport.Terminal, bool) (transport.Terminal, error)
+	send           func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
+	now            func() time.Time
+	sleep          func(time.Duration)
+	read           func(transport.Terminal) (string, error)
 }
 
 var systemTerminal = terminalAPI{
 	process: transport.TerminalProcess, processGone: transport.ProcessIdentity.Gone,
 	doctor: transport.Doctor, start: transport.Start, findWorker: transport.FindWorker, inspect: transport.Inspect,
-	send: transport.Send, read: transport.Read, now: time.Now, sleep: time.Sleep,
+	inspectContext: transport.InspectContext, send: transport.Send, read: transport.Read, now: time.Now, sleep: time.Sleep,
 }
 
 const (
@@ -411,18 +413,29 @@ func saveObservation(runID string, previous *runs.Task, record terminalRecord, o
 		if !sameObservationSnapshot(task, previous) {
 			return errObservationConflict
 		}
-		if task.State == "retired" {
-			return nil
-		}
-		if observationErr == nil {
-			observeWorkerCompletion(task, record)
-		}
-		applyObservation(task, &record, observationErr)
-		if resultReason != "" {
-			task.Blocker = resultReason
-		}
-		return storeTerminal(task, record)
+		return saveTerminalObservation(task, record, observationErr, resultReason)
 	})
+}
+
+func saveTerminalObservation(task *runs.Task, record terminalRecord, observationErr error, resultReason string) error {
+	if task.State == "retired" {
+		return nil
+	}
+	if observationErr == nil {
+		observeWorkerCompletion(task, record)
+	}
+	applyObservation(task, &record, observationErr)
+	if resultReason != "" {
+		task.Blocker = resultReason
+	}
+	previous := task.Terminal
+	if err := storeTerminal(task, record); err != nil {
+		return err
+	}
+	if sameJSON(task.Terminal, previous) {
+		task.Terminal = previous
+	}
+	return nil
 }
 
 func applyObservation(task *runs.Task, record *terminalRecord, observationErr error) {

@@ -318,12 +318,17 @@ func (r terminalRecord) matches(t Terminal) bool {
 
 // Inspect reconciles the stored identity with the current agent list and terminal record.
 func Inspect(t Terminal, pending bool) (Terminal, error) {
+	return InspectContext(context.Background(), t, pending)
+}
+
+// InspectContext shares the caller's budget across all identity and status queries.
+func InspectContext(ctx context.Context, t Terminal, pending bool) (Terminal, error) {
 	c, err := nightly()
 	if err != nil {
 		t.Status = "unknown"
 		return t, err
 	}
-	return c.inspect(t, pending)
+	return c.inspectContext(ctx, t, pending)
 }
 
 // ErrIdentity marks an identity failure that polling cannot safely retry.
@@ -341,13 +346,13 @@ type programStatus struct {
 	Sequence string `json:"updated_seq"`
 }
 
-func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
+func (c cli) inspectContext(ctx context.Context, t Terminal, pending bool) (Terminal, error) {
 	t.Status, t.Kind, t.State, t.Sequence = "unknown", "", "", ""
 	if err := t.validate(); err != nil {
 		return t, errors.Join(ErrIdentity, err)
 	}
 	var record terminalRecord
-	if err := c.readJSON(&record, "terminal", t.ID, "show"); err != nil {
+	if err := c.readJSONContext(ctx, &record, "terminal", t.ID, "show"); err != nil {
 		var exit *exec.ExitError
 		if errors.Is(err, ErrIdentity) && errors.As(err, &exit) && exit.Exited() {
 			err = fmt.Errorf("%w: %w", ErrTerminalMissing, err)
@@ -363,7 +368,7 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	}
 	harness := first(t.Harness, "codex")
 	var rows []agentRow
-	if err := c.readJSON(&rows, "terminal", "list", "--agents"); err != nil {
+	if err := c.readJSONContext(ctx, &rows, "terminal", "list", "--agents"); err != nil {
 		return t, err
 	}
 	var row *agentRow
@@ -407,7 +412,7 @@ func (c cli) inspect(t Terminal, pending bool) (Terminal, error) {
 	}
 
 	var records []programStatus
-	if err := c.readJSON(&records, "terminal", t.ID, "status"); err != nil {
+	if err := c.readJSONContext(ctx, &records, "terminal", t.ID, "status"); err != nil {
 		return t, err
 	}
 	app := cmuxHarness(harness)
@@ -510,7 +515,11 @@ func Read(t Terminal) (string, error) {
 }
 
 func (c cli) readJSON(dst any, args ...string) error {
-	out, err := c.json(queryTimeout, "", args...)
+	return c.readJSONContext(context.Background(), dst, args...)
+}
+
+func (c cli) readJSONContext(ctx context.Context, dst any, args ...string) error {
+	out, err := c.runContext(ctx, 2*queryTimeout, "", append([]string{"--json"}, args...)...)
 	if err != nil {
 		if args[0] == "terminal" && terminalID.MatchString(args[1]) &&
 			(hasErrorCode(out, err, "selector.not_found") || hasErrorCode(out, err, "resource.not_found")) {
@@ -543,10 +552,17 @@ func (e *cliError) Error() string {
 func (e *cliError) Unwrap() error { return e.cause }
 
 func (c cli) run(timeout time.Duration, input string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return c.runContext(context.Background(), timeout, input, args...)
+}
+
+func (c cli) runContext(parent context.Context, timeout time.Duration, input string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, string(c), args...)
 	cmd.WaitDelay = time.Second
+	if parent.Done() != nil {
+		cmd.WaitDelay = 20 * time.Millisecond
+	}
 	cmd.Stdin = strings.NewReader(input)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

@@ -113,6 +113,14 @@ func (task *Task) validateCommand() error {
 	return nil
 }
 
+// A command reserves the slot before spawn. Its initial uncertain state
+// has no saved finalization or cleanup evidence.
+func (command *CommandEvidence) hasUnresolvedCleanup() bool {
+	result := command.Execution
+	return result.Cleanup == "uncertain" || (!result.FinishedAt.IsZero() && result.Cleanup != "confirmed" &&
+		result.Cleanup != "operator_confirmed")
+}
+
 func (task *Task) hasCleanCommandResult() bool {
 	result := task.Command.Execution
 	return result.Failure == "" && result.ExitCode != nil && *result.ExitCode == 0 &&

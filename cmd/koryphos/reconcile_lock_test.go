@@ -223,10 +223,10 @@ func TestResumeLockTime36Worktrees(t *testing.T) {
 	t.Setenv("KORY_LOCK_TEST_FIRST", first)
 	t.Setenv("KORY_LOCK_TEST_LAST", last)
 	wrapReconcileGit(t, `
-if [ ! -e "$KORY_LOCK_TEST_FIRST" ]; then touch "$KORY_LOCK_TEST_FIRST"; fi
+if [ ! -e "$KORY_LOCK_TEST_FIRST" ]; then : > "$KORY_LOCK_TEST_FIRST"; fi
 status=0
 "$KORY_LOCK_TEST_GIT" "$@" || status=$?
-touch "$KORY_LOCK_TEST_LAST"
+: > "$KORY_LOCK_TEST_LAST"
 exit "$status"
 `)
 

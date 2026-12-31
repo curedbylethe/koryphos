@@ -69,10 +69,16 @@ type runProbeFailure struct {
 	count  int
 }
 
+func (c cli) waitRun(parent context.Context, runID string, since *string, timeout time.Duration) (runs.EventPage, error) {
+	deadline, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	return c.waitRunUntil(parent, deadline, runID, since)
+}
+
 // Background probes only produce samples. The waiter commits a batch under
 // one lock, and checks for ledger-only changes independently of probe latency.
-func (c cli) waitRun(parent context.Context, runID string, since *string, timeout time.Duration) (runs.EventPage, error) {
-	ctx, cancel := context.WithTimeout(parent, timeout)
+func (c cli) waitRunUntil(parent, deadline context.Context, runID string, since *string) (runs.EventPage, error) {
+	ctx, cancel := context.WithCancel(deadline)
 	var probes sync.WaitGroup
 	defer func() {
 		cancel()
@@ -127,7 +133,7 @@ func (c cli) waitRun(parent context.Context, runID string, since *string, timeou
 			return page, nil
 		}
 		if ctx.Err() != nil {
-			return page, resultError{error: ctx.Err(), value: page, code: deadlineExit}
+			return page, resultError{error: context.Cause(ctx), value: page, code: deadlineExit}
 		}
 		if err := c.startRunProbes(ctx, run, inFlight, probed, failures, &last, samples, &probes); err != nil {
 			return runs.EventPage{}, err

@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/curedbylethe/koryphos/internal/runs"
@@ -583,6 +586,12 @@ type testFixture struct {
 	terminal              terminalAPI
 }
 
+var fixtureGit struct {
+	sync.Once
+	files    fstest.MapFS
+	revision string
+}
+
 func fixture(t *testing.T, limit int) testFixture {
 	t.Helper()
 	tmp := t.TempDir()
@@ -609,15 +618,69 @@ func fixture(t *testing.T, limit int) testFixture {
 	}
 	f := testFixture{repo: root, brief: filepath.Join(tmp, "brief")}
 	(&fakeClock{}).install(&f.terminal)
-	f.git(t, "-c", "init.templateDir=", "init", "-b", "fixture")
-	f.git(t, "commit", "--allow-empty", "-m", "Fixture")
-	f.revision = f.git(t, "rev-parse", "HEAD")
+	f.revision = initFixtureGit(t, f)
 	if err := os.WriteFile(f.brief, []byte("secret prompt\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(f.repo)
 	mustInvoke(t, f.terminal, "run", "create", "run", "-limit", strconv.Itoa(limit))
 	return f
+}
+
+func initFixtureGit(t *testing.T, f testFixture) string {
+	t.Helper()
+	fixtureGit.Do(func() {
+		seedFixture := testFixture{repo: t.TempDir()}
+		seedFixture.git(t, "-c", "init.templateDir=", "init", "-b", "fixture")
+		seedFixture.git(t, "commit", "--allow-empty", "-m", "Fixture")
+		fixtureGit.revision = seedFixture.git(t, "rev-parse", "HEAD")
+		// Copy the seed bytes so each test owns its refs, objects and index.
+		seed := os.DirFS(filepath.Join(seedFixture.repo, ".git"))
+		files := make(fstest.MapFS)
+		if err := fs.WalkDir(seed, ".", func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			file := &fstest.MapFile{Mode: info.Mode()}
+			if !entry.IsDir() {
+				file.Data, err = fs.ReadFile(seed, path)
+				if err != nil {
+					return err
+				}
+			}
+			files[path] = file
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fixtureGit.files = files
+	})
+	if fixtureGit.files == nil {
+		t.Fatal("Git fixture initialization failed")
+	}
+	if err := os.CopyFS(filepath.Join(f.repo, ".git"), fixtureGit.files); err != nil {
+		t.Fatal(err)
+	}
+	return fixtureGit.revision
+}
+
+func TestGitFixtureIsolation(t *testing.T) {
+	first := fixture(t, 1)
+	first.git(t, "commit", "--allow-empty", "-m", "Change first fixture")
+	first.git(t, "branch", "only-first")
+	t.Run("fresh repository", func(t *testing.T) {
+		second := fixture(t, 1)
+		if got := second.git(t, "rev-parse", "HEAD"); got != first.revision || got != second.revision {
+			t.Fatalf("fresh fixture HEAD = %s, want seed %s", got, first.revision)
+		}
+		if got := second.git(t, "branch", "--list", "only-first"); got != "" {
+			t.Fatalf("first fixture's branch leaked: %s", got)
+		}
+	})
 }
 
 func (f testFixture) git(t *testing.T, args ...string) string {

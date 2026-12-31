@@ -228,7 +228,8 @@ func TestNativeCommandPinnedBinaryAcrossSpawn(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestNativeCommandPinnedBinaryAcrossSpawn$")
-	cmd.Env = append(os.Environ(), child+"=1")
+	cmd.Env = append(os.Environ(), child+"=1",
+		"GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
 	if err := pinCommandExecutable(cmd, testCommandExecutable(t, binary)); err != nil {
 		t.Fatal(err)
 	}

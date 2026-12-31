@@ -65,7 +65,9 @@ func turnProcess(t *testing.T, args ...string) *exec.Cmd {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(executable, append([]string{"-test.run=^TestTurnProcess$", "--"}, args...)...)
-	cmd.Env = append(os.Environ(), "KORYPHOS_TEST_TURN_PROCESS=1")
+	// Keep race checks active and remove the race runtime's exit-only sleep.
+	cmd.Env = append(os.Environ(), "KORYPHOS_TEST_TURN_PROCESS=1",
+		"GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
 	return cmd
 }
 

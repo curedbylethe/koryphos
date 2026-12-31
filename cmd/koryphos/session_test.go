@@ -25,7 +25,15 @@ func isolatedTestWorker(name, _, _, _, _ string, _ []string) (transport.Terminal
 
 func sessionFixture(t *testing.T, sandbox string) testFixture {
 	t.Helper()
+	return sessionFixtureWithProfile(t, sandbox, "")
+}
+
+func sessionFixtureWithProfile(t *testing.T, sandbox, config string) testFixture {
+	t.Helper()
 	f := fixture(t, 4)
+	if config != "" {
+		writeProfileConfig(t, config)
+	}
 	home := filepath.Join(os.Getenv("HOME"), ".codex")
 	if err := os.Mkdir(home, 0700); err != nil {
 		t.Fatal(err)
@@ -1189,5 +1197,122 @@ func TestSessionRetireRecordsVerifiedCheckpoint(t *testing.T) {
 	mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "worker stopped", "-confirm-stopped")
 	if task := mustTask(t, "task"); task.State != "retired" || task.CheckpointRevision != head || task.CheckpointUnverified {
 		t.Fatalf("retirement checkpoint = %+v", task)
+	}
+}
+
+func TestSessionTightenedEffortBounds(t *testing.T) {
+	config := func(minimum, maximum string) string {
+		return fmt.Sprintf("[profiles.default]\neffort = 'high'\nminimum_effort = %q\nmaximum_effort = %q\n", minimum, maximum)
+	}
+	for _, tc := range []struct{ name, minimum, maximum, diagnostic string }{
+		{"higher minimum", "high", "xhigh", ""},
+		{"lower maximum", "medium", "high", ""},
+		{"out of range", "medium", "medium", "above maximum_effort"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := sessionFixtureWithProfile(t, "read-only", config("medium", "xhigh"))
+			f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+				return transport.Terminal{ID: name, Name: name, Status: "blocked", Kind: "startup/trust"}, nil
+			}
+			start := func(task string) []string {
+				return []string{"worker", "start", "run", task, "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task"}
+			}
+			if code, _, stderr := invoke(f.terminal, start("pending")...); code != attentionExit {
+				t.Fatalf("resume before tightening = %d, %q", code, stderr)
+			}
+			pending := mustTask(t, "pending")
+			if _, err := resolveSessionRoute(pending); err != nil {
+				t.Fatalf("pending resume before tightening: %v", err)
+			}
+
+			writeProfileConfig(t, config(tc.minimum, tc.maximum))
+			for _, dryRun := range []bool{false, true} {
+				args := start("another")
+				if dryRun {
+					args = append(args, "-dry-run")
+				}
+				code, out, stderr := invoke(f.terminal, args...)
+				if code != 1 || out != "" || !strings.Contains(stderr, "settings_changed") ||
+					!strings.Contains(stderr, tc.diagnostic) {
+					t.Fatalf("start after tightening, dry-run=%t = (%d, %q, %q)", dryRun, code, out, stderr)
+				}
+			}
+			if _, err := resolveSessionRoute(pending); !errors.Is(err, runs.SessionSettingsChanged) {
+				t.Fatalf("pending route after tightening = %v", err)
+			}
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				t.Fatal("sent a brief after the configured effort bounds changed")
+				return terminal, nil
+			}
+			code, _, stderr := invoke(f.terminal, "worker", "send", "run", "pending", "-brief", f.brief)
+			task := mustTask(t, "pending")
+			if code != 1 || !strings.Contains(stderr, "settings_changed") || task.Session.InvalidatedReason != runs.SessionSettingsChanged ||
+				!task.Attempts[1].Evidence.Timing.DispatchAt.IsZero() {
+				t.Fatalf("pending dispatch = (%d, %q), invalidation=%q", code, stderr, task.Session.InvalidatedReason)
+			}
+		})
+	}
+}
+
+func TestSessionGuidanceRedaction(t *testing.T) {
+	guidance := "Advisory text\nwith \"session " + privateSession + "\""
+	f := sessionFixtureWithProfile(t, "read-only", fmt.Sprintf(`[profiles.default]
+sandbox = "read-only"
+guidance = %q
+[routing]
+max_attempts = 2
+`, guidance))
+	task := mustTask(t, "task")
+	if task.Route == nil || task.Route.Settings.Guidance != guidance || !strings.Contains(string(task.Config), privateSession) {
+		t.Fatal("fixture did not record the guidance in task settings")
+	}
+	assertStatus := func(want string) {
+		t.Helper()
+		code, out, stderr := invoke(f.terminal, "status", "run")
+		var run runs.Run
+		if err := json.Unmarshal([]byte(out), &run); code != 0 || stderr != "" || err != nil ||
+			strings.Contains(out, privateSession) || len(run.RouteDecisions) == 0 {
+			t.Fatalf("status = (%d, %s, %q), decode: %v", code, out, stderr, err)
+		}
+		var settings profile.Settings
+		public := run.Tasks["task"]
+		if public == nil || public.Route == nil || public.Route.Settings.Guidance != want ||
+			json.Unmarshal(public.Config, &settings) != nil || settings.Guidance != want || settings.Sandbox != "read-only" {
+			t.Fatalf("public task guidance failed to redact or re-encode")
+		}
+		decision := run.RouteDecisions[0]
+		if decision.Profile == nil || decision.Profile.Settings.Guidance != want {
+			t.Fatalf("public route decision guidance did not use the session redactor")
+		}
+	}
+	assertStatus(strings.ReplaceAll(guidance, privateSession, "[redacted session]"))
+	mustInvoke(t, f.terminal, "run", "create", "unreadable")
+	dir, err := runs.Dir("unreadable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "run.json"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	assertStatus("[redacted: incomplete session lookup]")
+	if saved := mustTask(t, "task"); saved.Route.Settings.Guidance != guidance ||
+		string(saved.Config) != string(task.Config) {
+		t.Fatal("public redaction mutated saved guidance")
+	}
+	code, out, stderr := invoke(f.terminal, "analytics", "run")
+	if code != 0 || stderr != "" || strings.Contains(out, "guidance") || strings.Contains(out, "Advisory text") ||
+		strings.Contains(out, privateSession) {
+		t.Fatalf("analytics exposed guidance: (%d, %s, %q)", code, out, stderr)
+	}
+}
+
+func TestSessionGuidanceRedactionPreservesConfigJSON(t *testing.T) {
+	raw := json.RawMessage(`{"guidance":null,"sequence":9007199254740993,"extra":[{"guidance":"use id\u0022x","flag":true}]}`)
+	task := &runs.Task{Config: raw}
+	ids := map[string]bool{`id"x`: true}
+	public := redactSessionOutput(task, ids, nil).(*runs.Task)
+	want := `{"extra":[{"flag":true,"guidance":"use [redacted session]"}],"guidance":null,"sequence":9007199254740993}`
+	if string(public.Config) != want || !strings.Contains(string(task.Config), `id\u0022x`) {
+		t.Fatalf("public config = %s, stored config = %s", public.Config, task.Config)
 	}
 }

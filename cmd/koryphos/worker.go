@@ -488,6 +488,9 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	project := routeProject(worktree, common)
 	plan, err := profile.ResolveRoute(context.Background(), project, worktree, request)
 	if err != nil {
+		if session.Predecessor != "" && errors.Is(err, profile.ErrEffortBounds) {
+			return nil, fmt.Errorf("%w: %w", runs.SessionSettingsChanged, err)
+		}
 		return nil, err
 	}
 	if session.Predecessor != "" && plan.Category == "review" {

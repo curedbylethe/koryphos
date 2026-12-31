@@ -326,13 +326,15 @@ type RouteRequest struct {
 // Candidate exposes effective settings and local evidence, without launch
 // arguments, executable paths, or any account home.
 type Candidate struct {
-	Name      string            `json:"profile"`
-	Settings  Settings          `json:"settings"`
-	Sources   map[string]string `json:"sources"`
-	Inherited []string          `json:"inherited"`
-	Checks    []Check           `json:"checks"`
-	Status    string            `json:"status"`
-	Reason    string            `json:"reason,omitempty"`
+	Name             string            `json:"profile"`
+	Settings         Settings          `json:"settings"`
+	Sources          map[string]string `json:"sources"`
+	Inherited        []string          `json:"inherited"`
+	EffortPolicy     EffortPolicy      `json:"effort_policy"`
+	GuidanceAdvisory bool              `json:"guidance_advisory,omitempty"`
+	Checks           []Check           `json:"checks"`
+	Status           string            `json:"status"`
+	Reason           string            `json:"reason,omitempty"`
 
 	binary, accountHome, binding string
 	inheritedBinding             string
@@ -420,7 +422,10 @@ func buildRoute(root string, request RouteRequest) (RoutePlan, error) {
 		if category != "" {
 			s.Category, s.Profile = category, name
 		}
-		candidate := Candidate{Name: name, Settings: s, Sources: sources, Inherited: s.Inherited()}
+		candidate := Candidate{
+			Name: name, Settings: s, Sources: sources, Inherited: s.Inherited(),
+			EffortPolicy: s.EffortPolicy(), GuidanceAdvisory: s.Guidance != "",
+		}
 		if plan.Routed && !preservesProfileIntent(userSettings, s) {
 			candidate.Status, candidate.Reason = "stop", "permission_or_account_regression"
 		}

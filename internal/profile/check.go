@@ -15,11 +15,13 @@ import (
 )
 
 type CheckResult struct {
-	Profile      string        `json:"profile"`
-	Settings     Settings      `json:"settings"`
-	Inherited    []string      `json:"inherited"`
-	Checks       []Check       `json:"checks"`
-	AccountQuota *AccountQuota `json:"account_quota,omitempty"`
+	Profile          string        `json:"profile"`
+	Settings         Settings      `json:"settings"`
+	Inherited        []string      `json:"inherited"`
+	EffortPolicy     EffortPolicy  `json:"effort_policy"`
+	GuidanceAdvisory bool          `json:"guidance_advisory,omitempty"`
+	Checks           []Check       `json:"checks"`
+	AccountQuota     *AccountQuota `json:"account_quota,omitempty"`
 }
 
 type AccountQuota struct {
@@ -68,7 +70,10 @@ func CheckProfile(ctx context.Context, root, name string) (CheckResult, error) {
 	if err != nil {
 		return CheckResult{}, err
 	}
-	result := CheckResult{Profile: name, Settings: settings, Inherited: settings.Inherited()}
+	result := CheckResult{
+		Profile: name, Settings: settings, Inherited: settings.Inherited(),
+		EffortPolicy: settings.EffortPolicy(), GuidanceAdvisory: settings.Guidance != "",
+	}
 	binary, err := Executable(settings.Harness)
 	found := err == nil
 	executable := Check{"executable", failed, "executable not found on PATH"}

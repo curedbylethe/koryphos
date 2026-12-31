@@ -36,6 +36,7 @@ func TestCommandHelp(t *testing.T) {
 	}
 	for command, want := range map[string][]string{
 		"":              {"Exit codes", "  124"},
+		"profiles list": {"-details", "-tree string"},
 		"worker start":  {"-worker-effort", "-brief", "-category string", "overrides the category mapping", `default "default"`, `default "current"`, "default false"},
 		"worker wait":   {"-timeout duration", "default 30s"},
 		"run create":    {"-limit int", "use the default profile concurrency"},

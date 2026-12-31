@@ -37,7 +37,7 @@ var helpTopics = []helpTopic{
 	{"init", "", "Create a project configuration file.", false},
 	{"doctor", "", "Check the local terminal connection, a worker profile, or the standard engineering setup.", true},
 	{"profiles", "", "List worker profiles or preview a route.", false},
-	{"profiles list", "", "List the available worker profiles.", false},
+	{"profiles list", "", "List the available worker profiles.", true},
 	{"profiles route", "", "Preview routing and local preflight without launching a worker.", true},
 	{"skill", "", "Use skill install to copy the companion skill.", false},
 	{"skill install", "DIR", "Install the companion skill in a new directory.", false},
@@ -178,6 +178,8 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 			switch topic.name {
 			case "doctor":
 				_, err = c.command([]string{"doctor", "-h"})
+			case "profiles list":
+				_, err = profilesList(helpArgs)
 			case "profiles route":
 				_, err = profilesRoute(helpArgs)
 			case "run create":
@@ -320,24 +322,22 @@ func (c cli) command(args []string) (any, error) {
 			return nil, resultError{transportErr, result, 1}
 		}
 		return result, nil
-	case "init", "profiles":
-		if args[0] == "profiles" && len(args) >= 2 && args[1] == "route" {
-			return profilesRoute(args[2:])
-		}
-		if (args[0] == "init" && len(args) == 1) ||
-			(args[0] == "profiles" && len(args) == 2 && args[1] == "list") {
+	case "init":
+		if len(args) == 1 {
 			root, err := gitRoot(".")
 			if err != nil {
 				return nil, err
 			}
-			if args[0] == "init" {
-				return initProject(root)
+			return initProject(root)
+		}
+	case "profiles":
+		if len(args) >= 2 {
+			switch args[1] {
+			case "list":
+				return profilesList(args[2:])
+			case "route":
+				return profilesRoute(args[2:])
 			}
-			names, err := profile.List(root)
-			if names == nil {
-				names = []string{}
-			}
-			return names, err
 		}
 	case "skill":
 		if len(args) == 3 && args[1] == "install" && positional(args[2]) {
@@ -396,6 +396,27 @@ func (c cli) command(args []string) (any, error) {
 		}
 	}
 	return nil, errors.New("invalid command or positionals, see koryphos help")
+}
+
+func profilesList(args []string) (any, error) {
+	set := flags("profiles list")
+	details := set.Bool("details", false, "show resolved settings, sources, and validation for each profile")
+	tree := set.String("tree", ".", "worker Git worktree")
+	if err := parse(set, args); err != nil {
+		return nil, err
+	}
+	worktree, err := gitRoot(*tree)
+	if err != nil {
+		return nil, err
+	}
+	if !*details {
+		return profile.List(worktree)
+	}
+	repo, err := gitCommon(worktree)
+	if err != nil {
+		return nil, err
+	}
+	return profile.InspectAll(routeProject(worktree, repo))
 }
 
 func positional(value string) bool {

@@ -56,6 +56,8 @@ type SessionBinding struct {
 	AccountBinding string           `json:"account_binding,omitempty"`
 	Model          string           `json:"model,omitempty"`
 	Effort         string           `json:"effort,omitempty"`
+	MinimumEffort  string           `json:"minimum_effort,omitempty"`
+	MaximumEffort  string           `json:"maximum_effort,omitempty"`
 	Speed          string           `json:"speed,omitempty"`
 	Sandbox        string           `json:"sandbox,omitempty"`
 	NativeProfile  string           `json:"native_profile,omitempty"`
@@ -140,6 +142,7 @@ func sessionBinding(repo string, task *Task, account string) SessionBinding {
 func (b SessionBinding) withSettings(s profile.Settings, account string) SessionBinding {
 	b.Harness, b.Account, b.AccountBinding = s.Harness, s.Account, account
 	b.Model, b.Effort, b.Speed = s.Model, s.Effort, s.Speed
+	b.MinimumEffort, b.MaximumEffort = s.MinimumEffort, s.MaximumEffort
 	b.Sandbox, b.NativeProfile, b.Mode = s.Sandbox, s.NativeProfile, s.Mode
 	b.Skill, b.Workflow = s.Skill, s.Workflow
 	return b

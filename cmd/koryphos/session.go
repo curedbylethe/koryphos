@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -530,17 +531,18 @@ func sessionOutputRedactor(private map[string]bool, lookupErr error) func(string
 
 func redactSessionOutput(value any, private map[string]bool, lookupErr error) any {
 	redact := sessionOutputRedactor(private, lookupErr)
+	redactConfig := len(private) > 0 || lookupErr != nil
 	redactTurn := redact
 	if lookupErr != nil {
 		redactTurn = func(string) string { return "" }
 	}
 	switch v := value.(type) {
 	case *runs.Task:
-		return publicSessionTask(v, redact, redactTurn)
+		return publicSessionTask(v, redact, redactTurn, redactConfig)
 	case *runs.Run:
-		return publicSessionRun(v, redact, redactTurn)
+		return publicSessionRun(v, redact, redactTurn, redactConfig)
 	case runStatus:
-		v.Run = publicSessionRun(v.Run, redact, redactTurn)
+		v.Run = publicSessionRun(v.Run, redact, redactTurn, redactConfig)
 		if v.objectivesErrorBounded {
 			v.ObjectivesError = privateSessionRedactor(private).Replace(v.ObjectivesError)
 		} else {
@@ -557,7 +559,7 @@ func redactSessionOutput(value any, private map[string]bool, lookupErr error) an
 		return v
 	case workerInspection:
 		v.Screen = redact(v.Screen)
-		v.Task = publicSessionTask(v.Task, redact, redactTurn)
+		v.Task = publicSessionTask(v.Task, redact, redactTurn, redactConfig)
 		return v
 	case workerResponse:
 		if private[v.Session] || lookupErr != nil {
@@ -604,14 +606,23 @@ func sessionOutputRun(args []string) string {
 	return ""
 }
 
-func publicSessionRun(run *runs.Run, redact, redactTurn func(string) string) *runs.Run {
+func publicSessionRun(run *runs.Run, redact, redactTurn func(string) string, redactConfig bool) *runs.Run {
 	if run == nil {
 		return nil
 	}
 	public := *run
 	public.Tasks = make(map[string]*runs.Task, len(run.Tasks))
 	for id, task := range run.Tasks {
-		public.Tasks[id] = publicSessionTask(task, redact, redactTurn)
+		public.Tasks[id] = publicSessionTask(task, redact, redactTurn, redactConfig)
+	}
+	public.RouteDecisions = slices.Clone(run.RouteDecisions)
+	for i := range public.RouteDecisions {
+		decision := &public.RouteDecisions[i]
+		if decision.Profile != nil && decision.Profile.Settings.Guidance != "" {
+			candidate := *decision.Profile
+			candidate.Settings.Guidance = redact(candidate.Settings.Guidance)
+			decision.Profile = &candidate
+		}
 	}
 	if run.Attribution != nil {
 		attribution := *run.Attribution
@@ -656,11 +667,26 @@ func publicExtraRounds(rounds []runs.ExtraRound, redact func(string) string) []r
 	return public
 }
 
-func publicSessionTask(task *runs.Task, redact, redactTurn func(string) string) *runs.Task {
+func publicSessionTask(task *runs.Task, redact, redactTurn func(string) string, redactConfig bool) *runs.Task {
 	if task == nil {
 		return nil
 	}
 	public := *task
+	if task.Route != nil && task.Route.Settings.Guidance != "" {
+		route := *task.Route
+		route.Settings.Guidance = redact(route.Settings.Guidance)
+		public.Route = &route
+	}
+	if len(task.Config) != 0 && redactConfig {
+		var config any
+		decoder := json.NewDecoder(bytes.NewReader(task.Config))
+		decoder.UseNumber()
+		if err := decoder.Decode(&config); err != nil {
+			public.Config = nil
+		} else if redactConfigGuidance(config, redact) {
+			public.Config, _ = json.Marshal(config)
+		}
+	}
 	if task.Session != nil {
 		session := *task.Session
 		session.SessionID = ""
@@ -698,4 +724,27 @@ func publicSessionTask(task *runs.Task, redact, redactTurn func(string) string) 
 		public.Attempts[number] = entry
 	}
 	return &public
+}
+
+func redactConfigGuidance(value any, redact func(string) string) bool {
+	changed := false
+	switch node := value.(type) {
+	case map[string]any:
+		for key, child := range node {
+			if text, ok := child.(string); key == "guidance" && ok {
+				if safe := redact(text); safe != text {
+					node[key], changed = safe, true
+				}
+			} else if redactConfigGuidance(child, redact) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, child := range node {
+			if redactConfigGuidance(child, redact) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }

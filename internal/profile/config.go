@@ -32,6 +32,9 @@ type Settings struct {
 	Placement     string `json:"placement" toml:"placement"`
 	NativeProfile string `json:"native_profile" toml:"native_profile"`
 	Concurrency   int    `json:"concurrency" toml:"concurrency"`
+	MinimumEffort string `json:"minimum_effort,omitempty" toml:"minimum_effort"`
+	MaximumEffort string `json:"maximum_effort,omitempty" toml:"maximum_effort"`
+	Guidance      string `json:"guidance,omitempty" toml:"guidance"`
 }
 
 // Example is a user configuration using the built-in profile name.
@@ -98,10 +101,6 @@ func resolveSettings(name string, user, project config, invocation, worker Setti
 	if name != defaultName && !inUser && !inProject {
 		return Settings{}, fmt.Errorf("unknown profile %q. Accepted names are %s", name, strings.Join(profileNames(user, project), ", "))
 	}
-	if oneOf(userSettings.Sandbox, "read-only", "plan") &&
-		projectSettings.Sandbox != "" && projectSettings.Sandbox != userSettings.Sandbox {
-		return Settings{}, fmt.Errorf("project profile %q sandbox %q weakens the user sandbox setting. Use %q or omit sandbox", name, projectSettings.Sandbox, userSettings.Sandbox)
-	}
 	var s Settings
 	for _, layer := range []struct {
 		scope    string
@@ -133,13 +132,17 @@ func resolveSettings(name string, user, project config, invocation, worker Setti
 		}
 	}
 	s = defaults
+	if oneOf(userSettings.Sandbox, "read-only", "plan") &&
+		projectSettings.Sandbox != "" && projectSettings.Sandbox != userSettings.Sandbox {
+		return s, fmt.Errorf("project profile %q sandbox %q weakens the user sandbox setting. Use %q or omit sandbox", name, projectSettings.Sandbox, userSettings.Sandbox)
+	}
 	if err := s.validate(); err != nil {
 		if projectSettings.Sandbox != "" && invocation.Sandbox == "" && worker.Sandbox == "" {
 			if sandboxErr := s.projectSandboxError(); sandboxErr != nil {
 				err = sandboxErr
 			}
 		}
-		return Settings{}, fmt.Errorf("profile %q: %w", name, err)
+		return s, fmt.Errorf("profile %q: %w", name, err)
 	}
 	return s, nil
 }
@@ -151,6 +154,40 @@ func List(root string) ([]string, error) {
 		return nil, err
 	}
 	return profileNames(user, project), nil
+}
+
+// ProfileSummary describes effective settings and any remaining launch requirements.
+type ProfileSummary struct {
+	Profile          string            `json:"profile"`
+	Settings         Settings          `json:"settings"`
+	Sources          map[string]string `json:"sources"`
+	Inherited        []string          `json:"inherited"`
+	EffortPolicy     EffortPolicy      `json:"effort_policy"`
+	GuidanceAdvisory bool              `json:"guidance_advisory,omitempty"`
+	ValidationError  string            `json:"validation_error,omitempty"`
+}
+
+// InspectAll resolves every profile without probing harnesses or account homes.
+func InspectAll(root string) ([]ProfileSummary, error) {
+	user, project, err := readConfigs(root)
+	if err != nil {
+		return nil, err
+	}
+	names := profileNames(user, project)
+	summaries := make([]ProfileSummary, 0, len(names))
+	for _, name := range names {
+		sources := map[string]string{}
+		s, err := resolveSettings(name, user, project, Settings{}, Settings{}, sources)
+		summary := ProfileSummary{
+			Profile: name, Settings: s, Sources: sources, Inherited: s.Inherited(),
+			EffortPolicy: s.EffortPolicy(), GuidanceAdvisory: s.Guidance != "",
+		}
+		if err != nil {
+			summary.ValidationError = err.Error()
+		}
+		summaries = append(summaries, summary)
+	}
+	return summaries, nil
 }
 
 func profileNames(configs ...config) []string {
@@ -178,6 +215,8 @@ func (s *Settings) overlay(v Settings, scope string, sources map[string]string) 
 		{"speed", &s.Speed, v.Speed}, {"account", &s.Account, v.Account}, {"sandbox", &s.Sandbox, v.Sandbox},
 		{"skill", &s.Skill, v.Skill}, {"workflow", &s.Workflow, v.Workflow}, {"mode", &s.Mode, v.Mode},
 		{"placement", &s.Placement, v.Placement}, {"native_profile", &s.NativeProfile, v.NativeProfile},
+		{"minimum_effort", &s.MinimumEffort, v.MinimumEffort}, {"maximum_effort", &s.MaximumEffort, v.MaximumEffort},
+		{"guidance", &s.Guidance, v.Guidance},
 	} {
 		if field.src != "" {
 			*field.dst = field.src
@@ -257,6 +296,18 @@ func readConfig(path string, project bool) (config, error) {
 	var cfg config
 	meta, err := toml.Decode(string(data), &cfg)
 	if err != nil {
+		// Parser diagnostics can quote input, including private config values.
+		if syntaxErr, ok := err.(toml.ParseError); ok {
+			return config{}, fmt.Errorf("%s: invalid TOML at line %d, column %d", path, syntaxErr.Position.Line, syntaxErr.Position.Col)
+		}
+		// The decoder may reject the type before validateKeys can run.
+		for _, key := range meta.Keys() {
+			if len(key) == 3 && key[0] == "profiles" {
+				if keyErr := profilePolicyKeyError(key[2], meta.Type(key...), project); keyErr != nil {
+					return config{}, fmt.Errorf("%s: profile %q: %w", path, key[1], keyErr)
+				}
+			}
+		}
 		return config{}, fmt.Errorf("%s: %w", path, err)
 	}
 	if err := cfg.validateKeys(meta, project); err != nil {
@@ -370,7 +421,7 @@ func unknownSetting(key string, inProfile, project bool) error {
 	if inProfile {
 		accepted = "harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency"
 		if !project {
-			accepted += ", account, native_profile"
+			accepted += ", account, native_profile, minimum_effort, maximum_effort, guidance"
 		}
 	} else if !project {
 		accepted += ", accounts, categories"
@@ -379,6 +430,9 @@ func unknownSetting(key string, inProfile, project bool) error {
 }
 
 func (s Settings) validateKey(key, kind string, project bool) error {
+	if err := profilePolicyKeyError(key, kind, project); err != nil {
+		return err
+	}
 	var value string
 	switch key {
 	case "harness":
@@ -387,6 +441,12 @@ func (s Settings) validateKey(key, kind string, project bool) error {
 		value = s.Model
 	case "effort":
 		value = s.Effort
+	case "minimum_effort":
+		value = s.MinimumEffort
+	case "maximum_effort":
+		value = s.MaximumEffort
+	case "guidance":
+		value = s.Guidance
 	case "speed":
 		value = s.Speed
 	case "account":
@@ -419,6 +479,18 @@ func (s Settings) validateKey(key, kind string, project bool) error {
 			return err
 		}
 		return emptySetting(key)
+	}
+	return nil
+}
+
+func profilePolicyKeyError(key, kind string, project bool) error {
+	if oneOf(key, "minimum_effort", "maximum_effort", "guidance") {
+		if project {
+			return fmt.Errorf("%s belongs in user config. Omit it from project config", key)
+		}
+		if kind != "String" {
+			return fmt.Errorf("%s must be a nonempty string", key)
+		}
 	}
 	return nil
 }

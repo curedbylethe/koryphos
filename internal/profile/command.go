@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -32,6 +34,64 @@ var (
 	codexEfforts  = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
 	claudeEfforts = []string{"low", "medium", "high", "xhigh", "max"}
 )
+
+// EffortPolicy describes the effort levels and bounds Koryphos can enforce.
+type EffortPolicy struct {
+	Enforced      bool     `json:"enforced"`
+	OrderedLevels []string `json:"ordered_levels,omitempty"`
+	MinimumEffort string   `json:"minimum_effort,omitempty"`
+	MaximumEffort string   `json:"maximum_effort,omitempty"`
+}
+
+func (s Settings) orderedEfforts() []string {
+	switch s.withHarnessDefaults().Harness {
+	case "codex":
+		return codexEfforts
+	case "claude":
+		return claudeEfforts
+	default:
+		return nil
+	}
+}
+
+func (s Settings) EffortPolicy() EffortPolicy {
+	levels := s.orderedEfforts()
+	if levels == nil {
+		return EffortPolicy{}
+	}
+	return EffortPolicy{Enforced: true, OrderedLevels: slices.Clone(levels), MinimumEffort: s.MinimumEffort, MaximumEffort: s.MaximumEffort}
+}
+
+// ErrEffortBounds identifies a configuration that cannot meet the effort bounds.
+var ErrEffortBounds = errors.New("invalid effort bounds")
+
+func (s Settings) validateEffortBounds() error {
+	if s.MinimumEffort == "" && s.MaximumEffort == "" {
+		return nil
+	}
+	for _, field := range []struct{ name, value string }{
+		{"minimum_effort", s.MinimumEffort},
+		{"maximum_effort", s.MaximumEffort},
+		{"effort", s.Effort},
+	} {
+		if field.value != "" {
+			if err := s.harnessValueError(field.name, field.value); err != nil {
+				return err
+			}
+		}
+	}
+	levels := s.orderedEfforts()
+	minimum, maximum, effort := slices.Index(levels, s.MinimumEffort), slices.Index(levels, s.MaximumEffort), slices.Index(levels, s.Effort)
+	switch {
+	case minimum >= 0 && maximum >= 0 && minimum > maximum:
+		return fmt.Errorf("minimum_effort %q exceeds maximum_effort %q", s.MinimumEffort, s.MaximumEffort)
+	case effort >= 0 && minimum >= 0 && effort < minimum:
+		return fmt.Errorf("effort %q is below minimum_effort %q", s.Effort, s.MinimumEffort)
+	case effort >= 0 && maximum >= 0 && effort > maximum:
+		return fmt.Errorf("effort %q is above maximum_effort %q", s.Effort, s.MaximumEffort)
+	}
+	return nil
+}
 
 func allowedValue(name, value string, allowed ...string) error {
 	if value != "" && !oneOf(value, allowed...) {
@@ -82,10 +142,37 @@ func (s Settings) validateValues() error {
 	if s.Concurrency < 0 {
 		return fmt.Errorf("invalid concurrency %d. Use a positive integer", s.Concurrency)
 	}
+	if err := s.validateEffortBounds(); err != nil {
+		return fmt.Errorf("%w: %w", ErrEffortBounds, err)
+	}
+	if s.Guidance != "" {
+		switch {
+		case strings.TrimSpace(s.Guidance) == "":
+			return fmt.Errorf("guidance must be nonempty after trimming whitespace")
+		case len(s.Guidance) > 4096:
+			return fmt.Errorf("guidance must be at most 4096 bytes")
+		case strings.ContainsFunc(s.Guidance, func(r rune) bool {
+			return r != '\n' && r != '\r' && r != '\t' && unicode.IsControl(r)
+		}):
+			return fmt.Errorf("guidance contains a disallowed control character")
+		}
+	}
 	return nil
 }
 
 func (s Settings) harnessValueError(name, value string) error {
+	if oneOf(name, "minimum_effort", "maximum_effort") {
+		switch s.withHarnessDefaults().Harness {
+		case "codex":
+			return allowedValue("Codex "+name, value, codexEfforts...)
+		case "claude":
+			return allowedValue("Claude "+name, value, claudeEfforts...)
+		case "opencode", "opencode-native":
+			return fmt.Errorf("%s does not support %s because model variants have no CLI-enforced effort hierarchy. Use guidance for advisory effort preferences", s.Harness, name)
+		case "antigravity":
+			return fmt.Errorf("Antigravity does not support %s. Select a model ID with the desired effort from agy models and use guidance for advisory effort preferences", name)
+		}
+	}
 	if oneOf(s.Harness, "claude", "opencode", "opencode-native", "antigravity") {
 		switch name {
 		case "account", "native_profile", "speed":
@@ -139,6 +226,9 @@ func (s Settings) validate() error {
 	}
 	if err := s.validateValues(); err != nil {
 		return err
+	}
+	if (s.MinimumEffort != "" || s.MaximumEffort != "") && s.Effort == "" {
+		return fmt.Errorf("%w: inherited harness effort cannot satisfy configured effort bounds. Set an explicit effort within the permitted range", ErrEffortBounds)
 	}
 	if s.Harness == "antigravity" && s.Model == "" {
 		return fmt.Errorf("Antigravity requires an explicit model ID. Select one from agy models")

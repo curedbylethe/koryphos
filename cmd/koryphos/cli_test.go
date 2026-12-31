@@ -77,7 +77,8 @@ func TestStartReportReview(t *testing.T) {
 	terminal := transport.Terminal{ID: "terminal", Tab: "tab", Pane: "pane", Status: "idle", State: "idle", Sequence: "1"}
 	f.terminal.start = func(_, pane, _, dir, _ string, argv []string) (transport.Terminal, error) {
 		task := mustTask(t, "task")
-		if task.State != "reserved" || len(task.Terminal) != 0 || pane != "pane_fixture" || dir != f.repo {
+		requireSameDirectory(t, dir, f.repo)
+		if task.State != "reserved" || len(task.Terminal) != 0 || pane != "pane_fixture" {
 			t.Fatalf("launch with invalid reservation: %+v, %s, %s", task, pane, dir)
 		}
 		command := strings.Join(argv, " ")
@@ -136,6 +137,72 @@ func TestStartReportReview(t *testing.T) {
 	}
 }
 
+func TestWorkerPinnedDirectoryAtLaunch(t *testing.T) {
+	f := fixture(t, 3)
+	original, moved, held := filepath.Join(t.TempDir(), "original"), filepath.Join(t.TempDir(), "moved"), filepath.Join(t.TempDir(), "held")
+	f.git(t, "worktree", "add", "-b", "worker", original)
+	f.git(t, "worktree", "add", "-b", "held", held)
+	if _, err := runs.Create("other", f.repo, 1); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "ready")
+	finished := make(chan error, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		_, err := runs.ExecuteCommand(ctx, "other", runs.CommandRequest{
+			ID: "gate", Tree: held, Revision: f.revision, Authorized: true, Timeout: 20 * time.Second,
+			Args: []string{"/bin/sh", "-c", `/usr/bin/touch "$1"; exec /bin/sleep 20`, "sh", marker},
+		})
+		finished <- err
+	}()
+	defer func() {
+		cancel()
+		if err := <-finished; err != nil {
+			t.Error(err)
+		}
+	}()
+	for deadline := time.Now().Add(8 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("competing command did not start")
+		}
+	}
+	f.terminal.start = func(name, pane, _, dir, _ string, argv []string) (transport.Terminal, error) {
+		f.git(t, "worktree", "move", original, moved)
+		f.git(t, "worktree", "move", held, original)
+		requireSameDirectory(t, dir, moved)
+		if len(argv) < 3 || argv[1] != "-C" || argv[2] != "." {
+			t.Fatalf("Codex did not receive -C .: %q", argv)
+		}
+		cmd := exec.Command("/bin/sh", "-c", `test "$1" -ef "$2"`, "sh", argv[2], moved)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("relative harness path did not resolve to the moved checkout: %v (%s)", err, out)
+		}
+		return transport.Terminal{ID: "terminal", Name: name, Pane: pane, Status: "blocked", Kind: "trust"}, nil
+	}
+	checkWorkerResult(t, f.terminal, 3, "task", "trust",
+		"worker", "start", "run", "task", "-brief", f.brief, "-tree", original)
+}
+
+func requireSameDirectory(t *testing.T, path, want string) {
+	t.Helper()
+	gotInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantInfo, err := os.Stat(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(gotInfo, wantInfo) {
+		t.Fatalf("launch directory %q does not identify %q", path, want)
+	}
+}
+
 func TestAntigravityWorkerLifecycle(t *testing.T) {
 	f := fixture(t, 6)
 	const model = "gemini-4-neon-xhigh"
@@ -170,7 +237,8 @@ func TestAntigravityWorkerLifecycle(t *testing.T) {
 printf '%s\n' '{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"`+model+`"}]}}}'
 `, 0700)
 	f.terminal.start = func(name, pane, placement, dir, harness string, argv []string) (transport.Terminal, error) {
-		if pane != "pane_fixture" || placement != "tab" || dir != worktree || harness != "antigravity" ||
+		requireSameDirectory(t, dir, worktree)
+		if pane != "pane_fixture" || placement != "tab" || harness != "antigravity" ||
 			argv[0] != agy || argv[2] != "--model" || argv[3] != model || mustTask(t, "task").Access != "write" {
 			t.Fatalf("launch = %s %s %s %s %q", pane, placement, dir, harness, argv)
 		}

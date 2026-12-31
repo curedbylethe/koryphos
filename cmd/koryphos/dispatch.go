@@ -81,6 +81,9 @@ func (c cli) pause(deadline time.Time, interval time.Duration) bool {
 
 func recordedTerminal(task *runs.Task) (terminalRecord, error) {
 	var record terminalRecord
+	if task.Command != nil {
+		return record, fmt.Errorf("task %q is a command", task.ID)
+	}
 	if len(task.Terminal) != 0 {
 		if err := json.Unmarshal(task.Terminal, &record); err != nil {
 			return record, fmt.Errorf("decode recorded terminal for %q: %w", task.ID, err)
@@ -100,6 +103,31 @@ func storeTerminal(task *runs.Task, record terminalRecord) error {
 		task.Terminal = data
 	}
 	return err
+}
+
+// Record only new turn transitions observed by this command. In particular,
+// loading a finished terminal from an old ledger does not date its completion.
+func observeWorkerCompletion(task *runs.Task, record terminalRecord) {
+	if record.Dispatch != submitted || record.Status != "idle" || !turnOver(record.Turn) {
+		return
+	}
+	// Legacy terminal display can infer a turn without a submission baseline.
+	// Completion timing requires a transition beyond a verified baseline.
+	baseline, baselineErr := strconv.ParseUint(record.BaselineSequence, 10, 64)
+	sequence, seqErr := strconv.ParseUint(record.Sequence, 10, 64)
+	if baselineErr != nil || seqErr != nil || sequence <= baseline {
+		return
+	}
+	previous, _ := recordedTerminal(task)
+	entry := task.Attempts[task.Attempt]
+	if turnOver(previous.Turn) || !entry.Evidence.Timing.Completion.At.IsZero() {
+		return
+	}
+	entry.Evidence.Timing.Completion = runs.TurnObservation{
+		Observation: runs.Observation{At: time.Now().UTC(), Source: "terminal"},
+		Turn:        record.Turn,
+	}
+	task.SaveAttempt(task.Attempt, entry)
 }
 
 func sameTerminal(old, observed transport.Terminal) bool {
@@ -191,6 +219,11 @@ func (c cli) submit(runID string, task *runs.Task, record terminalRecord, ready 
 			return errObservationConflict
 		}
 		applyObservation(current, &record, nil)
+		entry := current.Attempts[current.Attempt]
+		if entry.Evidence.Timing.DispatchAt.IsZero() {
+			entry.Evidence.Timing.DispatchAt = time.Now().UTC()
+			current.SaveAttempt(current.Attempt, entry)
+		}
 		return storeTerminal(current, record)
 	})
 	if err != nil {
@@ -237,9 +270,21 @@ func recordSubmission(runID string, claimed *runs.Task, record terminalRecord) (
 			record.Status = "unknown"
 		}
 		observeTurn(&record, current, false)
+		if record.Dispatch == submitted {
+			recordDelivery(task, "transport", time.Now().UTC())
+			observeWorkerCompletion(task, record)
+		}
 		applyObservation(task, &record, nil)
 		return storeTerminal(task, record)
 	})
+}
+
+func recordDelivery(task *runs.Task, source string, at time.Time) {
+	entry := task.Attempts[task.Attempt]
+	if entry.Evidence.Timing.Delivered.At.IsZero() {
+		entry.Evidence.Timing.Delivered = runs.Observation{At: at, Source: source}
+		task.SaveAttempt(task.Attempt, entry)
+	}
 }
 
 func mayDispatch(task *runs.Task, record terminalRecord) bool {
@@ -368,6 +413,9 @@ func saveObservation(runID string, previous *runs.Task, record terminalRecord, o
 		}
 		if task.State == "retired" {
 			return nil
+		}
+		if observationErr == nil {
+			observeWorkerCompletion(task, record)
 		}
 		applyObservation(task, &record, observationErr)
 		if resultReason != "" {
@@ -667,7 +715,7 @@ func (c cli) resume(runID string) (*runs.Run, error) {
 	sort.Strings(ids)
 	for _, id := range ids {
 		task := run.Tasks[id]
-		if task.State == "retired" {
+		if task.Command != nil || task.State == "retired" {
 			continue
 		}
 		record, err := recordedTerminal(task)

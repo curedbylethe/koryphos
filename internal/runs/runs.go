@@ -2,6 +2,7 @@
 package runs
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,7 +50,19 @@ type Task struct {
 	StaleFrom   string          `json:"stale_from,omitempty"`
 	StaleReason string          `json:"stale_reason,omitempty"`
 
+	TreeIdentity worktreeIdentity `json:"tree_identity,omitzero"`
+
+	Command  *CommandEvidence      `json:"command,omitempty"`
 	Attempts map[int]AttemptRecord `json:"attempts,omitempty"`
+}
+
+// ConfiguredHarness returns the harness from the saved worker configuration.
+func (t *Task) ConfiguredHarness() string {
+	var config struct{ Harness string }
+	if json.Unmarshal(t.Config, &config) == nil {
+		return config.Harness
+	}
+	return ""
 }
 
 // Reservation describes one worker start. A zero limit uses the run's limit.
@@ -57,6 +70,7 @@ type Reservation struct {
 	ID, Tree, Brief string
 	Deps            []string
 	Config          json.RawMessage
+	Producer        AttemptProducer
 	Limit           int
 	Replaces        string
 	Reviews         string
@@ -137,7 +151,8 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 		return err
 	}
 	access := configuredAccess(config)
-	if err := r.checkOwnership(actual.root, access); err != nil {
+	identity, err := r.checkTreeOwnership(actual.root, access, workerOwnership)
+	if err != nil {
 		return err
 	}
 	if inFlight >= limit {
@@ -149,14 +164,24 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 	}
 	now := time.Now().UTC()
 	task.Tree, task.Branch, task.Start = actual.root, actual.branch, actual.head
+	task.TreeIdentity = identity
 	task.Brief, task.State, task.Deps = path, "reserved", slices.Clone(deps)
 	task.Config, task.Access, task.Replaces, task.Handoff = slices.Clone(config), access, replaces, handoff
 	task.CreatedAt, task.UpdatedAt = now, now
+	task.SaveAttempt(task.Attempt, AttemptRecord{Evidence: AttemptEvidence{
+		Producer:         request.Producer,
+		Timing:           AttemptTiming{ReservedAt: now},
+		ReservedRevision: actual.head,
+	}})
 	r.Tasks[id] = task
 	return nil
 }
 
 func (task *Task) holdsSlot() bool {
+	return task.Command == nil && task.holdsWorktree()
+}
+
+func (task *Task) holdsWorktree() bool {
 	state := task.State
 	if state == "stale" {
 		state = task.StaleFrom
@@ -205,6 +230,9 @@ func (r *Run) Retire(id, reason string) error {
 	if task == nil {
 		return fmt.Errorf("unknown task %q", id)
 	}
+	if task.Command != nil {
+		return fmt.Errorf("use command recover for task %q", id)
+	}
 	if strings.TrimSpace(reason) == "" {
 		return fmt.Errorf("task %q needs a retirement reason", id)
 	}
@@ -227,6 +255,9 @@ func (r *Run) Review(id, revision string) error {
 	if task == nil {
 		return fmt.Errorf("unknown task %q", id)
 	}
+	if task.Command != nil {
+		return fmt.Errorf("use command accept for task %q", id)
+	}
 	if task.State != "reported" || strings.TrimSpace(task.Report) == "" {
 		return fmt.Errorf("task %q requires a reported state and report content", id)
 	}
@@ -248,7 +279,13 @@ func (r *Run) Review(id, revision string) error {
 	task.State = "reviewed"
 	task.StaleFrom = ""
 	task.StaleReason = ""
-	task.UpdatedAt = time.Now().UTC()
+	now := time.Now().UTC()
+	task.UpdatedAt = now
+	record := task.Attempts[task.Attempt]
+	if record.Evidence.Timing.AcceptedAt.IsZero() {
+		record.Evidence.Timing.AcceptedAt = now
+		task.SaveAttempt(task.Attempt, record)
+	}
 	return nil
 }
 
@@ -259,25 +296,36 @@ type checkoutResult struct {
 
 var errCheckoutProbe = errors.New("could not verify Git checkout")
 
+type reviewKey struct {
+	id     string
+	strict bool
+}
+
 type gitEvidence struct {
 	run       *Run
 	checkouts map[string]checkoutResult
-	reviews   map[string]error
+	reviews   map[reviewKey]error
+	strict    bool
+	ctx       context.Context
 }
 
 func newEvidence(r *Run) *gitEvidence {
 	return &gitEvidence{
-		run: r, checkouts: make(map[string]checkoutResult), reviews: make(map[string]error),
+		run: r, checkouts: make(map[string]checkoutResult), reviews: make(map[reviewKey]error),
 	}
 }
 
 func (e *gitEvidence) checkout(tree string) (checkout, error) {
 	result, ok := e.checkouts[tree]
 	if !ok {
-		result.value, result.err = readCheckout(tree)
+		if e.strict {
+			result.value, result.err = checkedCommandCheckout(e.ctx, tree)
+		} else {
+			result.value, result.err = readCheckout(tree)
+		}
 		if result.value.common != "" && !samePath(result.value.common, e.run.Repo) {
 			result.err = fmt.Errorf("worktree %q belongs to Git repository %q, expected %q", tree, result.value.common, e.run.Repo)
-		} else if result.err != nil && !errors.Is(result.err, errInvalidCheckout) {
+		} else if result.err != nil && !errors.Is(result.err, errInvalidCheckout) && !errors.Is(result.err, errCommandCheckout) {
 			result.err = fmt.Errorf("%w: %w", errCheckoutProbe, result.err)
 		}
 		e.checkouts[tree] = result
@@ -297,6 +345,20 @@ func (e *gitEvidence) taskCheckout(task *Task) (checkout, error) {
 	return actual, err
 }
 
+// ProbeTaskRevision returns the observed HEAD of the recorded checkout, or an
+// empty revision when the checkout cannot be verified. Call before locking.
+func ProbeTaskRevision(runID string, task *Task) string {
+	run, err := Load(runID)
+	if err != nil {
+		return ""
+	}
+	actual, err := newEvidence(run).taskCheckout(task)
+	if err != nil {
+		return ""
+	}
+	return actual.head
+}
+
 func (e *gitEvidence) dependencies(task *Task) error {
 	for _, id := range task.Deps {
 		if err := e.reviewed(id); err != nil {
@@ -307,13 +369,14 @@ func (e *gitEvidence) dependencies(task *Task) error {
 }
 
 func (e *gitEvidence) reviewed(id string) error {
-	if err, ok := e.reviews[id]; ok {
+	key := reviewKey{id, e.strict}
+	if err, ok := e.reviews[key]; ok {
 		return err
 	}
 	// A review is valid only after every ancestor has been checked.
-	e.reviews[id] = fmt.Errorf("cyclic dependency at task %q", id)
+	e.reviews[key] = fmt.Errorf("cyclic dependency at task %q", id)
 	err := e.checkReview(id)
-	e.reviews[id] = err
+	e.reviews[key] = err
 	return err
 }
 
@@ -321,6 +384,9 @@ func (e *gitEvidence) checkReview(id string) error {
 	task := e.run.Tasks[id]
 	if task == nil {
 		return fmt.Errorf("missing dependency %q", id)
+	}
+	if task.Command != nil {
+		return e.checkCommandReview(task)
 	}
 	if task.State != "reviewed" || task.Reviewed == "" || strings.TrimSpace(task.Report) == "" {
 		return fmt.Errorf("task %q has no accepted review", id)
@@ -337,6 +403,9 @@ func (e *gitEvidence) checkReview(id string) error {
 
 // FollowUp reserves the next attempt inside UpdateWithStateLock.
 func (r *Run) FollowUp(task *Task, brief, overBudget string) error {
+	if task.Command != nil {
+		return fmt.Errorf("command task %q has only one attempt", task.ID)
+	}
 	if err := r.reserveReviewRound(task, overBudget); err != nil {
 		return err
 	}
@@ -344,8 +413,15 @@ func (r *Run) FollowUp(task *Task, brief, overBudget string) error {
 	if err != nil {
 		return err
 	}
+	previous := task.Attempts[task.Attempt]
+	previous.Brief = task.Brief
+	task.SaveAttempt(task.Attempt, previous)
 	task.Brief = path
 	task.Attempt++
+	task.SaveAttempt(task.Attempt, AttemptRecord{Evidence: AttemptEvidence{
+		Producer: previous.Evidence.Producer,
+		Timing:   AttemptTiming{ReservedAt: time.Now().UTC()},
+	}})
 	if task.Reviews != "" {
 		task.Report = ""
 	}

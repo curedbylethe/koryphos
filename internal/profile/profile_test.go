@@ -140,9 +140,9 @@ func TestStrictConfiguration(t *testing.T) {
 		project     bool
 		want        string
 	}{
-		{name: "unknown", input: "extra = 'private value'", want: "unknown setting extra. Accepted keys are concurrency, placement, profiles, accounts"},
+		{name: "unknown", input: "extra = 'private value'", want: "unknown setting extra. Accepted keys are concurrency, placement, profiles, accounts, categories"},
 		{name: "project unknown", input: "extra = 'private value'", project: true, want: "unknown setting extra. Accepted keys are concurrency, placement, profiles"},
-		{name: "case sensitive", input: "Concurrency = 4", want: "unknown setting Concurrency. Accepted keys are concurrency, placement, profiles, accounts"},
+		{name: "case sensitive", input: "Concurrency = 4", want: "unknown setting Concurrency. Accepted keys are concurrency, placement, profiles, accounts, categories"},
 		{name: "profile unknown", input: "[profiles.default]\nspeeed = 'private value'", want: "unknown setting profiles.default.speeed. Accepted keys are harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency, account, native_profile"},
 		{name: "profile case sensitive", input: "[profiles.default]\nHarness = 'codex'", want: "unknown setting Harness. Accepted keys are harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency, account, native_profile"},
 		{name: "profile name", input: "[profiles.'bad.name']", want: `invalid profile name "bad.name". Use ASCII letters, digits, underscores and hyphens, with no leading hyphen`},
@@ -194,6 +194,24 @@ func TestProjectSandboxCannotWeakenUserProfile(t *testing.T) {
 	writeFile(t, project, "[profiles.default]\nsandbox = 'workspace-write'", 0600)
 	if _, err := Resolve(root, "", Settings{}, Settings{}); err == nil {
 		t.Fatal("expected a downgrade error")
+	}
+}
+
+func TestCategoryConfigValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name, contents, want string
+	}{
+		{"unknown", "categories = { triage = 'default' }", `unsupported category "triage"`},
+		{"empty category", "[categories]\n'' = 'default'\n", "category name must be nonempty"},
+		{"empty target", "[categories]\nreview = ''\n", `category "review" requires a profile name`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, user, _ := testConfig(t)
+			writeFile(t, user, tt.contents, 0600)
+			if _, err := List(root); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("List error = %v; want %q", err, tt.want)
+			}
+		})
 	}
 }
 
@@ -362,14 +380,24 @@ func TestCommandOpenCodeManaged(t *testing.T) {
 		if want := []string{binary, dir}; err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s legacy Command = %v, %v; want %v", harness, got, err, want)
 		}
+		worker, err := WorkerCommand(Settings{Harness: harness}, dir)
+		if want := []string{binary, "."}; err != nil || !reflect.DeepEqual(worker, want) {
+			t.Fatalf("%s worker Command = %v, %v; want %v", harness, worker, err, want)
+		}
 
-		got, err = Command(Settings{Harness: harness, Model: "provider/model", Effort: "max", Sandbox: "read-only"}, dir, "")
+		settings := Settings{Harness: harness, Model: "provider/model", Effort: "max", Sandbox: "read-only"}
+		got, err = Command(settings, dir, "")
 		if err != nil {
 			t.Fatalf("%s managed Command error = %v", harness, err)
 		}
 		config := opencodeConfigArg(t, got)
 		if got[3] != binary || got[5] != dir {
 			t.Fatalf("%s managed argv = %q", harness, got)
+		}
+		worker, err = WorkerCommand(settings, dir)
+		got[5] = "."
+		if err != nil || !reflect.DeepEqual(worker, got) {
+			t.Fatalf("%s managed worker Command = %q, %v; want %q", harness, worker, err, got)
 		}
 		if config["model"] != "provider/model" || config["default_agent"] != "koryphos-worker" {
 			t.Fatalf("%s config root = %v", harness, config)

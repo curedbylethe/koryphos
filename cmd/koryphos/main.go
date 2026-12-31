@@ -21,9 +21,10 @@ import (
 const exitHelp = `Exit codes
   0    Command completed. For wait, the turn finished.
   1    Command error.
-  3    Worker needs attention (blocked, failed, uncertain, or turn error or ended).
-  124  Deadline passed with a pending brief or a turn still waiting to finish.
-Exit 3 or 124 includes the task on stdout and the reason and next step on stderr.`
+  3    Worker needs attention or command execution failed.
+  124  Deadline passed while waiting for a worker or running a command.
+  130  Command execution interrupted.
+Worker attention and wait deadlines include the task on stdout. Command execution failures with saved evidence include the result on stdout.`
 
 type helpTopic struct {
 	name, positionals, description string
@@ -34,7 +35,7 @@ var helpTopics = []helpTopic{
 	{"help", "", "Print the command summary as JSON.", false},
 	{"version", "", "Print the installed version.", false},
 	{"init", "", "Create a project configuration file.", false},
-	{"doctor", "", "Check the local terminal connection and optionally a worker profile.", true},
+	{"doctor", "", "Check the local terminal connection, a worker profile, or the standard engineering setup.", true},
 	{"profiles", "", "Use profiles list to find worker profiles.", false},
 	{"profiles list", "", "List the available worker profiles.", false},
 	{"skill", "", "Use skill install to copy the companion skill.", false},
@@ -43,6 +44,12 @@ var helpTopics = []helpTopic{
 	{"run create", "RUN", "Create a run in the current Git repository.", true},
 	{"status", "RUN", "Show the saved run and its objectives.", false},
 	{"resume", "RUN", "Check the run against Git and the terminal session.", false},
+	{"analytics", "RUN", "Summarize saved run timing and evidence coverage as JSON.", false},
+	{"command", "", "Run and accept authorized verification commands.", false},
+	{"command run", "RUN TASK", "Run a literal absolute program after --. Pass -authorize for this invocation. The environment contains only PATH=/usr/bin:/bin:/usr/sbin:/sbin, LC_ALL=C, and private HOME and TMPDIR. Stdin is closed to input.", true},
+	{"command accept", "RUN TASK", "Accept a successful command result at its current clean revision.", true},
+	{"command recover", "RUN TASK", "Release an unresolved reservation after confirming the command and its descendants stopped.", true},
+	{"result", "RUN TASK", "Export saved evidence for an attempt as versioned JSON.", true},
 	{"worker", "", "Use a worker subcommand to supervise a task.", false},
 	{"worker start", "RUN TASK", "Start a worker and submit its brief when ready.", true},
 	{"worker send", "RUN TASK", "Send a pending brief or start a new attempt on an idle worker.", true},
@@ -62,6 +69,9 @@ func (topic helpTopic) usageLine() string {
 	}
 	if topic.hasFlags {
 		line += " [flags]"
+	}
+	if topic.name == "command run" {
+		line += " -- /absolute/program [args...]"
 	}
 	return line
 }
@@ -160,6 +170,10 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 				_, err = c.command([]string{"doctor", "-h"})
 			case "run create":
 				_, err = createRun("", helpArgs)
+			case "result":
+				_, err = attemptResult("", "", helpArgs)
+			case "command run", "command accept", "command recover":
+				_, err = nativeCommand(strings.TrimPrefix(topic.name, "command "), "", "", helpArgs)
 			default:
 				_, err = c.worker(strings.TrimPrefix(topic.name, "worker "), "", "", helpArgs)
 			}
@@ -229,8 +243,17 @@ func (c cli) command(args []string) (any, error) {
 	case "doctor":
 		set := flags("doctor")
 		name := set.String("profile", "", "worker profile to check (empty checks the local connection and available tools)")
+		engineering := set.Bool("engineering", false, "report local engineering setup evidence read-only (incompatible with -profile)")
 		if err := parse(set, args[1:]); err != nil {
 			return nil, err
+		}
+		var profileSelected bool
+		set.Visit(func(option *flag.Flag) { profileSelected = profileSelected || option.Name == "profile" })
+		if *engineering {
+			if profileSelected {
+				return nil, errors.New("doctor: -engineering and -profile cannot be combined")
+			}
+			return checkEngineering(), nil
 		}
 		evidence, transportErr := c.terminal.doctor()
 		available := map[string]bool{}
@@ -243,7 +266,7 @@ func (c cli) command(args []string) (any, error) {
 			Available map[string]bool `json:"available"`
 			*profile.CheckResult
 		}{Transport: evidence, Available: available}
-		if set.NFlag() == 0 {
+		if !profileSelected {
 			return result, transportErr
 		}
 		root, err := gitRoot(".")
@@ -310,6 +333,22 @@ func (c cli) command(args []string) (any, error) {
 			}
 			return result, nil
 		}
+	case "analytics":
+		if len(args) == 2 && positional(args[1]) {
+			run, err := runs.Load(args[1])
+			if err != nil {
+				return nil, err
+			}
+			return run.Analytics(), nil
+		}
+	case "result":
+		if len(args) >= 3 && positional(args[1]) && positional(args[2]) {
+			return attemptResult(args[1], args[2], args[3:])
+		}
+	case "command":
+		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {
+			return nativeCommand(args[1], args[2], args[3], args[4:])
+		}
 	case "worker":
 		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {
 			return c.worker(args[1], args[2], args[3], args[4:])
@@ -326,6 +365,23 @@ func flags(name string) *flag.FlagSet {
 	set := flag.NewFlagSet(name, flag.ContinueOnError)
 	set.SetOutput(io.Discard)
 	return set
+}
+
+func afterFlag(set *flag.FlagSet, deps *[]string) {
+	set.Func("after", "comma-separated accepted dependencies in this run", func(value string) error {
+		if *deps != nil {
+			return errors.New("-after may only be specified once")
+		}
+		ids := strings.Split(value, ",")
+		for i, id := range ids {
+			ids[i] = strings.TrimSpace(id)
+			if ids[i] == "" {
+				return errors.New("-after requires nonempty task IDs")
+			}
+		}
+		*deps = ids
+		return nil
+	})
 }
 
 func parse(set *flag.FlagSet, args []string) error {

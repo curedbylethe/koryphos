@@ -217,6 +217,17 @@ func Executable(harness string) (string, error) {
 
 // Command returns a complete argument vector without a prompt.
 func Command(s Settings, dir, report string, receiver ...string) ([]string, error) {
+	return command(s, dir, "", report, receiver)
+}
+
+// WorkerCommand requires the launcher to set the pinned working directory.
+// Harnesses resolve "." from that directory because macOS volume aliases
+// cannot be resolved component by component. Profile state uses the checkout path.
+func WorkerCommand(s Settings, dir string, receiver ...string) ([]string, error) {
+	return command(s, dir, ".", "", receiver)
+}
+
+func command(s Settings, dir, cwd, report string, receiver []string) ([]string, error) {
 	s = s.withHarnessDefaults()
 	if err := s.validate(); err != nil {
 		return nil, err
@@ -224,6 +235,9 @@ func Command(s Settings, dir, report string, receiver ...string) ([]string, erro
 	dir, err := launchPath("working directory", dir)
 	if err != nil {
 		return nil, err
+	}
+	if cwd == "" {
+		cwd = dir
 	}
 	if s.Mode == "exec" {
 		report, err = launchPath("report", report)
@@ -252,7 +266,7 @@ func Command(s Settings, dir, report string, receiver ...string) ([]string, erro
 	}
 	switch s.Harness {
 	case "codex":
-		argv = s.codexArgs(argv, dir, report, receiver)
+		argv = s.codexArgs(argv, cwd, report, receiver)
 	case "claude":
 		argv = appendOption(argv, "--model", s.Model)
 		argv = appendOption(argv, "--effort", s.Effort)
@@ -269,7 +283,7 @@ func Command(s Settings, dir, report string, receiver ...string) ([]string, erro
 			argv = append(argv, "--settings", fmt.Sprintf(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":%s}]}]}}`, command))
 		}
 	case "opencode", "opencode-native":
-		argv, err = s.opencodeArgs(argv, dir)
+		argv, err = s.opencodeArgs(argv, dir, cwd)
 		if err != nil {
 			return nil, err
 		}
@@ -338,10 +352,10 @@ func opencodeSandboxRules(sandbox string) []opencodePermission {
 // server (--standalone): the shared background service ignores
 // OPENCODE_CONFIG_CONTENT, so only a standalone process loads the per-worker
 // agent, its model/variant, and its permission rules.
-func (s Settings) opencodeArgs(argv []string, dir string) ([]string, error) {
+func (s Settings) opencodeArgs(argv []string, dir, cwd string) ([]string, error) {
 	managedSandbox := oneOf(s.Sandbox, "read-only", "workspace-write")
 	if s.Model == "" && s.Effort == "" && !managedSandbox {
-		return append(argv, dir), nil
+		return append(argv, cwd), nil
 	}
 	base, ref, err := s.opencodeModelRef()
 	if err != nil {
@@ -381,7 +395,7 @@ func (s Settings) opencodeArgs(argv []string, dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []string{"/usr/bin/env", "OPENCODE_CONFIG_CONTENT=" + string(data), "XDG_STATE_HOME=" + stateHome, argv[0], "--standalone", dir}, nil
+	return []string{"/usr/bin/env", "OPENCODE_CONFIG_CONTENT=" + string(data), "XDG_STATE_HOME=" + stateHome, argv[0], "--standalone", cwd}, nil
 }
 
 // opencodeStateHome returns a per-worker OpenCode state directory. The TUI

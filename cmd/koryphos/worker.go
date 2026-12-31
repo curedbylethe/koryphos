@@ -183,18 +183,22 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 		}
 		return nil, errors.New("a follow-up requires an idle worker whose previous turn is over")
 	}
+	revision := runs.ProbeTaskRevision(runID, task)
 	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
 		current := run.Tasks[task.ID]
-		if current == nil || !sameSnapshot(current, task) {
+		if current == nil || !sameSnapshot(current, task) || current.Tree != task.Tree || current.Branch != task.Branch {
 			return errors.New("worker changed while verifying follow-up eligibility")
 		}
-		attempt, previousBrief := current.Attempt, current.Brief
+		observeWorkerCompletion(current, currentRecord)
+		history := current.Attempts[current.Attempt]
+		history.Evidence.Outcome, history.Evidence.Blockers = workerOutcome(current, currentRecord)
+		current.SaveAttempt(current.Attempt, history)
 		if err := run.FollowUp(current, brief, overBudget); err != nil {
 			return err
 		}
-		history := current.Attempts[attempt]
-		history.Brief = previousBrief
-		current.SaveAttempt(attempt, history)
+		entry := current.Attempts[current.Attempt]
+		entry.Evidence.ReservedRevision = revision
+		current.SaveAttempt(current.Attempt, entry)
 		currentRecord.Dispatch, currentRecord.Turn = pending, notStarted
 		currentRecord.BaselineState, currentRecord.BaselineSequence = "", ""
 		applyObservation(current, &currentRecord, nil)
@@ -247,7 +251,9 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 		if task == nil || !sameSnapshot(task, previous) {
 			return errors.New("worker changed while verifying report eligibility")
 		}
+		claimSource := "report_file"
 		if report == "" {
+			claimSource = "stored_response"
 			response := task.Attempts[task.Attempt].Response
 			if response == nil {
 				return missingResponse(task, task.Attempt)
@@ -261,9 +267,16 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool) (*runs.Ta
 			}
 			report = text
 		}
+		observeWorkerCompletion(task, record)
 		if err := storeTerminal(task, record); err != nil {
 			return err
 		}
+		entry := task.Attempts[task.Attempt]
+		if entry.Evidence.Timing.ReportedAt.IsZero() && task.Report == "" {
+			entry.Evidence.Timing.ReportedAt = time.Now().UTC()
+		}
+		entry.Evidence.ReportSource = claimSource
+		task.SaveAttempt(task.Attempt, entry)
 		if confirmStopped && task.State == "stale" {
 			applyObservation(task, &record, nil)
 			task.Report = report
@@ -325,8 +338,10 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	set := flags("worker start")
 	file := set.String("brief", "", "worker brief file")
 	tree := set.String("tree", "", "worker Git worktree")
-	name := set.String("profile", "default", "profile name")
-	after := set.String("after", "", "comma-separated dependencies")
+	name := set.String("profile", "default", "profile name (overrides the category mapping)")
+	category := set.String("category", "", "task category (exploration, mechanical, implementation, review, research, documentation)")
+	var deps []string
+	afterFlag(set, &deps)
 	replaces := set.String("replaces", "", "predecessor task ID or RUN/TASK")
 	reviews := set.String("reviews", "", "task ID in this run to review")
 	overBudget := set.String("over-budget", "", "reason for an extra review round")
@@ -338,22 +353,25 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if err := parse(set, args); err != nil {
 		return nil, err
 	}
+	var explicitProfile *string
+	var categoryProvided bool
+	set.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "profile":
+			explicitProfile = name
+		case "category":
+			categoryProvided = true
+		}
+	})
+	if categoryProvided && *category == "" {
+		return nil, errors.New("-category requires a task category")
+	}
 	if *reviews == "" && *overBudget != "" {
 		return nil, errors.New("-over-budget requires -reviews")
 	}
 	brief, err := readInput("brief", *file)
 	if err != nil {
 		return nil, err
-	}
-	var deps []string
-	if *after != "" {
-		deps = strings.Split(*after, ",")
-		for i, dep := range deps {
-			deps[i] = strings.TrimSpace(dep)
-			if deps[i] == "" {
-				return nil, errors.New("-after requires nonempty task IDs")
-			}
-		}
 	}
 	run, err := runs.Load(runID)
 	if err != nil {
@@ -379,7 +397,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 			project = manager
 		}
 	}
-	settings, err := profile.Resolve(project, *name, invocation, worker)
+	settings, err := profile.ResolveWorker(project, explicitProfile, *category, invocation, worker)
 	if err != nil {
 		return nil, err
 	}
@@ -393,23 +411,31 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 			return nil, err
 		}
 	}
-	argv, err := profile.Command(settings, worktree, "", receiver...)
-	if err != nil {
-		return nil, err
-	}
 	if *dryRun {
+		if _, err := profile.Command(settings, worktree, "", receiver...); err != nil {
+			return nil, err
+		}
 		return struct {
 			DryRun bool `json:"dry_run"`
 			profile.Settings
 			Inherited []string `json:"inherited"`
 		}{true, settings, settings.Inherited()}, nil
 	}
+	dir, cwd, err := runs.PinWorkerDirectory(worktree)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	argv, err := profile.WorkerCommand(settings, worktree, receiver...)
+	if err != nil {
+		return nil, err
+	}
 	targetPane, err := resolvePane(*pane)
 	if err != nil {
 		return nil, err
 	}
 	if settings.Harness == "antigravity" {
-		check := profile.CheckAntigravityModel(context.Background(), worktree, argv[0], settings.Model)
+		check := profile.CheckAntigravityModel(context.Background(), cwd, argv[0], settings.Model)
 		if check.Status != "ok" {
 			return nil, errors.New(check.Detail)
 		}
@@ -424,13 +450,23 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 			return nil, err
 		}
 	}
-	if _, err := runs.Reserve(runID, runs.Reservation{
+	selectedProfile := *name
+	if settings.Profile != "" {
+		selectedProfile = settings.Profile
+	}
+	reserved, err := runs.Reserve(runID, runs.Reservation{
 		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Config: config, Limit: settings.Concurrency,
 		Replaces: *replaces, Reviews: *reviews, OverBudget: *overBudget,
-	}); err != nil {
+		Producer: runs.AttemptProducer{Kind: "worker", Profile: selectedProfile, Harness: settings.Harness},
+	})
+	if err != nil {
 		return nil, err
 	}
-	terminal, launchErr := c.terminal.start(workerName(runID, taskID), targetPane, settings.Placement, worktree, settings.Harness, argv)
+	var terminal transport.Terminal
+	launchErr := reserved.Tasks[taskID].VerifyWorkerDirectory(dir)
+	if launchErr == nil {
+		terminal, launchErr = c.terminal.start(workerName(runID, taskID), targetPane, settings.Placement, cwd, settings.Harness, argv)
+	}
 	task, err := c.recordLaunch(runID, taskID, terminal, launchErr)
 	if err != nil {
 		return nil, err
@@ -496,6 +532,9 @@ func loadTask(runID, taskID string) (*runs.Task, error) {
 	task := run.Tasks[taskID]
 	if task == nil {
 		return nil, fmt.Errorf("unknown task %q in run %q", taskID, runID)
+	}
+	if task.Command != nil {
+		return nil, fmt.Errorf("task %q is a command; see result or command help", taskID)
 	}
 	return task, nil
 }

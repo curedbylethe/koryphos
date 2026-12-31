@@ -39,6 +39,58 @@ the response, run `koryphos worker report demo reader` to save it as the report
 and free the slot and worktree reservation. Close the idle worker tab when you
 are done with it.
 
+## Run a local verification command
+
+Use a build that lists `command` and `analytics` in `koryphos -h`. From the
+root of a trusted Git checkout, choose a commit with a parent whose patch
+you want to check. This example uses `HEAD` and compares it with its first
+parent. It creates a clean, attached worktree and a new run. Keep the
+[state directory](operations.md#keep-the-run-ledger-private) outside the
+execution worktree.
+
+```sh
+revision=$(/usr/bin/git rev-parse --verify HEAD) &&
+  parent=$(/usr/bin/git rev-parse --verify HEAD^1) &&
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/koryphos-check.XXXXXXXX") &&
+  scratch=$(cd "$scratch" && pwd -P) &&
+  run=${scratch##*/} &&
+  tree="$scratch/worktree" &&
+  /usr/bin/git worktree add -b "$run" "$tree" "$revision" &&
+  koryphos run create "$run" -limit 1
+```
+
+If setup fails, stop. After setup succeeds, review the program, arguments
+and newly created worktree before passing `-authorize`.
+This authorizes one execution of the specified argument vector. The
+program runs with your local permissions. See
+[command requirements](operations.md#prepare-a-local-command) for the trust
+boundary and checkout restrictions.
+
+```sh
+koryphos command run "$run" whitespace -tree "$tree" -revision "$revision" \
+  -timeout 10s -authorize -- /usr/bin/git diff --check "$parent" "$revision"
+```
+
+On exit 0, `outcome.state` is `completed`. Check the result and follow the
+available `stdout` and `stderr` artifact references. An empty file can have
+no stream summary. A missing reference means the file evidence is unavailable.
+On any failure, use [command recovery](operations.md#recover-a-command)
+before continuing.
+When you have verified the successful check and the worktree remains at
+the same clean revision, accept it.
+
+```sh
+koryphos result "$run" whitespace
+koryphos command accept "$run" whitespace -revision "$revision"
+koryphos analytics "$run"
+```
+
+Acceptance sets `outcome.state` to `reviewed` and records `revision.accepted`.
+Keep the checkout and branch in place while another task relies on the
+accepted result. When the run no longer needs current acceptance, verify the
+worktree is clean before removing it with Git. Keep the saved run as evidence.
+See [analytics interpretation](operations.md#interpret-run-analytics).
+
 ## Supervise a change and review it
 
 This example gives a Codex worker a separate worktree for a documentation change,
@@ -49,18 +101,24 @@ unused run, branch and worktree names.
 ### Give the writer a worktree
 
 ```sh
-git worktree add -b docs/setup-notes ../setup-notes HEAD
-brief=$(mktemp)
-cat > "$brief" <<'BRIEF'
+revision=$(git rev-parse --verify HEAD) &&
+  git worktree add -b docs/setup-notes ../setup-notes "$revision" &&
+  brief=$(mktemp) &&
+  cat > "$brief" <<'BRIEF' &&
 Add a short local setup troubleshooting section to README.md. Check the
 documented commands against the project. Limit edits to README.md and make
 a local commit. Report the commit SHA, checks you ran, and any limits.
 BRIEF
-koryphos run create setup-notes -limit 1
-koryphos worker start setup-notes writer -tree ../setup-notes -brief "$brief" -dry-run
+  koryphos run create setup-notes -limit 1 &&
+  koryphos worker start setup-notes writer -tree ../setup-notes -brief "$brief" -dry-run &&
+  git -C ../setup-notes rev-parse --show-toplevel HEAD &&
+  git -C ../setup-notes branch --show-current
 ```
 
-Check that the preview resolves to Codex with `workspace-write`. Then launch.
+If any command fails, stop and resolve the failure before launching. Check
+that the preview resolves to Codex with `workspace-write` and confirm that
+Git shows the new `../setup-notes` worktree, branch `docs/setup-notes` and
+commit `$revision`. Only then run the launch block.
 
 ```sh
 koryphos worker start setup-notes writer -tree ../setup-notes -brief "$brief"

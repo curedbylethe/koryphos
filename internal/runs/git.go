@@ -17,10 +17,15 @@ type checkout struct {
 	common string
 	branch string
 	head   string
+	status string
 }
 
 func commonDir(dir string) (string, error) {
-	common, err := git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	return commonDirWithGit(dir, git)
+}
+
+func commonDirWithGit(dir string, probe func(string, ...string) (string, error)) (string, error) {
+	common, err := probe(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return "", err
 	}
@@ -28,6 +33,10 @@ func commonDir(dir string) (string, error) {
 }
 
 func readCheckout(dir string) (checkout, error) {
+	return readCheckoutWithGit(dir, git)
+}
+
+func readCheckoutWithGit(dir string, probe func(string, ...string) (string, error)) (checkout, error) {
 	info, err := os.Stat(dir)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return checkout{}, fmt.Errorf("%w: %w", errInvalidCheckout, err)
@@ -38,7 +47,7 @@ func readCheckout(dir string) (checkout, error) {
 	if !info.IsDir() {
 		return checkout{}, fmt.Errorf("%w: %q is not a directory", errInvalidCheckout, dir)
 	}
-	top, err := git(dir, "rev-parse", "--show-toplevel")
+	top, err := probe(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == 128 {
@@ -56,12 +65,12 @@ func readCheckout(dir string) (checkout, error) {
 	}
 	// Retain confirmed facts even if a later probe is inconclusive.
 	actual := checkout{root: root}
-	common, err := commonDir(root)
+	common, err := commonDirWithGit(root, probe)
 	if err != nil {
 		return actual, err
 	}
 	actual.common = common
-	ref, err := git(root, "symbolic-ref", "--quiet", "HEAD")
+	ref, err := probe(root, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == 1 {
@@ -76,8 +85,8 @@ func readCheckout(dir string) (checkout, error) {
 	// Read the exact branch ref so a checkout switch cannot substitute the
 	// other branch's revision between the two probes. Confirm the branch even
 	// if it has no revision yet.
-	head, headErr := git(root, "show-ref", "--verify", "--hash", ref)
-	currentRef, err := git(root, "symbolic-ref", "--quiet", "HEAD")
+	head, headErr := probe(root, "show-ref", "--verify", "--hash", ref)
+	currentRef, err := probe(root, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil {
 		return actual, err
 	}
@@ -85,7 +94,7 @@ func readCheckout(dir string) (checkout, error) {
 		return actual, fmt.Errorf("HEAD changed in %q from %q to %q during Git probe", root, ref, currentRef)
 	}
 	if headErr != nil {
-		_, probe := git(root, "show-ref", "--exists", ref)
+		_, probe := probe(root, "show-ref", "--exists", ref)
 		var exit *exec.ExitError
 		if errors.As(probe, &exit) && exit.ExitCode() == 2 {
 			headErr = fmt.Errorf("%w: missing branch ref %s", errInvalidCheckout, ref)

@@ -6,13 +6,22 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 )
 
 type AttemptRecord struct {
-	Brief    string    `json:"brief,omitempty"`
-	Response *Response `json:"response,omitempty"`
+	Brief      string          `json:"brief,omitempty"`
+	Response   *Response       `json:"response,omitempty"`
+	PriorTurns []ResponseTurn  `json:"prior_turns,omitempty"`
+	Evidence   AttemptEvidence `json:"evidence,omitzero"`
+}
+
+type ResponseTurn struct {
+	Terminal string `json:"terminal"`
+	Session  string `json:"session"`
+	Turn     string `json:"turn"`
 }
 
 type Response struct {
@@ -23,6 +32,15 @@ type Response struct {
 	File       string    `json:"file"`
 	Bytes      int       `json:"bytes"`
 	ReceivedAt time.Time `json:"received_at"`
+}
+
+func (response Response) identity() ResponseTurn {
+	return ResponseTurn{Terminal: response.Terminal, Session: response.Session, Turn: response.Turn}
+}
+
+func (record AttemptRecord) HasTurn(turn ResponseTurn) bool {
+	return turn.Turn != "" && ((record.Response != nil && record.Response.identity() == turn) ||
+		slices.Contains(record.PriorTurns, turn))
 }
 
 // UpdateResponse waits for the run lock without a limit, because a lost response
@@ -45,6 +63,16 @@ func (r *Run) StoreResponse(task *Task, response Response, text string) error {
 	response.Bytes = len(text)
 	response.ReceivedAt = time.Now().UTC()
 	record := task.Attempts[response.Attempt]
+	// A legacy response proves receipt but may already have replaced the first one.
+	if record.Response == nil && record.Evidence.Timing.ResponseAt.IsZero() {
+		record.Evidence.Timing.ResponseAt = response.ReceivedAt
+	}
+	if previous := record.Response; previous != nil {
+		turn := previous.identity()
+		if turn.Turn != "" && turn != response.identity() && !slices.Contains(record.PriorTurns, turn) {
+			record.PriorTurns = append(slices.Clone(record.PriorTurns), turn)
+		}
+	}
 	record.Response = &response
 	task.SaveAttempt(response.Attempt, record)
 	return nil

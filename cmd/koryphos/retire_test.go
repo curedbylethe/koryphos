@@ -51,12 +51,14 @@ func TestRetireEvidence(t *testing.T) {
 		observed                                   sample
 		process, gone, psFailed, confirm, usedFlag bool
 		wantInspect, wantProcess                   bool
+		legacy, wantCompletion                     bool
 	}{
 		{name: "ledger exit takes precedence", dispatch: sending, stored: "exited", process: true, confirm: true},
 		{name: "cmux exit takes precedence", dispatch: sending, observed: sample{status: "exited"}, process: true, wantInspect: true},
 		{name: "gone process after closing", dispatch: submitted, observed: missing, process: true, gone: true, wantInspect: true, wantProcess: true},
 		{name: "gone process with unclear submission", dispatch: sending, observed: prompt, process: true, gone: true, wantInspect: true, wantProcess: true},
-		{name: "prompt with a live process after completion", dispatch: submitted, observed: sample{state: "done", seq: "11"}, process: true, confirm: true, wantInspect: true, wantProcess: true},
+		{name: "prompt with a live process after completion", dispatch: submitted, observed: sample{state: "done", seq: "11"}, process: true, confirm: true, wantInspect: true, wantProcess: true, wantCompletion: true},
+		{name: "legacy prompt after ambiguous completion", dispatch: submitted, observed: sample{state: "done", seq: "11"}, wantInspect: true, legacy: true},
 		{name: "unchanged submitted baseline", dispatch: submitted, observed: sample{state: "done", seq: "10"}, refusal: mayStart, wantInspect: true},
 		{name: "typing acknowledgement after submission", dispatch: submitted, observed: prompt, process: true, confirm: true, refusal: mayStart, wantInspect: true, wantProcess: true},
 		{name: "prompt with pending brief", dispatch: pending, observed: prompt, wantInspect: true},
@@ -86,6 +88,9 @@ func TestRetireEvidence(t *testing.T) {
 					record := terminalRecord{
 						Terminal: transport.Terminal{ID: "term_test", Status: tc.stored},
 						Dispatch: tc.dispatch, Turn: notStarted, BaselineState: "done", BaselineSequence: "10",
+					}
+					if tc.legacy {
+						record.BaselineSequence = ""
 					}
 					if tc.process {
 						record.ProcessIdentity = testProcess
@@ -124,6 +129,14 @@ func TestRetireEvidence(t *testing.T) {
 				}
 				if got.State != "retired" || got.Blocker != want || !sameJSON(got.Terminal, before.Terminal) || got.Brief != before.Brief {
 					t.Fatalf("retired task = %+v", got)
+				}
+				completion := exportResult(t).Timing.Completion
+				if tc.wantCompletion {
+					if completion.At.IsZero() || completion.Turn != finished || completion.Source != "terminal" {
+						t.Fatalf("retirement lost completion: %+v", completion)
+					}
+				} else if completion != (runs.TurnObservation{}) {
+					t.Fatalf("retirement added ambiguous completion: %+v", completion)
 				}
 			} else {
 				requireCLIError(t, f.terminal, tc.refusal, args...)

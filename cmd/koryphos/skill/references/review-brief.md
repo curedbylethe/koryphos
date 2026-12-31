@@ -7,10 +7,14 @@
 - Acceptance criteria and behavior that must hold
 - Threat model and named sources of input in scope, such as a caller, file or service
 - Earlier findings, the manager's decisions and their reasons
-- Gate results from the manager for this commit and permitted checks
+- Gate results from the manager for this commit, evidence gaps and permitted checks
 - Whether to return a final message or write a report file
 
-A read-only reviewer gets the manager's gate results and returns the report as its final message. Reads through external tools may require network or cache permissions.
+A read-only reviewer gets the manager's gate results and returns the report
+as its final message. For a local command gate, include the exact revision,
+outcome, relevant artifact evidence and any capture limits. The manager
+checks freshness and accepts the command separately from the review verdict.
+Reads through external tools may require network or cache permissions.
 
 ## Full review
 

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -87,13 +86,10 @@ func expectsResponse(task *runs.Task, record terminalRecord) bool {
 }
 
 func responseHarness(task *runs.Task, record terminalRecord) string {
-	if record.Harness == "" {
-		var config struct{ Harness string }
-		if json.Unmarshal(task.Config, &config) == nil {
-			return config.Harness
-		}
+	if record.Harness != "" {
+		return record.Harness
 	}
-	return record.Harness
+	return task.ConfiguredHarness()
 }
 
 func missingResponse(task *runs.Task, attempt int) error {
@@ -110,4 +106,167 @@ func missingResponse(task *runs.Task, attempt int) error {
 		message += ". The turn is finished, so the response can still arrive. Try again in a moment"
 	}
 	return errors.New(message)
+}
+
+type resultEvidence struct {
+	SchemaVersion  int                      `json:"schema_version"`
+	Run            string                   `json:"run"`
+	Task           string                   `json:"task"`
+	Attempt        int                      `json:"attempt"`
+	Producer       runs.AttemptProducer     `json:"producer"`
+	Command        *runs.CommandExecution   `json:"command,omitempty"`
+	Outcome        runs.AttemptOutcome      `json:"outcome"`
+	Timing         resultTiming             `json:"timing"`
+	Revision       resultRevision           `json:"revision"`
+	Blockers       runs.AttemptBlockers     `json:"blockers"`
+	Artifacts      []runs.ArtifactReference `json:"artifacts"`
+	Response       *resultResponse          `json:"response,omitempty"`
+	ReportedClaims *resultClaims            `json:"reported_claims,omitempty"`
+	Usage          resultUsage              `json:"usage"`
+}
+
+type resultTiming struct {
+	runs.AttemptTiming
+	Clock     string           `json:"clock"`
+	ElapsedMS map[string]int64 `json:"elapsed_ms"`
+}
+
+type resultRevision struct {
+	Reserved string `json:"reserved,omitempty"`
+	Accepted string `json:"accepted,omitempty"`
+}
+
+type resultResponse struct {
+	Session    string    `json:"session,omitempty"`
+	Turn       string    `json:"turn,omitempty"`
+	Terminal   string    `json:"terminal,omitempty"`
+	Bytes      int       `json:"bytes"`
+	ReceivedAt time.Time `json:"received_at,omitzero"`
+}
+
+type resultClaims struct {
+	Text   string `json:"text"`
+	Source string `json:"source"`
+}
+
+type resultUsage struct {
+	Tokens       string `json:"tokens"`
+	CachedTokens string `json:"cached_tokens"`
+	Cost         string `json:"cost"`
+}
+
+func attemptResult(runID, taskID string, args []string) (resultEvidence, error) {
+	set := flags("result")
+	attempt := set.Int("attempt", 0, "positive attempt number (defaults to the current attempt)")
+	if err := parse(set, args); err != nil {
+		return resultEvidence{}, err
+	}
+	if set.NFlag() != 0 && *attempt <= 0 {
+		return resultEvidence{}, errors.New("-attempt must be positive")
+	}
+	run, err := runs.Load(runID)
+	if err != nil {
+		return resultEvidence{}, err
+	}
+	task := run.Tasks[taskID]
+	if task == nil {
+		return resultEvidence{}, fmt.Errorf("unknown task %q in run %q", taskID, runID)
+	}
+	current := task.Attempt
+	if *attempt == 0 {
+		*attempt = current
+	}
+	if *attempt > current {
+		return resultEvidence{}, fmt.Errorf("unknown attempt %d for task %q in run %q", *attempt, taskID, runID)
+	}
+	entry := task.Attempts[*attempt]
+	evidence := entry.Evidence
+	reserved := evidence.ReservedRevision
+	if *attempt == 1 && reserved == "" {
+		reserved = task.Start
+	}
+	result := resultEvidence{
+		SchemaVersion: 1, Run: run.ID, Task: taskID, Attempt: *attempt,
+		Producer: evidence.Producer, Outcome: evidence.Outcome, Blockers: evidence.Blockers,
+		Timing: observedTiming(evidence.Timing), Revision: resultRevision{Reserved: reserved},
+		Artifacts: []runs.ArtifactReference{},
+		Usage:     resultUsage{Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable"},
+	}
+	brief := entry.Brief
+	var terminal terminalRecord
+	if *attempt == current {
+		result.Revision.Accepted = task.Reviewed
+		if task.Report != "" {
+			source := evidence.ReportSource
+			if source == "" {
+				source = "worker_report"
+			}
+			result.ReportedClaims = &resultClaims{Text: task.Report, Source: source}
+		}
+		if task.Command != nil {
+			result.Producer.Kind = "command"
+			result.Command = &task.Command.Execution
+			result.Outcome.State, result.Outcome.StaleFrom = task.State, task.StaleFrom
+			result.Blockers = runs.AttemptBlockers{Message: task.Blocker, StaleReason: task.StaleReason}
+		} else if result.Producer.Kind == "" || result.Producer.Kind == "worker" {
+			if saved, err := recordedTerminal(task); err == nil {
+				terminal = saved
+			}
+			result.Outcome, result.Blockers = workerOutcome(task, terminal)
+			brief = task.Brief
+		}
+	}
+	if result.Producer.Kind == "" {
+		result.Producer.Kind = "worker"
+	}
+	if result.Producer.Kind == "worker" && result.Producer.Harness == "" {
+		result.Producer.Harness = responseHarness(task, terminal)
+	}
+	addArtifact := func(artifact runs.ArtifactReference) {
+		if run.ArtifactAvailable(artifact.Path) {
+			result.Artifacts = append(result.Artifacts, artifact)
+		}
+	}
+	if brief != "" {
+		addArtifact(runs.ArtifactReference{Kind: "brief", Path: brief})
+	}
+	if response := entry.Response; response != nil {
+		result.Response = &resultResponse{
+			Session: response.Session, Turn: response.Turn, Terminal: response.Terminal,
+			Bytes: response.Bytes, ReceivedAt: response.ReceivedAt,
+		}
+		addArtifact(runs.ArtifactReference{Kind: "response", Path: response.File})
+	}
+	for _, artifact := range evidence.Artifacts {
+		addArtifact(artifact)
+	}
+	return result, nil
+}
+
+func workerOutcome(task *runs.Task, terminal terminalRecord) (runs.AttemptOutcome, runs.AttemptBlockers) {
+	return runs.AttemptOutcome{
+		State: task.State, StaleFrom: task.StaleFrom,
+		Dispatch: terminal.Dispatch, Turn: terminal.Turn, Terminal: terminal.ID, TerminalStatus: terminal.Status,
+	}, runs.AttemptBlockers{Message: task.Blocker, StaleReason: task.StaleReason}
+}
+
+func observedTiming(timing runs.AttemptTiming) resultTiming {
+	result := resultTiming{
+		AttemptTiming: timing, Clock: "utc_wall", ElapsedMS: make(map[string]int64),
+	}
+	for _, span := range []struct {
+		name     string
+		from, to time.Time
+	}{
+		{"reservation_to_dispatch", timing.ReservedAt, timing.DispatchAt},
+		{"dispatch_to_delivery", timing.DispatchAt, timing.Delivered.At},
+		{"delivery_to_completion", timing.Delivered.At, timing.Completion.At},
+		{"delivery_to_response", timing.Delivered.At, timing.ResponseAt},
+		{"report_to_acceptance", timing.ReportedAt, timing.AcceptedAt},
+	} {
+		if !span.from.IsZero() && !span.to.IsZero() && !span.to.Before(span.from) {
+			result.ElapsedMS[span.name] = span.to.Sub(span.from).Milliseconds()
+		}
+	}
+	return result
 }

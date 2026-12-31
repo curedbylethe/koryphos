@@ -535,8 +535,10 @@ func (c cli) checkRoutedExits(runID string) cli {
 		}
 		return observed, nil
 	}
-	c.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
-		return verify(adapter.inspect(terminal, pending))
+	if adapter.inspect != nil {
+		c.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+			return verify(adapter.inspect(terminal, pending))
+		}
 	}
 	return c
 }

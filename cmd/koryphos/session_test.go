@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curedbylethe/koryphos/internal/profile"
 	"github.com/curedbylethe/koryphos/internal/runs"
 	"github.com/curedbylethe/koryphos/internal/transport"
 )
@@ -127,21 +128,25 @@ func TestSessionResumeNewReceiverAndRedaction(t *testing.T) {
 
 func TestSessionResumeHolderProbes(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		legacy    bool
-		status    string
-		probeErr  error
-		nilProbe  bool
-		malformed bool
-		blocker   string
+		name         string
+		legacy       bool
+		status       string
+		probeErr     error
+		nilProbe     bool
+		malformed    bool
+		omitted      bool
+		nullTerminal bool
+		blocker      string
 	}{
 		{name: "live process", blocker: codexSessionRunningBlocker},
 		{name: "process probe error", probeErr: errors.New("probe failed"), blocker: codexSessionUnverifiableBlocker},
 		{name: "no process probe", nilProbe: true, blocker: codexSessionUnverifiableBlocker},
 		{name: "malformed terminal", malformed: true, blocker: codexSessionUnverifiableBlocker},
+		{name: "omitted terminal", omitted: true, blocker: codexSessionUnverifiableBlocker},
+		{name: "null terminal", nullTerminal: true, blocker: codexSessionUnverifiableBlocker},
 		{name: "live legacy tab", legacy: true, status: "idle", blocker: codexSessionRunningBlocker},
 		{name: "missing legacy tab", legacy: true, probeErr: transport.ErrTerminalMissing},
-		{name: "exited legacy tab", legacy: true, status: "exited"},
+		{name: "exited legacy tab", legacy: true, status: "exited", blocker: codexSessionUnverifiableBlocker},
 		{name: "no legacy tab probe", legacy: true, nilProbe: true, blocker: codexSessionUnverifiableBlocker},
 		{name: "legacy tab probe error", legacy: true, probeErr: errors.New("inspect failed"), blocker: codexSessionUnverifiableBlocker},
 	} {
@@ -173,16 +178,24 @@ func TestSessionResumeHolderProbes(t *testing.T) {
 					return inspect(terminal, read)
 				}
 				if test.nilProbe {
-					// The CLI wraps inspect for routed exits. Exercise the missing adapter directly.
 					f.terminal.inspect = nil
-					_, err := (cli{terminal: f.terminal}).start("run", "new", []string{"-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task"})
-					if err == nil || err.Error() != test.blocker {
-						t.Fatalf("missing inspect blocker = %v", err)
-					}
-					return
 				}
 			} else if test.nilProbe {
 				f.terminal.processGone = nil
+			} else if test.omitted {
+				if _, err := updateTask("run", "task", func(task *runs.Task) error {
+					task.Terminal = nil
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else if test.nullTerminal {
+				if _, err := updateTask("run", "task", func(task *runs.Task) error {
+					task.Terminal = json.RawMessage("null")
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
 			} else if test.malformed {
 				if _, err := updateTask("run", "task", func(task *runs.Task) error {
 					task.Terminal = json.RawMessage(`{"pid":"invalid"}`)
@@ -211,6 +224,132 @@ func TestSessionResumeHolderProbes(t *testing.T) {
 				t.Fatalf("launches = %d, want 1", launches)
 			}
 		})
+	}
+}
+
+func TestSessionResumeUnlaunchedHolderDoesNotBlock(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return true, nil }
+	if _, err := runs.UpdateWithStateLock("run", func(run *runs.Run) error {
+		run.Tasks["unlaunched"] = &runs.Task{
+			ID: "unlaunched", State: "failed", Tree: f.repo, Attempt: 1,
+			Config: json.RawMessage(`{"harness":"codex"}`),
+			Attempts: map[int]runs.AttemptRecord{
+				1: {Evidence: runs.AttemptEvidence{Producer: runs.AttemptProducer{Harness: "codex"}}},
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if holderRecordedLaunch(&runs.Task{Attempts: map[int]runs.AttemptRecord{1: {}}}) {
+		t.Fatal("empty attempt reported recorded launch")
+	}
+	if !holderRecordedLaunch(&runs.Task{Attempts: map[int]runs.AttemptRecord{1: {Response: &runs.Response{Session: privateSession}}}}) {
+		t.Fatal("attempt with response missed recorded launch")
+	}
+	launches := 0
+	f.terminal.start = func(name, pane, placement, cwd, harness string, argv []string) (transport.Terminal, error) {
+		launches++
+		return isolatedTestWorker(name, pane, placement, cwd, harness, argv)
+	}
+	run, err := runs.Load("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state, _, _ := (cli{terminal: f.terminal}).codexSessionLock(run, "new", privateSession); state != "" {
+		t.Fatalf("state = %q, want empty", state)
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task")
+	if launches != 1 {
+		t.Fatalf("launches = %d, want 1", launches)
+	}
+}
+
+func TestSessionResumeLegacyRoutedExitUniform(t *testing.T) {
+	for _, sameRun := range []bool{true, false} {
+		for _, probeErr := range []error{nil, transport.ErrTerminalMissing} {
+			name := fmt.Sprintf("same=%t-missing=%t", sameRun, probeErr != nil)
+			t.Run(name, func(t *testing.T) {
+				f := fixture(t, 3)
+				writeRouteFixture(t, "on_startup_failure = 'stop'", "")
+				f.terminal.start = isolatedTestWorker
+				f.terminal.inspect = sample{state: "done", seq: "10"}.observe
+				f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+					return terminal, nil
+				}
+				holderRun := "run"
+				if !sameRun {
+					holderRun = "other"
+					mustInvoke(t, f.terminal, "run", "create", holderRun)
+				}
+				mustInvoke(t, f.terminal, "worker", "start", holderRun, "task", "-brief", f.brief, "-category", "implementation")
+				var holderID string
+				if _, err := runs.UpdateWithStateLock(holderRun, func(run *runs.Run) error {
+					task := run.Tasks["task"]
+					a := task.Attempts[task.Attempt]
+					a.Response = &runs.Response{Session: privateSession, Turn: "first"}
+					task.Attempts[task.Attempt] = a
+					task.State = "reported"
+					record, err := recordedTerminal(task)
+					if err != nil {
+						return err
+					}
+					holderID = record.ID
+					record.ProcessIdentity = transport.ProcessIdentity{}
+					record.Status = "exited"
+					return storeTerminal(task, record)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(f.brief, []byte("distinct follow-up instruction\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				inspect := f.terminal.inspect
+				f.terminal.inspect = func(terminal transport.Terminal, read bool) (transport.Terminal, error) {
+					if terminal.ID == holderID {
+						terminal.Status = "exited"
+						return terminal, probeErr
+					}
+					return inspect(terminal, read)
+				}
+				launches := 0
+				f.terminal.start = func(name, pane, placement, cwd, harness string, argv []string) (transport.Terminal, error) {
+					launches++
+					return isolatedTestWorker(name, pane, placement, cwd, harness, argv)
+				}
+				code, out, stderr := invoke(f.terminal, "worker", "start", "run", "new", "-brief", f.brief, "-category", "implementation", "-resume-from", holderRun+"/task")
+				if probeErr == nil {
+					if code != 1 || strings.TrimSpace(stderr) != codexSessionUnverifiableBlocker || launches != 0 {
+						t.Fatalf("legacy exited holder = (%d, %q, %q), launches %d", code, out, stderr, launches)
+					}
+				} else if code != 0 || stderr != "" || launches != 1 {
+					t.Fatalf("missing legacy holder = (%d, %q, %q), launches %d", code, out, stderr, launches)
+				}
+			})
+		}
+	}
+}
+
+func TestResolveSessionLockPropagatesPreviewError(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	run, err := runs.Load("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := runs.Reservation{
+		ID: "new", Tree: f.repo, Brief: "distinct",
+		Session: &runs.SessionAdmission{Predecessor: "run/task", InstructionDigest: runs.InstructionDigest("distinct")},
+	}
+	sel := routeSelection{Plan: profile.RoutePlan{Candidates: []profile.Candidate{{}}}}
+	// Invalid harness settings force previewSessionPlan error (or incompatible binding).
+	// Force JSON unmarshal/session error by supplying a non-existent predecessor run ref via Session.Predecessor.
+	req.Session.Predecessor = "run/task"
+	req.Session.FallbackFresh = false
+	run.Repo = ""
+	err = (cli{terminal: f.terminal}).resolveSessionLock(run, &req, sel)
+	if err == nil {
+		t.Fatal("expected preview error to propagate from resolveSessionLock")
 	}
 }
 

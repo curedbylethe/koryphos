@@ -53,6 +53,15 @@ const (
 	codexSessionUnverifiableBlocker = "session_missing: could not verify whether another Codex process holds this session; close prior sessions or use -fallback-fresh"
 )
 
+func holderRecordedLaunch(task *runs.Task) bool {
+	for _, entry := range task.Attempts {
+		if entry.Response != nil || len(entry.PriorTurns) > 0 || !entry.Evidence.Timing.DispatchAt.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
 func (c cli) codexSessionLock(run *runs.Run, excludeTaskID, sessionID string) (state, reason, blocker string) {
 	if sessionID == "" {
 		return "", "", ""
@@ -64,6 +73,9 @@ func (c cli) codexSessionLock(run *runs.Run, excludeTaskID, sessionID string) (s
 	unverifiable := false
 	for _, holder := range holders {
 		if len(holder.Terminal) == 0 || string(holder.Terminal) == "null" {
+			if holderRecordedLaunch(holder) {
+				unverifiable = true
+			}
 			continue
 		}
 		record, err := recordedTerminal(holder)
@@ -85,18 +97,15 @@ func (c cli) codexSessionLock(run *runs.Run, excludeTaskID, sessionID string) (s
 				continue
 			}
 		} else {
-			if record.Status == "exited" {
-				continue
-			}
 			if c.terminal.inspect == nil {
 				unverifiable = true
 				continue
 			}
 			observed, err := c.terminal.inspect(record.Terminal, false)
-			if errors.Is(err, transport.ErrTerminalMissing) || (err == nil && observed.Status == "exited") {
+			if errors.Is(err, transport.ErrTerminalMissing) {
 				continue
 			}
-			if err != nil {
+			if err != nil || observed.Status == "exited" {
 				unverifiable = true
 				continue
 			}
@@ -114,7 +123,10 @@ func (c cli) resolveSessionLock(run *runs.Run, request *runs.Reservation, select
 		return nil
 	}
 	plan, err := previewSessionPlan(run, *request, selection)
-	if err != nil || plan.Mode != runs.SessionResumed || plan.Binding.Harness != "codex" {
+	if err != nil {
+		return err
+	}
+	if plan.Mode != runs.SessionResumed || plan.Binding.Harness != "codex" {
 		return nil
 	}
 	state, reason, blocker := c.codexSessionLock(run, request.ID, plan.SessionID)

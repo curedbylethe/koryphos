@@ -115,7 +115,7 @@ func reviewDisposition(runID, taskID string, args []string) (*runs.Task, error) 
 }
 
 func preDeliveryStartupFailure(record terminalRecord, entry runs.AttemptRecord) bool {
-	return record.Status == "exited" && (record.Dispatch == stopped || record.Dispatch == pending) &&
+	return record.Status == "exited" && !record.DeliveryUncertain && (record.Dispatch == stopped || record.Dispatch == pending) &&
 		entry.Evidence.Timing.Delivered.At.IsZero() && entry.Response == nil
 }
 

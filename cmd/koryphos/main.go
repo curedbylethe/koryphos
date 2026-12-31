@@ -241,7 +241,9 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 	}
 	if err != nil {
 		diagnostic, ok := runs.PublicLedgerLoadError(err)
-		if !ok {
+		if ok {
+			diagnostic = privateSessionRedactor(private).Replace(diagnostic)
+		} else {
 			diagnostic = sessionOutputRedactor(private, lookupErr)(err.Error())
 		}
 		fmt.Fprintln(stderr, diagnostic)

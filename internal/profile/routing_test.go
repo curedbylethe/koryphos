@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -159,6 +160,7 @@ func TestPhaseBlockAccountContinuity(t *testing.T) {
 		t.Setenv(key, "")
 	}
 	candidate := Candidate{Settings: Settings{Harness: "codex"}, accountHome: t.TempDir()}
+	candidate.resolvePreviewHome("")
 	binding := candidate.SessionBinding()
 	if binding == "" || candidate.PhaseBlock(candidate.Settings, "", binding) != "" {
 		t.Fatal("matching inherited binding did not authorize escalation")
@@ -170,6 +172,32 @@ func TestPhaseBlockAccountContinuity(t *testing.T) {
 	previous.Account = "old-account"
 	if got := candidate.PhaseBlock(previous, "", binding); got != "account_continuity_unverified" {
 		t.Fatalf("changed account: %q", got)
+	}
+}
+
+func TestInheritedBindingFreezesAccountAtSelection(t *testing.T) {
+	for _, file := range []string{"auth.json", "config.toml"} {
+		t.Run(file, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("CODEX_HOME", home)
+			for _, key := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"} {
+				t.Setenv(key, "")
+			}
+			candidate := Candidate{Settings: Settings{Harness: "codex"}}
+			candidate.resolvePreviewHome("")
+			binding := candidate.InheritedBinding()
+			if binding == "" || binding != candidate.SessionBinding() || candidate.VerifyInheritedBinding(binding) != nil ||
+				candidate.VerifyInheritedBinding("") == nil || candidate.Binding() != "" {
+				t.Fatal("inherited binding was not captured separately from the explicit binding")
+			}
+			if err := os.WriteFile(filepath.Join(home, file), []byte("changed"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if candidate.InheritedBinding() != binding || candidate.VerifyInheritedBinding(binding) == nil ||
+				candidate.PhaseBlock(candidate.Settings, "", binding) != "" {
+				t.Fatal("binding drift did not preserve the selection snapshot and fail revalidation")
+			}
+		})
 	}
 }
 

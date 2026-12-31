@@ -203,6 +203,30 @@ func TestStatusWithDamagedOtherRun(t *testing.T) {
 	}
 }
 
+func TestStatusWithDamagedOtherRunRedactsPrivateSessionInID(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	id := "damaged-" + privateSession
+	mustInvoke(t, f.terminal, "run", "create", id)
+	damaged, err := runs.Dir(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(damaged, "run.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const want = `load run "damaged-[redacted session]": invalid ledger format`
+	code, stdout, stderr := invoke(f.terminal, "status", "run")
+	var status runStatus
+	if err := json.Unmarshal([]byte(stdout), &status); code != 0 || stderr != "" || err != nil ||
+		status.ObjectivesError != want || strings.Contains(stdout, privateSession) {
+		t.Fatalf("status = (%d, %s, %q), decode %v", code, stdout, stderr, err)
+	}
+	code, stdout, stderr = invoke(f.terminal, "worker", "start", "run", "reviewer", "-brief", f.brief, "-reviews", "task")
+	if code != 1 || stdout != "" || strings.TrimSpace(stderr) != want {
+		t.Fatalf("reviewer start = (%d, %s, %q)", code, stdout, stderr)
+	}
+}
+
 func readObjective(t *testing.T, runID string) runs.ObjectiveStatus {
 	t.Helper()
 	code, stdout, stderr := invoke(terminalAPI{}, "status", runID)

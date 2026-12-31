@@ -372,14 +372,22 @@ func TestWorkerAttributionConfirmStoppedReviewerLaunch(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.terminal.inspect = sample{status: "exited"}.observe
-			mustInvoke(t, f.terminal, "worker", "report", "run", "reviewer", "-file", f.brief, "-confirm-stopped")
-			run, err := runs.Load("run")
-			if err != nil {
-				t.Fatal(err)
-			}
-			launches := run.Attribution.ReviewerLaunches
-			if len(launches) != 1 || launches[0].Outcome != tc.outcome {
-				t.Fatalf("reviewer launches = %+v, want one with outcome %q", launches, tc.outcome)
+			f.terminal.read = func(transport.Terminal) (string, error) { return "", nil }
+			report := []string{"worker", "report", "run", "reviewer", "-file", f.brief, "-confirm-stopped"}
+			for _, args := range [][]string{report, report, {"resume", "run"}, {"worker", "inspect", "run", "reviewer"}} {
+				mustInvoke(t, f.terminal, args...)
+				run, err := runs.Load("run")
+				if err != nil {
+					t.Fatal(err)
+				}
+				launches := run.Attribution.ReviewerLaunches
+				if len(launches) != 1 || launches[0].Outcome != tc.outcome {
+					t.Fatalf("after %v, reviewer launches = %+v, want outcome %q", args, launches, tc.outcome)
+				}
+				record, err := recordedTerminal(run.Tasks["reviewer"])
+				if err != nil || record.DeliveryUncertain != (tc.dispatch == sending) {
+					t.Fatalf("after %v, delivery uncertain = %t, %v", args, record.DeliveryUncertain, err)
+				}
 			}
 		})
 	}

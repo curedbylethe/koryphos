@@ -246,6 +246,7 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 		entry.Evidence.ReservedRevision = revision
 		current.SaveAttempt(current.Attempt, entry)
 		currentRecord.Dispatch, currentRecord.Turn = pending, notStarted
+		currentRecord.DeliveryUncertain = false
 		currentRecord.BaselineState, currentRecord.BaselineSequence = "", ""
 		applyObservation(current, &currentRecord, nil)
 		return storeTerminal(current, currentRecord)
@@ -315,6 +316,7 @@ func (c cli) report(runID, taskID, report string, confirmStopped bool, revision 
 			report = text
 		}
 		before, _ := recordedTerminal(task)
+		record.DeliveryUncertain = record.DeliveryUncertain || before.DeliveryUncertain
 		observeWorkerCompletion(task, record)
 		if err := storeTerminal(task, record); err != nil {
 			return err
@@ -387,6 +389,9 @@ func (c cli) reportTerminal(previous *runs.Task, confirmStopped bool) (terminalR
 		}
 		if record.Status != "exited" {
 			return record, errors.New("recorded terminal has not exited")
+		}
+		if record.Dispatch == sending {
+			record.DeliveryUncertain = true
 		}
 		if record.Dispatch != submitted { // A late answer to a submitted brief is still welcome.
 			record.Dispatch = stopped
@@ -538,6 +543,9 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		}
 		if task == nil || task.Route == nil || startErr == nil {
 			return task, startErr
+		}
+		if task.State == "failed" && len(task.Terminal) == 0 {
+			return task, startErr // The launch guard already stopped this route.
 		}
 		evidence := c.routeLaunchEvidence(task)
 		outcome := runs.ClassifyRouteOutcome(evidence)

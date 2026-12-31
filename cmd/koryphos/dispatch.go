@@ -63,11 +63,12 @@ const (
 type terminalRecord struct {
 	transport.Terminal
 	transport.ProcessIdentity
-	Dispatch         string `json:"dispatch,omitempty"`
-	Turn             string `json:"turn,omitempty"`
-	BaselineState    string `json:"baseline_state,omitempty"`
-	BaselineSequence string `json:"baseline_seq,omitempty"`
-	ExitVerified     bool   `json:"exit_verified,omitempty"`
+	Dispatch          string `json:"dispatch,omitempty"`
+	DeliveryUncertain bool   `json:"delivery_uncertain,omitempty"`
+	Turn              string `json:"turn,omitempty"`
+	BaselineState     string `json:"baseline_state,omitempty"`
+	BaselineSequence  string `json:"baseline_seq,omitempty"`
+	ExitVerified      bool   `json:"exit_verified,omitempty"`
 }
 
 func taskResult(task *runs.Task, err error, code int) (*runs.Task, error) {

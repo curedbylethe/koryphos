@@ -85,8 +85,10 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 			return errors.New("worker launch claim changed. Use resume to reconcile the worker")
 		}
 		isolated := isolatedSessionLaunch(task)
+		var reason runs.SessionInvalidation
 		if isolated {
-			reason, err := run.CheckSessionDispatch(task, time.Now().UTC())
+			var err error
+			reason, err = run.CheckSessionDispatch(task, time.Now().UTC())
 			if err != nil {
 				return err
 			}
@@ -103,13 +105,6 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 					reason = runs.SessionSettingsChanged
 				}
 			}
-			if reason != "" {
-				if task.Session.Mode == runs.SessionResumed {
-					task.InvalidateSession(reason)
-				}
-				task.State, task.Blocker = "failed", reason.Error()
-				return nil
-			}
 		} else if err := task.VerifyWorkerDirectory(dir); err != nil {
 			task.State, task.Blocker = "failed", "worktree verification failed before launch"
 			run.AddRouteOutcome(task, runs.RouteEvidence{Outcome: runs.VerificationFailure, Confirmed: true}, "stop", "worktree_changed")
@@ -117,6 +112,20 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 		} else if err := candidate.VerifyBinding(); err != nil {
 			task.State, task.Blocker = "failed", "account binding changed before launch"
 			run.AddRouteOutcome(task, runs.RouteEvidence{Outcome: runs.AuthPermissionRequired, Confirmed: true}, "stop", "account_binding_changed")
+			return nil
+		}
+		if route := task.Route; route != nil &&
+			(route.InheritedAccountBinding != "" || route.Predecessor != "" && route.Settings.Harness == "codex" && route.Settings.Account == "") &&
+			candidate.VerifyInheritedBinding(route.InheritedAccountBinding) != nil {
+			task.State, task.Blocker = "failed", "account binding changed before launch"
+			run.AddRouteOutcome(task, runs.RouteEvidence{Outcome: runs.AuthPermissionRequired, Confirmed: true}, "stop", "account_binding_changed")
+			return nil
+		}
+		if reason != "" {
+			if task.Session.Mode == runs.SessionResumed {
+				task.InvalidateSession(reason)
+			}
+			task.State, task.Blocker = "failed", reason.Error()
 			return nil
 		}
 		settings := candidate.Settings
@@ -448,6 +457,7 @@ func redactSessionOutput(value any, private map[string]bool, lookupErr error) an
 		v.Turn = redactTurn(v.Turn)
 		return v
 	case resultEvidence:
+		v.OperationID = redact(v.OperationID)
 		if v.Response != nil {
 			response := *v.Response
 			if private[response.Session] || lookupErr != nil {
@@ -500,6 +510,10 @@ func publicSessionRun(run *runs.Run, redact, redactTurn func(string) string) *ru
 		for i := range attribution.Dispositions {
 			d := &attribution.Dispositions[i]
 			d.FindingIDs = slices.Clone(d.FindingIDs)
+			for j := range d.FindingIDs {
+				d.FindingIDs[j] = redact(d.FindingIDs[j])
+			}
+			d.OperationID = redact(d.OperationID)
 			d.Reason, d.Rule = redact(d.Reason), redact(d.Rule)
 		}
 		attribution.Exceptions = slices.Clone(attribution.Exceptions)
@@ -513,6 +527,9 @@ func publicSessionRun(run *runs.Run, redact, redactTurn func(string) string) *ru
 			launch.Reason = redact(launch.Reason)
 		}
 		attribution.Defects = slices.Clone(attribution.Defects)
+		for i := range attribution.Defects {
+			attribution.Defects[i].FindingID = redact(attribution.Defects[i].FindingID)
+		}
 		attribution.Retries = slices.Clone(attribution.Retries)
 		attribution.Acceptances = slices.Clone(attribution.Acceptances)
 		attribution.PostAcceptanceChecks = slices.Clone(attribution.PostAcceptanceChecks)
@@ -561,6 +578,7 @@ func publicSessionTask(task *runs.Task, redact, redactTurn func(string) string) 
 			entry.Response = &response
 		}
 		entry.PriorTurns = slices.Clone(entry.PriorTurns)
+		entry.Evidence.OperationID = redact(entry.Evidence.OperationID)
 		entry.Evidence.Blockers.Message = redact(entry.Evidence.Blockers.Message)
 		entry.Evidence.Blockers.StaleReason = redact(entry.Evidence.Blockers.StaleReason)
 		for index := range entry.PriorTurns {

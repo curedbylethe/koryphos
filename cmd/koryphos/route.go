@@ -615,7 +615,7 @@ func routeAdmission(selection routeSelection, next routeContinuation, runID, tas
 		UnconfirmedBriefDigests: next.unconfirmedBriefs, DeliveryReconciliation: next.deliveryReconciliation,
 	}
 	if candidate.Settings.Harness == "codex" && candidate.Settings.Account == "" {
-		record.InheritedAccountBinding = candidate.SessionBinding()
+		record.InheritedAccountBinding = candidate.InheritedBinding()
 	}
 	for _, decision := range selection.Decisions {
 		if decision.Action == "skip" {

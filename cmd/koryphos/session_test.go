@@ -206,9 +206,13 @@ func TestSessionRedactsFreshSiblingReceiptsAndAttribution(t *testing.T) {
 		out != "" || stderr != "" {
 		t.Fatalf("turn = (%d, %q, %q)", code, out, stderr)
 	}
-	mustInvoke(t, f.terminal, "worker", "report", "other", "work")
+	mustInvoke(t, f.terminal, "worker", "report", "other", "work", "-revision", f.revision)
 	mustInvoke(t, f.terminal, "worker", "review", "other", "work", "-revision", f.revision,
 		"-decision", "exception", "-reason", text, "-rule", text)
+	finding, operation := "finding-"+privateSession, "operation-"+privateSession
+	review := []string{"worker", "review", "other", "work", "-revision", f.revision,
+		"-decision", "changes-requested", "-finding", finding, "-op-id", operation}
+	mustInvoke(t, f.terminal, review...)
 	f.terminal.read = func(transport.Terminal) (string, error) { return text, nil }
 	for _, args := range [][]string{
 		{"status", "other"},
@@ -222,21 +226,54 @@ func TestSessionRedactsFreshSiblingReceiptsAndAttribution(t *testing.T) {
 			t.Fatalf("%v = (%d, %s, %q)", args, code, out, stderr)
 		}
 	}
-	checkAttribution := func(want string) {
+	checkAttribution := func(wantText, wantFinding, wantOperation string) {
 		t.Helper()
 		code, out, stderr := invoke(f.terminal, "status", "other")
 		var status runStatus
 		err := json.Unmarshal([]byte(out), &status)
 		if code != 0 || stderr != "" || err != nil || status.Run == nil || status.Attribution == nil ||
-			len(status.Attribution.Dispositions) != 1 || len(status.Attribution.Exceptions) != 1 {
+			len(status.Attribution.Dispositions) != 2 || len(status.Attribution.Exceptions) != 1 ||
+			len(status.Attribution.Defects) != 1 || strings.Contains(out, privateSession) {
 			t.Fatalf("status = (%d, %s, %q), decode %v", code, out, stderr, err)
 		}
 		d, e := status.Attribution.Dispositions[0], status.Attribution.Exceptions[0]
-		if d.Reason != want || d.Rule != want || e.Reason != want || e.Rule != want {
+		if d.Reason != wantText || d.Rule != wantText || e.Reason != wantText || e.Rule != wantText {
 			t.Fatalf("attribution = %+v, %+v", d, e)
 		}
+		change := status.Attribution.Dispositions[1]
+		if !slices.Equal(change.FindingIDs, []string{wantFinding}) || change.OperationID != wantOperation ||
+			status.Attribution.Defects[0].FindingID != wantFinding ||
+			status.Tasks["work"].Attempts[1].Evidence.OperationID != wantOperation {
+			t.Fatalf("attribution IDs were not redacted: %s", out)
+		}
+		code, out, stderr = invoke(f.terminal, "result", "other", "work")
+		var result resultEvidence
+		if err := json.Unmarshal([]byte(out), &result); code != 0 || stderr != "" || err != nil ||
+			result.OperationID != wantOperation || strings.Contains(out, privateSession) {
+			t.Fatalf("result = (%d, %s, %q), decode %v", code, out, stderr, err)
+		}
 	}
-	checkAttribution("diagnostic [redacted session] [redacted session]")
+	checkAttribution("diagnostic [redacted session] [redacted session]", "finding-[redacted session]", "operation-[redacted session]")
+	run, err := runs.Load("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disposition := run.Attribution.Dispositions[1]
+	if !slices.Equal(disposition.FindingIDs, []string{finding}) || disposition.OperationID != operation ||
+		disposition.OperationDigest == "" || run.Attribution.Defects[0].FindingID != finding ||
+		run.Tasks["work"].Attempts[1].Evidence.OperationID != operation {
+		t.Fatalf("persisted attribution IDs = %+v", disposition)
+	}
+	otherDir, err := runs.Dir("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger := filepath.Join(otherDir, "run.json")
+	before := readTestFile(t, ledger)
+	mustInvoke(t, f.terminal, review...)
+	if !slices.Equal(before, readTestFile(t, ledger)) {
+		t.Fatal("operation replay changed the persisted ledger")
+	}
 	mustInvoke(t, f.terminal, "run", "create", "damaged")
 	dir, err := runs.Dir("damaged")
 	if err != nil {
@@ -245,7 +282,11 @@ func TestSessionRedactsFreshSiblingReceiptsAndAttribution(t *testing.T) {
 	if err := os.Chmod(filepath.Join(dir, "run.json"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	checkAttribution("[redacted: incomplete session lookup]")
+	const incomplete = "[redacted: incomplete session lookup]"
+	checkAttribution(incomplete, incomplete, incomplete)
+	if !slices.Equal(before, readTestFile(t, ledger)) {
+		t.Fatal("public output changed the persisted ledger")
+	}
 }
 
 func TestSessionRunProbeRedactsPrivateDiagnostics(t *testing.T) {

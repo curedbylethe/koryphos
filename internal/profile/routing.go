@@ -335,6 +335,7 @@ type Candidate struct {
 	Reason    string            `json:"reason,omitempty"`
 
 	binary, accountHome, binding string
+	inheritedBinding             string
 	homeDigest                   [sha256.Size]byte
 	preflightErr                 error
 }
@@ -520,6 +521,8 @@ func accountBinding(home string) (string, string) {
 // Binding identifies a verified local account scope without exposing its path.
 func (c Candidate) Binding() string { return c.binding }
 
+func (c Candidate) InheritedBinding() string { return c.inheritedBinding }
+
 // TransitionBlock checks the fully overlaid settings of a substitute against
 // the previous authorized settings. Only an explicit, verifiable adapter
 // configuration can authorize an automatic substitution.
@@ -554,8 +557,7 @@ func (c Candidate) PhaseBlock(previous Settings, previousBinding, previousInheri
 		return "account_continuity_unverified"
 	}
 	if previous.Account == "" && previous.Harness == "codex" {
-		current := c.SessionBinding()
-		if current == "" || previousInheritedBinding != current {
+		if c.inheritedBinding == "" || previousInheritedBinding != c.inheritedBinding {
 			return "account_continuity_unverified"
 		}
 	}
@@ -583,6 +585,9 @@ func (c *Candidate) resolvePreviewHome(tree string) {
 			}
 		}
 	}
+	if c.Settings.Harness == "codex" && c.Settings.Account == "" && c.accountHome != "" {
+		_, c.inheritedBinding = accountBinding(c.accountHome)
+	}
 	c.homeDigest = sha256.Sum256([]byte(home))
 }
 
@@ -605,6 +610,13 @@ func (c Candidate) VerifyBinding() error {
 		if current != c.binding {
 			return fmt.Errorf("profile %q account binding changed after preflight", c.Name)
 		}
+	}
+	return nil
+}
+
+func (c Candidate) VerifyInheritedBinding(expected string) error {
+	if expected == "" || c.SessionBinding() != expected {
+		return fmt.Errorf("profile %q inherited account binding changed after preflight", c.Name)
 	}
 	return nil
 }

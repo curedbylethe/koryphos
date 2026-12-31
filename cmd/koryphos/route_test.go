@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curedbylethe/koryphos/internal/profile"
 	"github.com/curedbylethe/koryphos/internal/runs"
 	"github.com/curedbylethe/koryphos/internal/transport"
 )
@@ -303,6 +305,56 @@ profiles = ['second']
 	mustInvoke(t, f.terminal, args...)
 	if route := mustTask(t, "repair").Route; route == nil || route.InheritedAccountBinding != prior.InheritedAccountBinding {
 		t.Fatalf("remediation route binding = %+v", route)
+	}
+}
+
+func TestRouteRejectsInheritedBindingDriftBeforeLaunch(t *testing.T) {
+	f := fixture(t, 3)
+	home := writeRouteFixture(t, "", "")
+	editRouteFixture(t, func(config string) string {
+		return strings.ReplaceAll(config, "account = 'team'\n", "")
+	})
+	t.Setenv("CODEX_HOME", home)
+	plan, err := profile.ResolveRoute(context.Background(), f.repo, f.repo, profile.RouteRequest{Category: "implementation"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := routeContinuation{}
+	selection := chooseRoute(plan, next, "run", "task", f.repo)
+	if selection.index < 0 {
+		t.Fatalf("no eligible route: %+v", selection.Decisions)
+	}
+	binding := plan.Candidates[selection.index].InheritedBinding()
+	if binding == "" {
+		t.Fatal("selection did not capture the inherited binding")
+	}
+	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dir, cwd, err := runs.PinWorkerDirectory(f.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	f.terminal.start = func(_, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		t.Fatal("terminal started after inherited account drift")
+		return transport.Terminal{}, nil
+	}
+	task, err := (cli{terminal: f.terminal}).startCandidate("run",
+		runs.Reservation{ID: "task", Tree: f.repo, Brief: string(readTestFile(t, f.brief))}, selection, next, "", cwd, dir)
+	var result resultError
+	if !errors.As(err, &result) || result.code != attentionExit || task.State != "failed" ||
+		task.Blocker != "account binding changed before launch" || task.Route.InheritedAccountBinding != binding {
+		t.Fatalf("launch = %+v, %v", task, err)
+	}
+	run, err := runs.Load("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision := run.RouteDecisions[len(run.RouteDecisions)-1]
+	if decision.Reason != "account_binding_changed" || decision.Action != "stop" ||
+		decision.Evidence.Outcome != runs.AuthPermissionRequired || !decision.Evidence.Confirmed {
+		t.Fatalf("route decision = %+v", decision)
 	}
 }
 

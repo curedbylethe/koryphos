@@ -232,6 +232,10 @@ func command(s Settings, dir, cwd, report string, receiver []string) ([]string, 
 	if err := s.validate(); err != nil {
 		return nil, err
 	}
+	return commandWithBinding(s, dir, cwd, report, receiver, "", "")
+}
+
+func commandWithBinding(s Settings, dir, cwd, report string, receiver []string, binary, home string) ([]string, error) {
 	dir, err := launchPath("working directory", dir)
 	if err != nil {
 		return nil, err
@@ -245,20 +249,21 @@ func command(s Settings, dir, cwd, report string, receiver []string) ([]string, 
 			return nil, err
 		}
 	}
-	var home string
-	if s.Account != "" {
-		user, err := readUserConfig()
+	if binary == "" {
+		if s.Account != "" {
+			user, err := readUserConfig()
+			if err != nil {
+				return nil, err
+			}
+			home, err = user.accountHome(s.Account)
+			if err != nil {
+				return nil, err
+			}
+		}
+		binary, err = Executable(s.Harness)
 		if err != nil {
 			return nil, err
 		}
-		home, err = user.accountHome(s.Account)
-		if err != nil {
-			return nil, err
-		}
-	}
-	binary, err := Executable(s.Harness)
-	if err != nil {
-		return nil, err
 	}
 	argv := []string{binary}
 	if home != "" {

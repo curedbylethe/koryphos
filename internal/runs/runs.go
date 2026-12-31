@@ -22,6 +22,8 @@ type Run struct {
 	UpdatedAt time.Time        `json:"updated_at"`
 	EventFeed *EventFeed       `json:"event_feed,omitempty"`
 
+	RouteDecisions []RouteDecision `json:"route_decisions,omitempty"`
+
 	dir string
 }
 
@@ -53,6 +55,8 @@ type Task struct {
 
 	TreeIdentity worktreeIdentity `json:"tree_identity,omitzero"`
 
+	Route *RouteRecord `json:"route,omitempty"`
+
 	Command  *CommandEvidence      `json:"command,omitempty"`
 	Attempts map[int]AttemptRecord `json:"attempts,omitempty"`
 }
@@ -76,6 +80,7 @@ type Reservation struct {
 	Replaces        string
 	Reviews         string
 	OverBudget      string
+	Route           *RouteAdmission
 }
 
 // Reserve claims a worktree and publishes the task under the state lock.
@@ -88,7 +93,18 @@ func Reserve(runID string, request Reservation) (*Run, error) {
 		}
 		reconciliation = probeReconciliation(run)
 	}
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	return UpdateWithStateLock(runID, func(r *Run) error {
+		var err error
+		release, err = r.checkRouteAdmission(request)
+		if err != nil {
+			return err
+		}
 		return r.reserve(request, reconciliation)
 	})
 }
@@ -159,14 +175,10 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 	if inFlight >= limit {
 		return fmt.Errorf("run %q has reached its concurrency limit of %d", r.ID, limit)
 	}
-	path, err := writeBrief(r.dir, id, brief)
-	if err != nil {
-		return err
-	}
 	now := time.Now().UTC()
 	task.Tree, task.Branch, task.Start = actual.root, actual.branch, actual.head
 	task.TreeIdentity = identity
-	task.Brief, task.State, task.Deps = path, "reserved", slices.Clone(deps)
+	task.State, task.Deps = "reserved", slices.Clone(deps)
 	task.Config, task.Access, task.Replaces, task.Handoff = slices.Clone(config), access, replaces, handoff
 	task.CreatedAt, task.UpdatedAt = now, now
 	task.SaveAttempt(task.Attempt, AttemptRecord{Evidence: AttemptEvidence{
@@ -174,6 +186,20 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 		Timing:           AttemptTiming{ReservedAt: now},
 		ReservedRevision: actual.head,
 	}})
+	if request.Route != nil {
+		if err := r.claimRoute(task, request.Route); err != nil {
+			return err
+		}
+		if request.Route.Previous != nil {
+			brief = task.Handoff.routedBrief(brief, task, request.Route.Previous)
+		}
+		task.Route.ReservedBriefDigest = BriefContentDigest([]byte(brief))
+	}
+	path, err := writeBrief(r.dir, id, brief)
+	if err != nil {
+		return err
+	}
+	task.Brief = path
 	r.Tasks[id] = task
 	return nil
 }
@@ -419,6 +445,11 @@ func (r *Run) FollowUp(task *Task, brief, overBudget string) error {
 	task.SaveAttempt(task.Attempt, previous)
 	task.Brief = path
 	task.Attempt++
+	if task.Route != nil {
+		route := *task.Route
+		route.ReservedBriefDigest = BriefContentDigest([]byte(brief))
+		task.Route = &route
+	}
 	task.SaveAttempt(task.Attempt, AttemptRecord{Evidence: AttemptEvidence{
 		Producer: previous.Evidence.Producer,
 		Timing:   AttemptTiming{ReservedAt: time.Now().UTC()},

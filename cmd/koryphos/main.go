@@ -36,8 +36,9 @@ var helpTopics = []helpTopic{
 	{"version", "", "Print the installed version.", false},
 	{"init", "", "Create a project configuration file.", false},
 	{"doctor", "", "Check the local terminal connection, a worker profile, or the standard engineering setup.", true},
-	{"profiles", "", "Use profiles list to find worker profiles.", false},
+	{"profiles", "", "List worker profiles or preview a route.", false},
 	{"profiles list", "", "List the available worker profiles.", false},
+	{"profiles route", "", "Preview routing and local preflight without launching a worker.", true},
 	{"skill", "", "Use skill install to copy the companion skill.", false},
 	{"skill install", "DIR", "Install the companion skill in a new directory.", false},
 	{"run", "", "Create a run or observe run-wide events.", false},
@@ -170,6 +171,8 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 			switch topic.name {
 			case "doctor":
 				_, err = c.command([]string{"doctor", "-h"})
+			case "profiles route":
+				_, err = profilesRoute(helpArgs)
 			case "run create":
 				_, err = createRun("", helpArgs)
 			case "run events", "run wait":
@@ -292,6 +295,9 @@ func (c cli) command(args []string) (any, error) {
 		}
 		return result, nil
 	case "init", "profiles":
+		if args[0] == "profiles" && len(args) >= 2 && args[1] == "route" {
+			return profilesRoute(args[2:])
+		}
 		if (args[0] == "init" && len(args) == 1) ||
 			(args[0] == "profiles" && len(args) == 2 && args[1] == "list") {
 			root, err := gitRoot(".")
@@ -323,7 +329,7 @@ func (c cli) command(args []string) (any, error) {
 	case "status", "resume":
 		if len(args) == 2 && positional(args[1]) {
 			if args[0] == "resume" {
-				return c.resume(args[1])
+				return c.checkRoutedExits(args[1]).resume(args[1])
 			}
 			run, err := runs.Load(args[1])
 			if err != nil {
@@ -360,7 +366,7 @@ func (c cli) command(args []string) (any, error) {
 		}
 	case "worker":
 		if len(args) >= 4 && positional(args[2]) && positional(args[3]) {
-			return c.worker(args[1], args[2], args[3], args[4:])
+			return c.checkRoutedExits(args[2]).worker(args[1], args[2], args[3], args[4:])
 		}
 	}
 	return nil, errors.New("invalid command or positionals, see koryphos help")

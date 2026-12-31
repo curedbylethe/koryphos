@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -198,6 +200,14 @@ func antigravityLogin(parent context.Context, dir, binary string) Check {
 
 // CheckAntigravityModel verifies the requested ID before the TUI can fall back.
 func CheckAntigravityModel(parent context.Context, dir, binary, id string) Check {
+	check := checkAntigravityModel(parent, dir, binary, id)
+	if check.Status == unverified {
+		check.Status = failed
+	}
+	return check
+}
+
+func checkAntigravityModel(parent context.Context, dir, binary, id string) Check {
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	data, err := checkCommand(ctx, dir, binary, "", "--no-server", "--output-format", "json", "models").Output()
@@ -212,7 +222,7 @@ func CheckAntigravityModel(parent context.Context, dir, binary, id string) Check
 	}
 	if err != nil || ctx.Err() != nil || json.Unmarshal(data, &catalog) != nil ||
 		catalog.Status != "SUCCESS" || catalog.Command.Name != "models" || catalog.Command.Data.Models == nil {
-		return Check{"model", failed, fmt.Sprintf("cannot verify Antigravity model %q. Run agy --output-format json models to check CLI and account availability", id)}
+		return Check{"model", unverified, fmt.Sprintf("cannot verify Antigravity model %q. Run agy --output-format json models to check CLI and account availability", id)}
 	}
 	for _, entry := range catalog.Command.Data.Models {
 		if entry.ID == id {
@@ -279,4 +289,99 @@ func codexModelChecks(parent context.Context, dir, binary, home string, settings
 	}
 	model = Check{"model", failed, "model not found in the Codex catalog"}
 	return model, effort, speed
+}
+
+// preflight checks static launch requirements and, for routed Antigravity
+// candidates, the same non-inference catalog used by a live launch.
+func (c *Candidate) preflight(ctx context.Context, tree string, routed, checkCapabilities bool) {
+	c.Checks = []Check{}
+	if c.Status == "stop" {
+		c.Checks = append(c.Checks, Check{"permissions", failed, c.Reason})
+		return
+	}
+	if c.Settings.Mode == "exec" {
+		c.Status, c.Reason = "stop", "unsupported_launch_mode"
+		c.preflightErr = errors.New("exec mode is unavailable in v0.1.0")
+		return
+	}
+	binary, err := Executable(c.Settings.Harness)
+	if err != nil {
+		c.Status, c.Reason = "stop", "executable_unverified"
+		c.preflightErr = err
+		if errors.Is(err, exec.ErrNotFound) {
+			if executableAbsent(c.Settings.Harness) {
+				c.Status, c.Reason = "unavailable", "executable_missing"
+			} else {
+				c.Reason = "executable_access_unverified"
+			}
+		}
+		c.Checks = append(c.Checks, Check{"executable", failed, c.Reason})
+		return
+	}
+	c.binary = binary
+	c.Checks = append(c.Checks, Check{"executable", ok, "executable found on PATH"})
+	if _, err := commandWithBinding(c.Settings, tree, ".", "", nil, binary, c.accountHome); err != nil {
+		c.Status, c.Reason, c.preflightErr = "stop", "invalid_launch_settings", err
+		return
+	}
+	if c.Settings.Harness == "antigravity" {
+		if !routed {
+			c.Checks = append(c.Checks, Check{"model", unverified, "checked on live launch"})
+		} else {
+			model := checkAntigravityModel(ctx, tree, binary, c.Settings.Model)
+			switch model.Status {
+			case ok:
+				c.Checks = append(c.Checks, model)
+			case failed:
+				c.Status, c.Reason = "unavailable", "model_unavailable"
+				c.Checks = append(c.Checks, Check{"model", failed, c.Reason})
+				return
+			default:
+				c.Status, c.Reason = "stop", "model_unverified"
+				c.Checks = append(c.Checks, Check{"model", unverified, c.Reason})
+				return
+			}
+		}
+	}
+	if checkCapabilities && c.Settings.Harness == "codex" && c.Settings.Model != "" {
+		model, effort, speed := codexModelChecks(ctx, tree, binary, c.accountHome, c.Settings)
+		checks := []Check{model}
+		if c.Settings.Effort != "" {
+			checks = append(checks, effort)
+		}
+		if c.Settings.Speed != "" && c.Settings.Speed != "normal" {
+			checks = append(checks, speed)
+		}
+		c.Checks = append(c.Checks, checks...)
+		if model.Status == failed || effort.Status == failed || speed.Status == failed {
+			c.Status, c.Reason = "unavailable", "required_capability_unavailable"
+			return
+		}
+		for _, check := range checks {
+			if check.Status != ok {
+				c.Status, c.Reason = "stop", "required_capability_unverified"
+				return
+			}
+		}
+	}
+	c.Checks = append(c.Checks, Check{"login", unverified, "checked by the harness at launch"})
+	c.Status = "eligible"
+}
+
+// LookPath can hide a non-executable file or inaccessible PATH entry behind
+// ErrNotFound. Only confirmed absence permits an unavailable fallback.
+func executableAbsent(harness string) bool {
+	name := harness
+	if harness == "antigravity" {
+		name = "agy"
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" {
+			dir = "."
+		}
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
 }

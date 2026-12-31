@@ -268,6 +268,51 @@ func TestAttributionRunWaitReviewerStartupFailed(t *testing.T) {
 	}
 }
 
+func TestAttributionRetireReviewerLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, status, dispatch, outcome string
+	}{
+		{"fresh exit before delivery", "blocked", "blocked", pending, "startup_failed"},
+		{"recorded exit with unconfirmed submission", "uncertain", "exited", sending, "unresolved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := submittedFixture(t)
+			f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+			mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-revision", f.revision)
+			tree := filepath.Join(t.TempDir(), "reviewer")
+			f.git(t, "worktree", "add", "-b", "reviewer", tree)
+			if _, err := runs.Reserve("run", runs.Reservation{
+				ID: "reviewer", Tree: tree, Brief: "review brief", Reviews: "task",
+				Attribution: runs.AttemptAttribution{Scope: "targeted"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := updateTask("run", "reviewer", func(task *runs.Task) error {
+				task.State = tc.state
+				return storeTerminal(task, terminalRecord{
+					Terminal: transport.Terminal{ID: "reviewer-terminal", Status: tc.status},
+					Dispatch: tc.dispatch,
+				})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			f.terminal.inspect = func(terminal transport.Terminal, _ bool) (transport.Terminal, error) {
+				terminal.Status = "exited"
+				return terminal, nil
+			}
+			mustInvoke(t, f.terminal, "worker", "retire", "run", "reviewer", "-reason", "worker exited")
+			run, err := runs.Load("run")
+			if err != nil {
+				t.Fatal(err)
+			}
+			launches := run.Attribution.ReviewerLaunches
+			if len(launches) != 1 || launches[0].Outcome != tc.outcome {
+				t.Fatalf("reviewer launches = %+v, want one with outcome %q", launches, tc.outcome)
+			}
+		})
+	}
+}
+
 func TestAttributionReviewEscalationPhaseWithoutReplaces(t *testing.T) {
 	f := submittedFixture(t)
 	f.terminal.inspect = sample{state: "done", seq: "11"}.observe

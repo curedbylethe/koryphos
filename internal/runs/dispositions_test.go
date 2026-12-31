@@ -491,7 +491,7 @@ func TestAttributionWorktreeDirtyStagedRenameWithSpaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	dirty, count, err := worktreeDirty(repo)
-	if err != nil || !dirty || count < 2 {
+	if err != nil || !dirty || count != 3 {
 		t.Fatalf("worktreeDirty = (%v, %d, %v)", dirty, count, err)
 	}
 }

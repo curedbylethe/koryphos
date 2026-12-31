@@ -35,12 +35,12 @@ func (c cli) retire(runID, taskID, reason string, confirmStopped bool) (*runs.Ta
 			return errors.New("worker changed while verifying retirement eligibility")
 		}
 		observeWorkerCompletion(current, check.record)
-		record, _ := recordedTerminal(current)
-		entry := current.Attempts[current.Attempt]
-		failed := (check.record.Status == "exited" || record.Status == "exited") &&
-			record.Dispatch != submitted && check.record.Dispatch != submitted &&
-			entry.Evidence.Timing.Delivered.At.IsZero() && entry.Response == nil
-		run.ObserveReviewerLaunch(current, failed)
+		if record, err := recordedTerminal(current); err == nil {
+			if check.exited {
+				record.Status = "exited"
+			}
+			run.ObserveReviewerLaunch(current, preDeliveryStartupFailure(record, current.Attempts[current.Attempt]))
+		}
 		return run.Retire(taskID, reason)
 	})
 	if err != nil {
@@ -51,6 +51,7 @@ func (c cli) retire(runID, taskID, reason string, confirmStopped bool) (*runs.Ta
 
 type retirementCheck struct {
 	confirmed bool
+	exited    bool
 	record    terminalRecord
 }
 
@@ -66,11 +67,11 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (retiremen
 		return retirementCheck{}, err
 	}
 	if record.Status == "exited" {
-		return retirementCheck{}, nil
+		return retirementCheck{exited: true}, nil
 	}
 	observed, inspectErr := c.observe(record)
 	if inspectErr == nil && observed.Status == "exited" {
-		return retirementCheck{}, nil
+		return retirementCheck{exited: true}, nil
 	}
 	next, accepted := observeSample(task, record, observed, inspectErr)
 
@@ -80,7 +81,7 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (retiremen
 		var gone bool
 		gone, processErr = c.terminal.processGone(record.ProcessIdentity)
 		if gone && processErr == nil {
-			return retirementCheck{record: next}, nil
+			return retirementCheck{record: next, exited: true}, nil
 		}
 	}
 

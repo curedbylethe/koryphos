@@ -114,6 +114,11 @@ func reviewDisposition(runID, taskID string, args []string) (*runs.Task, error) 
 	return run.Tasks[taskID], nil
 }
 
+func preDeliveryStartupFailure(record terminalRecord, entry runs.AttemptRecord) bool {
+	return record.Status == "exited" && (record.Dispatch == stopped || record.Dispatch == pending) &&
+		entry.Evidence.Timing.Delivered.At.IsZero() && entry.Response == nil
+}
+
 func observeDispatchAttribution(run *runs.Run, task *runs.Task, before terminalRecord) bool {
 	after, err := recordedTerminal(task)
 	if err != nil {
@@ -145,7 +150,5 @@ func observeDispatchAttribution(run *runs.Run, task *runs.Task, before terminalR
 			changed = true
 		}
 	}
-	failed := after.Status == "exited" && (after.Dispatch == stopped || after.Dispatch == pending) &&
-		entry.Evidence.Timing.Delivered.At.IsZero() && entry.Response == nil
-	return run.ObserveReviewerLaunch(task, failed) || changed
+	return run.ObserveReviewerLaunch(task, preDeliveryStartupFailure(after, entry)) || changed
 }

@@ -124,37 +124,84 @@ If a 0.1.1 manager still uses the shared user file, wait until you retire
 it before adding `[categories]`. Version 0.1.1 rejects that table during
 profile resolution, even when it uses a separate state directory.
 
-Add a `[categories]` table to the **user** file. Project files cannot set
-category mappings. Each value names an existing profile. For example, with
-the profiles from [example.toml](../example.toml), use the following mapping.
+Add `[categories]` to the user file, normally
+`$HOME/.config/koryphos/config.toml`. A string keeps v0.2.0 single-profile
+selection, including the legacy merge of user and project settings for the
+selected profile. A nonempty array opts into routing in the listed order.
 
-```toml
-[categories]
-exploration = "researcher"
-mechanical = "engineer"
-implementation = "engineer"
-review = "reviewer"
-research = "researcher"
-documentation = "engineer"
-```
+| Category value | Example | Resolution |
+| --- | --- | --- |
+| Profile name | `documentation = "engineer"` | Select one profile. |
+| Profile array | `implementation = ["engineer", "oc-engineer"]` | Consider candidates in order, subject to policy and continuity checks. |
+| Omitted | | Use `default` unless routing supplies a candidate list. |
 
-These six names are the supported categories. You can omit any mapping.
-An unmapped category selects `default`. An explicit `-profile`, including
-`-profile default`, takes precedence. An unknown category or selected
-profile stops the launch. The normal settings and permission checks still
-apply. A category does not constrain what the selected profile can do.
+The supported categories are `exploration`, `mechanical`, `implementation`,
+`review`, `research` and `documentation`. The user file must define profiles
+in routed lists, except for the built-in `default`.
 
-With a run and a brief from the [CLI example](examples.md#start-a-read-only-worker),
-preview the choice before launching a worker.
+### Set routing policy
+
+Use `[routing]` for defaults, `[routing.<category>]` for a category and
+`[routing.<category>.remediation]` or `[routing.<category>.review]` for its
+phase overrides. The initial phase uses the category policy. For remediation
+and review, Koryphos applies the phase profile mapping, if present, then the
+shared phase table (`[routing.remediation]` or `[routing.review]`), then the
+category's phase override. `[routing.review]` also serves as the policy for
+the review category. Remediation has no category mapping of its own.
+
+| Key | Values | Default |
+| --- | --- | --- |
+| `profiles` | Nonempty ordered array of unique user profile names. | Category mapping, global routing list if unmapped, or `["default"]`. |
+| `max_attempts` | Positive integer launch budget. | `1` |
+| `on_unavailable` | `stop`, `fallback` | `stop` |
+| `on_startup_failure` | `stop`, `retry`, `fallback` | `stop` |
+| `on_rate_limit` | `stop`, `fallback` | `stop` |
+| `on_defect` | `stop`, `escalate` | `stop` |
+| `on_review_escalation` | `stop`, `escalate` | `stop` |
+| `escalate_to` | A supported category or `remediation`. | Omit to keep the category and enter the requested phase. |
+
+Category mappings override the global candidate list. Category policy can
+override the mapping. A phase clears the category's escalation target. It
+also stops the inherited escalation that led to that phase unless the phase
+specifies a destination or sets that outcome again.
+
+Koryphos rejects unknown routing keys, categories and routed profiles,
+duplicate profile names in a list, escalation self-edges and cycles. See
+[example.toml](../example.toml) for user-file examples.
+
+### Resolve launch settings
+
+1. An explicit `-profile`, including `-profile default`, takes precedence and disables automatic substitution.
+2. Otherwise, `-category` and the effective phase policy select the candidate list.
+3. For each profile, Koryphos overlays user and project settings, then CLI launch flags, then `-worker-*` flags.
+4. For routed launches, Koryphos checks the effective permissions and account against the trusted settings. Substitutions and phase changes also check continuity with the preceding settings.
+
+Project `.koryphos.toml` rejects `[categories]` and `[routing]`. With routing,
+it also rejects changes to a selected user profile's harness, model, effort,
+speed, sandbox, mode, skill or workflow. Accounts and native profiles remain
+user-only in configuration files. See [routing stops](operations.md#recover-a-routing-stop)
+for evidence requirements and limits on substitution.
+
+### Preview a route
 
 ```sh
-koryphos worker start demo inspect -brief "$brief" -category review -dry-run
+koryphos profiles route -category documentation -tree .
+koryphos worker start demo inspect -brief "$brief" -category documentation -dry-run
 ```
 
-Check `category`, `profile`, `harness` and `sandbox`. The saved worker
-settings include the category and profile when you use `-category`.
-Use `-reviews TASK` to charge a review to an objective. Selecting the review
-category alone does not link a review.
+Use a run and absolute brief path from the [CLI example](examples.md#start-a-read-only-worker)
+for the second command. Inspect `route.selected_profile`, `route.decisions`,
+the effective settings and inherited fields. An eligible preview includes
+`route.preview_token`. Pass it to start as `-route-token` with the same
+worktree and routing inputs. Use the start preview for a replacement or a
+session continuation. Use `profiles route -phase remediation` or
+`-phase review` to inspect phase policy before preparing that start. A changed route requires a new preview.
+
+Koryphos freezes a verifiable inherited Codex home binding in the routed
+launch record and rechecks it before launch. The token binds the route
+decision, including the resolved account home, without exposing the home.
+A successful preview leaves login, human approval and session delivery to
+live checks. Dry-run opens no terminal and reserves no slot.
 
 ## Permissions
 
@@ -198,12 +245,38 @@ example uses `reviewer` from the sample configuration.
 koryphos doctor -profile reviewer
 ```
 
-Read the transport and profile checks. A check marked `unverified` needs
-confirmation in the harness if it matters for your task. From an existing run,
+Read the transport and profile checks. Confirm any relevant `unverified`
+check in the harness. Profile checks return an `account_quota` object
+alongside `checks`, with `scope: "account_quota"`.
+
+| Probe result | `account_quota.status` |
+| --- | --- |
+| Antigravity returns recognized quota data from `agy --no-server usage --json`. | `ok` |
+| The executable is missing, the harness has no supported probe, or Antigravity reports unsupported authentication or account. | `unavailable` |
+| The Antigravity probe fails or returns an unrecognized payload. | `unverified` |
+
+Read quota as account capacity. Attempt tokens, cached tokens and cost
+require attempt-level evidence. For static setup evidence, see the
+[engineering check](engineering.md#check-the-target). From an existing run,
 use `worker start` with `-dry-run` and your intended flags to resolve settings,
 check the brief, Git checkout and executable, and preview inherited fields.
-Dry-run needs no cmux pane and does not reserve a slot or check login or model
-availability.
+Dry-run needs no cmux pane and reserves no slot. Login stays with the
+harness. Routed preflight can check an explicitly selected Antigravity model.
+
+## Native session support
+
+| Harness | Cross-task session affinity |
+| --- | --- |
+| `codex` | Supported via `codex resume <SESSION_ID>`. Koryphos checks that the predecessor process and any other recorded Codex holders have exited. If process identity is absent, a missing terminal can establish exit. |
+| `claude` | Supported via `claude --resume <SESSION_ID>`. |
+| `opencode` | `harness_unsupported` |
+| `opencode-native` | `harness_unsupported` |
+| `antigravity` | `harness_unsupported` |
+
+An unsupported harness or a live or unverifiable Codex session blocks
+reuse. An eligible `-fallback-fresh` starts a separate native session.
+See [session continuation](operations.md#continue-a-native-session) for
+the full eligibility and recovery procedure.
 
 ## Configure Antigravity
 

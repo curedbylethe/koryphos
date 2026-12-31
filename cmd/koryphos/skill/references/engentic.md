@@ -1,17 +1,22 @@
 # Use Engentic with Koryphos
 
-Check that the worker has the named skills. Use the harness's invocation syntax at the start of the brief. Tell the worker who owns independent review, remediation and publishing.
+Verify that the worker has the intended engineering workflow. Assign who
+owns implementation, independent review, remediation and publishing.
 
-For a Codex implementation worker with an external reviewer, use this opening instruction.
+Fill in the [implementation brief](implementation-brief.md) with the base
+revision, route and session mode. Verify the writer's checks and publish
+the clean revision with `worker report -revision`.
 
-```text
-$engentic-engineer Implement the parser task in your assigned worktree.
-Use the recorded base and the criteria below. Report the exact commit and gate results.
-The manager coordinates independent review and any remediation. Finish with local commits.
-```
+Start the independent reviewer in a fresh session. Pass the
+[review brief](review-brief.md) with the candidate, scope, round and earlier
+dispositions. For a read-only reviewer, supply the manager's gate results
+and request the report as a final message. Tests and report tools can
+require writes even when code is read-only.
 
-Fill in the [implementation brief](implementation-brief.md). Record the plan identity outside the checkout. Use `$engentic-review` on the exact commit in a fresh session. Pass the [review brief](review-brief.md) with scope, round and earlier decisions. If the reviewer is read-only, give it the manager's gate results and ask for the report as its final message. Tests and report tools can require writes even when the code is read-only.
-
-Classify findings before asking the writer to use `$engentic-remediate`. Pass confirmed blockers, their evidence and any agreed rule change. Use targeted reviews on the fixed commit. Keep the same budget when a worker changes. After one full review and up to two targeted reviews, keep unresolved blockers open and escalate, simplify or narrow scope. Record the reason for an extra round.
-
-For research, ask for sources, evidence status and a saved report when writes are allowed. For release assessment use `$engentic-release` within the worker's approved permissions.
+Classify findings and record the disposition before remediation. Give the
+writer the confirmed blockers, evidence and any agreed rule change.
+Review the corrected candidate with targeted scope. Keep the same budget
+when a worker changes. After one full review and up to two targeted reviews,
+keep unresolved blockers open and escalate, simplify or narrow scope.
+Record a reason for an extra round. Use the [handoff](handoff.md) to carry
+revision, routing, session and disposition evidence to the next manager.

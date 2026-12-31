@@ -63,7 +63,10 @@ Watch the worker in cmux and handle any trust or permission prompts there.
 - [Run a worker from the CLI](docs/examples.md#start-a-read-only-worker)
 - [Run and accept a local Git check](docs/examples.md#run-a-local-verification-command)
   with a build that lists `command` in `koryphos -h`
-- [Recover a run and interpret its evidence](docs/operations.md)
+- [Configure deterministic routing](docs/configuration.md#select-a-profile-by-category)
+- [Wait across a run](docs/operations.md#supervise-a-run) and [continue a session by choice](docs/operations.md#continue-a-native-session)
+- [Record review dispositions](docs/operations.md#record-review-dispositions)
+- [Check account quota](docs/configuration.md#check-a-profile) and [inspect engineering setup](docs/engineering.md#check-the-target) with read-only checks
 - [Check a local build](docs/verification.md)
 
 ## License

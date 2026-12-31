@@ -31,46 +31,54 @@ the provider does not offer. `unverified` needs a separate check. Inspect
 each entry even when the command succeeds. A config entry cannot prove a
 service works or that a worker loaded it.
 
-For Codex, select the intended account home with `CODEX_HOME` before each
-check. Compare the preview with that account's paths and back up the
-affected files. Check each home separately. Shared rules and binaries can
-affect more than one account. Stop if the preview targets another home.
+Run the profile-scoped check from a Git checkout. Use a configured profile
+name, or pass `-profile ""` to resolve the default profile.
+
+```sh
+koryphos doctor -engineering -profile default
+```
+
+For a Codex profile with a named account, the check inspects that account's
+home. Otherwise the Codex row uses `CODEX_HOME` or `$HOME/.codex`. Check
+`codex_home_source` to confirm which home it inspected. A non-Codex profile
+leaves the Codex row on ambient settings. A nonempty
+`AGENTS.override.md` shadows `AGENTS.md` in the inspected home. Read
+`agents_override_shadowing` and any accompanying warning before treating
+instruction markers as active.
+
+The report sets `runtime_probed: false`. It reads files and checks PATH
+without invoking a harness, testing runtime quota or changing configuration.
+Headroom detection reads the local provider configuration. The check never
+activates a proxy.
 
 ## Preview and apply
 
-Start in a trusted, empty directory. Engentic owns the workflow, rules and
-skills. Its 1.1.0 `--with-tools` selection covers RTK, ProjectMem,
-Context-Mode and CodeGraph. Use Tokless directly for the full selection.
-This example targets Codex.
+Use the upstream installers. Start in a trusted, empty directory. Use
+Engentic for workflow rules and skills, and use Tokless as the sole tool
+installer. For this setup omit Engentic's `--with-tools`. The example
+targets Codex and leaves Headroom outside the tool selection.
 
 ```sh
 engentic install --only codex --dry-run
 tokless --agents codex --add --no-project --no-self-update --no-autostart \
-  --tools rtk,projectmem,context-mode,codegraph,caveman,ponytail,principles,headroom \
+  --tools rtk,projectmem,context-mode,codegraph,caveman,ponytail,principles \
   --dry-run
 ```
 
-Review both previews. `--add` keeps unrelated tools wired. `--no-project`
-skips repository setup. `--no-self-update` keeps the current Tokless CLI.
-A preview can still produce local probe logs.
-
-**Headroom changes network routing.** Applying the selection can start a
-local proxy and send provider requests through it. `--no-autostart` controls
-login startup only. Check existing routes, proxy settings, account login,
-credential handling and local ports first. If you cannot approve the route,
-stop before applying it and record the missing capability. Never put API
-keys in command arguments, briefs or reports.
+Review both previews for the intended account home and back up the affected
+files. `--add` keeps unrelated tools wired. `--no-project` skips repository
+setup. `--no-self-update` keeps the current Tokless CLI. A preview can still
+produce local probe logs.
 
 After approval, repeat the Engentic command with `--apply` in place of
 `--dry-run`. Preview Tokless again against the resulting configuration.
-Only after approving the proxy and tool changes, repeat the Tokless command
-without `--dry-run`. Restart the harness and check the new session.
+Apply the same tool selection by dropping Tokless's `--dry-run`. Restart
+the harness and check the new session.
 
 ```sh
 engentic doctor
 tokless doctor
-tokless proxy status
-koryphos doctor -engineering
+koryphos doctor -engineering -profile default
 ```
 
 ## Check harness coverage

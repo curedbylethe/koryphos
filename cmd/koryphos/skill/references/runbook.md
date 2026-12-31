@@ -23,13 +23,73 @@ Only then run the launch block.
 koryphos worker start parser-run parser -brief "$HOME/briefs/parser.md" -tree ../parser
 ```
 
-After a successful start, wait for the worker.
+For category routing, first use `koryphos profiles route -category implementation -tree ../parser`.
+On the actual start preview, pass the intended brief, category, worktree and
+any replacement flags. Inspect the ordered candidates, decisions, effective
+settings and `route.preview_token`. Pass that value with `-route-token` on
+the matching live start. Refresh the preview if the decision changes.
+Use `-profile` to select one profile and disable automatic substitution.
+Set an explicit `-pane` outside cmux. For dependent tasks, use `-after`
+and check that the accepted revisions are in the next worker's base.
+
+## Watch a run
 
 ```sh
-koryphos worker wait parser-run parser -timeout 60s
+koryphos run events parser-run
+koryphos run wait parser-run -any -timeout 60s
 ```
 
-Choose the profile with `-profile`. Set an explicit `-pane` when running outside cmux. Start independent tasks in parallel only within capacity and with separate writer worktrees. Wait for dependent tasks to be accepted and check their commits are in the next worker's base. Use `-after` to record the dependencies. OpenCode and OpenCode Native profiles accept per-worker `model`, `effort`, and `sandbox`; Koryphos applies them through the harness's own configuration, and a requested model variant the harness does not offer fails at launch instead of falling back silently.
+Read `items` for current actions, `events` for committed changes and
+`hints` for the next action. Pass `-since CURSOR` after processing a batch.
+If `has_more` is true, read the next page with `koryphos run events parser-run -since CURSOR`.
+On `reset: true`, rebuild the action list from the current items, read
+`reset_reason`, and save the returned cursor. After manager replacement,
+use the same state home and cmux instance. Use `resume` and resume reading
+from the saved cursor or bootstrap from current items.
+
+Run wait returns 0 for a batch, 124 with the current envelope at a deadline,
+130 on interruption, and 1 on CLI error. Attention can appear in a
+successful batch. Use `worker wait` for a single task. On worker exit 3 or
+124, read the saved task and diagnostic. On command execution failure,
+read the result.
+
+## Recover a routing stop
+
+Read the saved route decisions and predecessor evidence. Policy can skip
+confirmed preflight unavailability or retry or fall back after verified
+pre-delivery startup failure. Rate-limit fallback requires stopped and
+reconciled execution, verified unchanged quota scope, and an elapsed
+cooldown attested with `-cooldown-until`. Keep permissions and account
+scope intact. If inherited Codex continuity is unverified or the binding
+changed, confirm the intended account and refresh the preview.
+
+Use a new bounded brief for confirmed defect or review escalation. Start
+with `-replaces`, the policy-approved `-phase remediation` or
+`-phase review`, `-cause confirmed_defect` or `-cause review_escalation`,
+and `-because` with recorded evidence. Keep `-reviews` for a review
+transition. After interruption, use `resume` and `status` to check the
+predecessor and any claimed successor. Reconcile a claim in place.
+Uncertain delivery blocks replay. Use `-reconcile-delivery` only with
+evidence that resolves an unresolved routed brief.
+
+## Continue a native session
+
+Start fresh by default. For Codex or Claude Code, use
+`worker start RUN NEW -resume-from [RUN/]TASK` with the matching worktree
+and settings. Verify a quiescent reported or retired predecessor, a saved
+session receipt, the same worktree identity, branch, checkpoint, role and
+account. Use a brief distinct across the lineage after trimming outer
+whitespace. The lineage allows two continuations and a 30-minute idle
+limit. Preview the actual start and inspect `session.mode` and its reason.
+
+A reported Codex task can still hold its native session. Close the prior
+session and wait for process exit. Koryphos checks other recorded holders
+across runs. Without a recorded process identity, an explicitly missing
+terminal can clear the lock check. For `session_missing`, check the receipt,
+predecessor state and live holders. If the lock is live or unverifiable,
+`-fallback-fresh` can start a separate conversation before any uncertain
+delivery. Review work always starts fresh. `review_isolation` rejects
+reuse even with fallback. Keep native IDs and raw receipts private.
 
 ## Run a local check
 
@@ -74,7 +134,12 @@ and explicit authorization for any new execution.
 
 `koryphos analytics RUN` reads saved timing and coverage without reconciling
 the run. Check missing and invalid samples before comparing worker estimates
-with measured command durations. An unavailable value is unknown. Keep
+with measured command durations. Read `first_pass_acceptance` with its
+denominator, unknown and excluded counts. An initial candidate needs a
+conclusive full disposition before remediation or another candidate to
+count. Review `attribution` for recorded outcomes and retries. All five
+interactive harnesses leave attempt tokens, cached tokens and cost
+unavailable. Profile account quota describes account capacity. Keep
 the matching CLI for active runs and isolate newer command ledgers from
 older binaries.
 
@@ -95,7 +160,10 @@ koryphos resume parser-run
 koryphos status parser-run
 ```
 
-Use the original state home and cmux instance. For each uncertain task, verify the terminal, worker and Git checkout against the ledger. If the terminal ID is missing, resume binds a single match by name, worktree and harness. Verify the recovered identity and pending state before sending the original brief. Keep reservations until you can account for the worker.
+Use the original state home and cmux instance. If a sibling ledger is
+unreadable, use the bounded diagnostic to identify it and restore a valid
+private snapshot or repair access. Review budgets, routing and session
+checks can depend on sibling evidence. For each uncertain task, verify the terminal, worker and Git checkout against the ledger. If the terminal ID is missing, resume binds a single match by name, worktree and harness. Verify the recovered identity and pending state before sending the original brief. Keep reservations until you can account for the worker.
 
 For a lost terminal, check whether the recorded process is still alive. If a brief was submitted but has yet to start, retire refuses at the prompt. Check that the worker is not working, close the tab and wait for the process to exit. The first retire can fail because the process lives for several more seconds after tab closure. If the terminal is gone and process identity is absent, independently verify the worker stopped before using `-confirm-stopped` with retire.
 
@@ -110,19 +178,44 @@ koryphos worker start parser-run parser-new -replaces parser -tree ../parser -br
 
 ```sh
 koryphos worker result parser-run parser
-koryphos worker report parser-run parser
 ```
 
-Result waits up to five seconds for a response after a finished Codex or Claude Code turn. Use inspect for OpenCode and OpenCode Native screen text. For Antigravity, inspect the screen or check the native conversation. Verify the result against the actual work. Report can use a checked file via `-file`. After a verified exit, use `koryphos worker report RUN TASK -file FILE -confirm-stopped` for work the manager checked after an unfinished turn.
+Result waits up to five seconds for a response after a finished Codex or
+Claude Code turn. Use inspect for OpenCode and OpenCode Native screen text.
+For Antigravity, inspect the screen or check the native conversation.
+Verify the result, full commit and clean Git state before reporting.
+
+```sh
+reviewed_sha=$(git -C ../parser rev-parse --verify HEAD) &&
+  koryphos worker report parser-run parser -revision "$reviewed_sha"
+```
+
+Report can use a checked file via `-file`. After a verified exit, use
+`koryphos worker report RUN TASK -file FILE -confirm-stopped` for work the
+manager checked after an unfinished turn. This preserves uncertain delivery.
 
 After the report, start the reviewer in the same worktree with read-only access. `-reviews` links it to the task.
 
 ```sh
-koryphos worker start parser-run parser-review -reviews parser -tree ../parser -sandbox read-only -brief "$HOME/briefs/review.md"
+koryphos worker start parser-run parser-review -reviews parser -tree ../parser \
+  -sandbox read-only -fresh-session -review-scope full -candidate "$reviewed_sha" \
+  -brief "$HOME/briefs/review.md"
 ```
 
-Reuse the objective's existing rounds and decisions. See the [review brief](review-brief.md). Read the rounds, override reasons and accepted commit under `objectives` in status. Verify the report before accepting an exact commit.
+Wait for the reviewer, inspect its result and record its report. Reuse
+the objective's existing rounds and decisions. See the [review brief](review-brief.md).
+Read the rounds, override reasons and accepted commit under `objectives`
+in status. Verify the report before accepting an exact commit.
 
 ```sh
-koryphos worker review parser-run parser -revision "$reviewed_sha"
+koryphos worker review parser-run parser -revision "$reviewed_sha" \
+  -decision accept -reviewer parser-review -scope full -op-id demo-full-accept
 ```
+
+With confirmed blockers, record `changes-requested` with `-finding`
+for each confirmed finding. Use `inconclusive` or `escalate` when the
+evidence or decision requires it, and `exception` with `-rule` and
+`-reason` for an authorized exception. An operation ID replays the same
+payload only. To record a later targeted decision, publish the corrected
+candidate, charge the next round to the same objective and use a new
+operation ID. Keep acceptance drift visible in `status`.

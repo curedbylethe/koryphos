@@ -319,8 +319,12 @@ func AccountHomes() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return user.accountHomes(), nil
+}
+
+func (cfg config) accountHomes() []string {
 	homes := make(map[string]bool)
-	for _, path := range user.Accounts {
+	for _, path := range cfg.Accounts {
 		homes[path] = true
 		if canonical, err := filepath.EvalSymlinks(path); err == nil {
 			homes[canonical] = true
@@ -332,7 +336,7 @@ func AccountHomes() ([]string, error) {
 	}
 	sort.Strings(paths)
 	slices.SortStableFunc(paths, func(a, b string) int { return len(b) - len(a) })
-	return paths, nil
+	return paths
 }
 
 func readConfig(path string, project bool) (config, error) {

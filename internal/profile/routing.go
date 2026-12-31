@@ -351,6 +351,14 @@ type RoutePlan struct {
 	Explicit         bool        `json:"explicit_profile"`
 	Policy           RoutePolicy `json:"policy"`
 	Candidates       []Candidate `json:"candidates"`
+
+	accountHomes []string
+}
+
+// AccountHomes returns a copy of the configured account paths and canonical
+// targets captured when this route plan was resolved.
+func (p RoutePlan) AccountHomes() []string {
+	return slices.Clone(p.accountHomes)
 }
 
 // ResolveRoute computes the launch candidates and checks them without starting
@@ -385,6 +393,7 @@ func buildRoute(root string, request RouteRequest) (RoutePlan, error) {
 	plan := RoutePlan{
 		Category: category, Phase: phase, Policy: policy, Source: "default",
 		Routed: request.RequireRoutedTrust || user.isRouted(category, phase), Explicit: request.Profile != nil,
+		accountHomes: user.accountHomes(),
 	}
 	for _, node := range []string{"", category, phase, category + "/" + phase} {
 		if _, ok := user.policies[node]["max_attempts"]; ok {

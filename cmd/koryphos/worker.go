@@ -633,7 +633,7 @@ func (c cli) startCandidate(runID string, request runs.Reservation, selection ro
 			return nil, errors.New(check.Detail)
 		}
 	}
-	config, err := json.Marshal(sanitizeStoredSettings(settings))
+	config, err := json.Marshal(sanitizeStoredSettings(settings, selection.Plan.AccountHomes()))
 	if err != nil {
 		return nil, err
 	}

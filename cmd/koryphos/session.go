@@ -206,14 +206,14 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 			case candidate.SessionBinding() != task.Session.Binding.AccountBinding:
 				reason = runs.SessionSettingsChanged
 			}
-			if reason == "" && task.Session != nil && (task.Session.Mode == runs.SessionResumed || task.Session.Mode == runs.SessionFallbackFresh) {
-				if _, err := resolveSessionRoute(task); err != nil {
-					reason = runs.SessionSettingsChanged
-				}
-			}
 			if reason == "" && task.Session != nil && task.Session.Mode == runs.SessionResumed && task.Session.Binding.Harness == "codex" {
 				if state, _, lockBlocker := c.codexSessionLock(run, task.ID, task.Session.SessionID); state != "" {
 					reason, blocker = runs.SessionMissing, lockBlocker
+				}
+			}
+			if reason == "" && task.Session != nil && (task.Session.Mode == runs.SessionResumed || task.Session.Mode == runs.SessionFallbackFresh) {
+				if _, err := resolveSessionRoute(task); err != nil {
+					reason = runs.SessionSettingsChanged
 				}
 			}
 			if reason == "" {
@@ -492,12 +492,18 @@ func resolveSessionRoute(task *runs.Task) (profile.RoutePlan, error) {
 		}
 	}
 	if resolution := task.Session.Resolution; resolution != nil {
-		request.Category = resolution.Category
 		request.Phase, request.Invocation, request.Worker = resolution.Phase, resolution.Invocation, resolution.Worker
 		request.RequireRoutedTrust = resolution.RequireRoutedTrust
-		if resolution.ExplicitProfile {
-			profileName := resolution.Profile
-			request.Profile = &profileName
+		if resolution.PlanFingerprint == "" {
+			// v0.3.1 resolutions recorded overrides without selection intent or
+			// fingerprint; preserve the recorded producer profile and category.
+			request.Profile = &name
+		} else {
+			request.Category = resolution.Category
+			if resolution.ExplicitProfile {
+				profileName := resolution.Profile
+				request.Profile = &profileName
+			}
 		}
 	} else {
 		request.Profile = &name
@@ -589,15 +595,8 @@ func sessionOutputRedactor(private map[string]bool, lookupErr error) func(string
 	}
 }
 
-func sanitizeStoredGuidance(value string) string {
-	if value == "" {
-		return ""
-	}
-	homes, err := profile.AccountHomes()
-	if err != nil {
-		return "[redacted: incomplete account lookup]"
-	}
-	if len(homes) == 0 {
+func sanitizeGuidanceWithHomes(value string, homes []string) string {
+	if value == "" || len(homes) == 0 {
 		return value
 	}
 	pairs := make([]string, 0, 2*len(homes))
@@ -607,13 +606,15 @@ func sanitizeStoredGuidance(value string) string {
 	return strings.NewReplacer(pairs...).Replace(value)
 }
 
-func sanitizeStoredSettings(settings profile.Settings) profile.Settings {
-	settings.Guidance = sanitizeStoredGuidance(settings.Guidance)
+func sanitizeStoredSettings(settings profile.Settings, homes []string) profile.Settings {
+	settings.Guidance = sanitizeGuidanceWithHomes(settings.Guidance, homes)
 	return settings
 }
 
-func sanitizeStoredRouteDecisions(decisions []runs.RouteDecision) []runs.RouteDecision {
-	return publicRouteDecisions(decisions, sanitizeStoredGuidance)
+func sanitizeStoredRouteDecisions(decisions []runs.RouteDecision, homes []string) []runs.RouteDecision {
+	return publicRouteDecisions(decisions, func(value string) string {
+		return sanitizeGuidanceWithHomes(value, homes)
+	})
 }
 
 func guidanceRedactor(private map[string]bool, lookupErr error) func(string) string {

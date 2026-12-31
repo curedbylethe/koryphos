@@ -624,7 +624,7 @@ func routeAdmission(selection routeSelection, next routeContinuation, runID, tas
 		return nil
 	}
 	candidate := plan.Candidates[selection.index]
-	storedSettings := sanitizeStoredSettings(candidate.Settings)
+	storedSettings := sanitizeStoredSettings(candidate.Settings, plan.AccountHomes())
 	record := runs.RouteRecord{
 		Version: runs.RouteVersion, ID: runID + "/" + taskID, Category: plan.Category,
 		Phase: plan.Phase, Policy: plan.Policy, CandidateOrder: plan.Policy.Profiles,
@@ -653,7 +653,7 @@ func routeAdmission(selection routeSelection, next routeContinuation, runID, tas
 		record.Cause = "review_escalation"
 	}
 	record.EvidenceRef = next.evidence.Reference
-	return &runs.RouteAdmission{Record: record, Decisions: sanitizeStoredRouteDecisions(selection.Decisions),
+	return &runs.RouteAdmission{Record: record, Decisions: sanitizeStoredRouteDecisions(selection.Decisions, plan.AccountHomes()),
 		Previous: next.previous, Action: next.action, Evidence: next.evidence}
 }
 
@@ -665,7 +665,7 @@ func routeStop(runID string, selection routeSelection, dryRun, routed bool) (any
 		}
 	}
 	if !dryRun && routed {
-		if err := runs.LogRouteDecisions(runID, sanitizeStoredRouteDecisions(selection.Decisions)); err != nil {
+		if err := runs.LogRouteDecisions(runID, sanitizeStoredRouteDecisions(selection.Decisions, selection.Plan.AccountHomes())); err != nil {
 			return nil, err
 		}
 	}

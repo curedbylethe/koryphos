@@ -1634,3 +1634,172 @@ func TestSessionAdmissionLockFallbackRejectsMidCheckRouteChange(t *testing.T) {
 		t.Fatalf("admission fallback after route change = (%d, %q), launches=%d, sends=%d, task=%+v", code, stderr, launches, sends, task)
 	}
 }
+
+func TestSessionResumedLaunchRejectsRouteChangeDuringFinalLockCheck(t *testing.T) {
+	f := fixture(t, 3)
+	writeRouteFixture(t, "on_startup_failure = 'stop'", "")
+	path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "koryphos", "config.toml")
+	baseConfig, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.terminal.start = isolatedTestWorker
+	f.terminal.inspect = sample{state: "done", seq: "10"}.observe
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, nil
+	}
+	f.terminal.process = func(string) transport.ProcessIdentity {
+		return transport.ProcessIdentity{PID: 42, StartTime: "fixture"}
+	}
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return true, nil }
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+	deliverTurn(t, codexPayload(t, privateSession, "first", "completed implementation", "secret prompt"))
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+	writeProfileTestFile(t, f.brief, "distinct resumed brief\n", 0600)
+
+	launches, sends, checks := 0, 0, 0
+	f.terminal.start = func(name, pane, placement, cwd, harness string, argv []string) (transport.Terminal, error) {
+		launches++
+		return isolatedTestWorker(name, pane, placement, cwd, harness, argv)
+	}
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		sends++
+		return terminal, nil
+	}
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) {
+		checks++
+		if checks == 2 {
+			updated := strings.Replace(string(baseConfig), "model = 'first-model'", "model = 'first-model'\nguidance = 'Changed during second lock check'", 1)
+			if err := os.WriteFile(path, []byte(updated), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return true, nil
+	}
+	code, _, stderr := invoke(f.terminal, "worker", "start", "run", "new", "-brief", f.brief, "-category", "implementation", "-resume-from", "task")
+	task := mustTask(t, "new")
+	if checks != 2 || code != attentionExit || launches != 0 || sends != 0 || task.State != "failed" ||
+		task.Session.InvalidatedReason != runs.SessionSettingsChanged || !strings.Contains(stderr, "settings_changed") {
+		t.Fatalf("final lock-check drift = (%d, %q), checks=%d, launches=%d, sends=%d, task=%+v", code, stderr, checks, launches, sends, task)
+	}
+}
+
+func TestSessionLegacyV031PendingNamedProfileResolution(t *testing.T) {
+	f := sessionFixtureWithProfile(t, "read-only", `[profiles.engineer]
+sandbox = "read-only"
+effort = "high"
+`)
+	prevBrief := filepath.Join(filepath.Dir(f.brief), "prev-eng.md")
+	writeProfileTestFile(t, prevBrief, "initial engineer brief\n", 0600)
+	mustInvoke(t, f.terminal, "worker", "start", "run", "prev", "-brief", prevBrief, "-profile", "engineer", "-sandbox", "read-only")
+	payload := codexPayload(t, privateSession, "prev", "done", "initial engineer brief")
+	if err := receiveTurn([]string{os.Getenv("XDG_STATE_HOME"), "run", "prev", payload}, strings.NewReader("")); err != nil {
+		t.Fatal(err)
+	}
+	mustInvoke(t, f.terminal, "worker", "report", "run", "prev")
+	nextBrief := filepath.Join(filepath.Dir(f.brief), "pending-eng.md")
+	writeProfileTestFile(t, nextBrief, "pending engineer resume brief\n", 0600)
+
+	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		return transport.Terminal{ID: name, Name: name, Status: "blocked", Kind: "startup/trust"}, nil
+	}
+	code, _, stderr := invoke(f.terminal, "worker", "start", "run", "pending", "-brief", nextBrief, "-profile", "engineer", "-sandbox", "read-only", "-resume-from", "prev")
+	if code != attentionExit {
+		t.Fatalf("pending named-profile start = (%d, %q)", code, stderr)
+	}
+	// Strip new fields so SessionResolution matches the v0.3.1 schema.
+	if _, err := updateTask("run", "pending", func(task *runs.Task) error {
+		task.Session.Resolution.ExplicitProfile = false
+		task.Session.Resolution.Profile = ""
+		task.Session.Resolution.Category = ""
+		task.Session.Resolution.PlanFingerprint = ""
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pending := mustTask(t, "pending")
+	if _, err := resolveSessionRoute(pending); err != nil {
+		t.Fatalf("v0.3.1 pending named-profile resolveSessionRoute = %v", err)
+	}
+	sends := 0
+	f.terminal.inspect = sample{state: "idle", seq: "11"}.observe
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		sends++
+		return terminal, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "send", "run", "pending", "-brief", nextBrief)
+	if sends != 1 {
+		t.Fatalf("v0.3.1 pending named-profile sends = %d, want 1", sends)
+	}
+}
+
+func TestSessionSnapshotSanitizesStoredGuidanceAfterConfigRemoval(t *testing.T) {
+	canonical, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(canonical, alias); err != nil {
+		t.Fatal(err)
+	}
+	f := fixture(t, 3)
+	for _, key := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"} {
+		t.Setenv(key, "")
+	}
+	configPath := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "koryphos", "config.toml")
+	guidance := fmt.Sprintf("Prefer %s and %s for this run", alias, canonical)
+	writeProfileConfig(t, fmt.Sprintf(`[accounts]
+team = %q
+[profiles.engineer]
+account = "team"
+sandbox = "read-only"
+guidance = %q
+[categories]
+implementation = "engineer"
+[routing.implementation]
+max_attempts = 2
+`, alias, guidance))
+	f.terminal.start = isolatedTestWorker
+	f.terminal.inspect = sample{state: "done", seq: "10"}.observe
+	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, nil
+	}
+	f.terminal.process = func(string) transport.ProcessIdentity {
+		return transport.ProcessIdentity{PID: 42, StartTime: "fixture"}
+	}
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return true, nil }
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+	deliverTurn(t, codexPayload(t, privateSession, "engineer", "done", "secret prompt"))
+	mustInvoke(t, f.terminal, "worker", "report", "run", "task")
+	writeProfileTestFile(t, f.brief, "resume after config delete\n", 0600)
+
+	// Delete config and symlink between route resolution and reservation (during lock check).
+	removed := false
+	f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) {
+		if !removed {
+			removed = true
+			if err := os.Remove(configPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(alias); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false, nil
+	}
+	code, _, _ := invoke(f.terminal, "worker", "start", "run", "next", "-brief", f.brief, "-category", "implementation", "-resume-from", "task", "-fallback-fresh")
+	if code != attentionExit {
+		t.Fatalf("expected failed reservation after config deletion, got code %d", code)
+	}
+	ledger, err := runs.Load("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), alias) || strings.Contains(string(data), canonical) {
+		t.Fatalf("stored ledger exposed historical account paths after config removal: %s", data)
+	}
+}

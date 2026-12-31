@@ -22,6 +22,20 @@ func exportResult(t *testing.T, args ...string) resultEvidence {
 	if result.SchemaVersion != 1 || result.Run != "run" || result.Task != "task" {
 		t.Fatalf("wrong result identity: %+v", result)
 	}
+	var wire struct {
+		Usage map[string]string `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &wire); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"tokens": "unavailable", "cached_tokens": "unavailable", "cost": "unavailable",
+		"status": "unavailable", "coverage": "none",
+	} {
+		if got := wire.Usage[key]; got != want {
+			t.Errorf("result usage.%s = %q, want %q", key, got, want)
+		}
+	}
 	return result
 }
 
@@ -61,7 +75,11 @@ func TestResultInterruptedDispatchAndApproval(t *testing.T) {
 		!recovered.Timing.ReportedAt.IsZero() || !recovered.Timing.AcceptedAt.IsZero() {
 		t.Fatalf("recovered evidence = %+v", recovered)
 	}
-	if recovered.Usage != (resultUsage{"unavailable", "unavailable", "unavailable"}) || readResult(t).Text != text {
+	if recovered.Usage != (resultUsage{
+		Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+		Status: "unavailable", Coverage: "none", Basis: "unattributed_interactive_session",
+		Reason: "interactive_launch_has_no_attributed_usage_receipt",
+	}) || readResult(t).Text != text {
 		t.Fatalf("unexpected usage or response: %+v", recovered)
 	}
 
@@ -301,9 +319,26 @@ func TestResultExportsOtherProducerEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := exportResult(t)
-	if result.Producer.Kind != "command" || result.Producer.Harness != "" ||
+	if result.Producer.Kind != "command" || result.Producer.Harness != "" || result.Command != nil ||
 		result.Outcome.State != "failed" || result.Blockers.Message != "observed failure" ||
 		result.Response != nil || len(result.Artifacts) != 1 || result.Artifacts[0].Kind != "stderr" {
 		t.Fatalf("command result = %+v", result)
+	}
+	if result.Usage != (resultUsage{
+		Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+		Status: "unavailable", Coverage: "none", Basis: "command_unmeasured", Reason: "command_usage_not_measured",
+	}) {
+		t.Fatalf("command producer usage = %+v", result.Usage)
+	}
+}
+
+func TestResultNativeCommandUsage(t *testing.T) {
+	f := fixture(t, 1)
+	mustInvoke(t, f.terminal, "command", "run", "run", "task", "-tree", f.repo,
+		"-revision", f.revision, "-timeout", "8s", "-authorize", "--", "/usr/bin/true")
+	result := exportResult(t)
+	if result.Command == nil || result.Usage.Basis != "command_unmeasured" ||
+		result.Usage.Reason != "command_usage_not_measured" {
+		t.Fatalf("native command usage = %+v", result.Usage)
 	}
 }

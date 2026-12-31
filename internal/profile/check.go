@@ -5,18 +5,42 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
 
 type CheckResult struct {
-	Profile   string   `json:"profile"`
-	Settings  Settings `json:"settings"`
-	Inherited []string `json:"inherited"`
-	Checks    []Check  `json:"checks"`
+	Profile      string        `json:"profile"`
+	Settings     Settings      `json:"settings"`
+	Inherited    []string      `json:"inherited"`
+	Checks       []Check       `json:"checks"`
+	AccountQuota *AccountQuota `json:"account_quota,omitempty"`
+}
+
+type AccountQuota struct {
+	Scope  string       `json:"scope"`
+	Status string       `json:"status"`
+	Source string       `json:"source"`
+	Reason string       `json:"reason"`
+	Detail string       `json:"detail"`
+	Groups []QuotaGroup `json:"groups,omitempty"`
+}
+
+type QuotaGroup struct {
+	Name    string        `json:"name"`
+	Buckets []QuotaBucket `json:"buckets"`
+}
+
+type QuotaBucket struct {
+	ID                string   `json:"id"`
+	Window            string   `json:"window"`
+	RemainingFraction *float64 `json:"remaining_fraction,omitempty"`
+	ResetTime         string   `json:"reset_time,omitempty"`
 }
 
 type Check struct {
@@ -85,7 +109,77 @@ func CheckProfile(ctx context.Context, root, name string) (CheckResult, error) {
 			result.Checks[i].Status, result.Checks[i].Detail = unverified, "inherited from the harness"
 		}
 	}
+	switch {
+	case !found:
+		result.AccountQuota = &AccountQuota{Scope: "account_quota", Status: "unavailable",
+			Reason: "executable_missing", Detail: "account quota check requires the harness executable"}
+	case settings.Harness != "antigravity":
+		result.AccountQuota = &AccountQuota{Scope: "account_quota", Status: "unavailable",
+			Reason: "no_native_noninteractive_quota_probe", Detail: "account quota check is unavailable for this harness"}
+	default:
+		result.AccountQuota = checkAntigravityQuota(ctx, root, binary)
+	}
 	return result, nil
+}
+
+var (
+	quotaGroupName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
+	quotaBucketID  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$`)
+	quotaWindow    = regexp.MustCompile(`(?i)^([0-9]+(m|min|h|hr|d|w)|hourly|daily|weekly|monthly)$`)
+	quotaSensitive = regexp.MustCompile(`(?i)bearer|basic|token|secret|password|apikey|api_key|api-key|sk-|ghp_|gho_|ya29\.|aiza|xox|error|failed|unauthorized|forbidden|exception`)
+)
+
+func checkAntigravityQuota(parent context.Context, root, binary string) *AccountQuota {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	quota := &AccountQuota{Scope: "account_quota", Status: unverified, Source: "agy usage --json",
+		Reason: "probe_failed", Detail: "could not check account quota"}
+	data, err := checkCommand(ctx, root, binary, "", "--no-server", "usage", "--json").Output()
+	if err != nil || ctx.Err() != nil {
+		return quota
+	}
+	var reply struct {
+		Status  string
+		Command struct {
+			Name string
+			Data struct {
+				Groups []QuotaGroup
+			}
+		}
+	}
+	quota.Reason = "unrecognized_payload"
+	if json.Unmarshal(data, &reply) != nil || reply.Command.Name != "usage" {
+		return quota
+	}
+	if reply.Status == "ERROR" {
+		quota.Status, quota.Reason, quota.Detail = "unavailable", "unsupported_auth_or_account", "account quota is unavailable for this authentication or account"
+		return quota
+	}
+	if reply.Status != "SUCCESS" || reply.Command.Data.Groups == nil {
+		return quota
+	}
+	for _, group := range reply.Command.Data.Groups {
+		if !quotaGroupName.MatchString(group.Name) || quotaSensitive.MatchString(group.Name) || group.Buckets == nil {
+			return quota
+		}
+		for _, bucket := range group.Buckets {
+			if !quotaBucketID.MatchString(bucket.ID) || quotaSensitive.MatchString(bucket.ID) || !quotaWindow.MatchString(bucket.Window) {
+				return quota
+			}
+			if fraction := bucket.RemainingFraction; fraction != nil &&
+				(math.IsNaN(*fraction) || math.IsInf(*fraction, 0) || *fraction < 0 || *fraction > 1) {
+				return quota
+			}
+			if bucket.ResetTime != "" {
+				if _, err := time.Parse(time.RFC3339, bucket.ResetTime); err != nil {
+					return quota
+				}
+			}
+		}
+	}
+	quota.Status, quota.Reason, quota.Detail = ok, "", "account-level quota only; not per-attempt consumption or monetary cost"
+	quota.Groups = reply.Command.Data.Groups
+	return quota
 }
 
 func checkCommand(ctx context.Context, dir, binary, home string, args ...string) *exec.Cmd {

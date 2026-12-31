@@ -1,6 +1,7 @@
 package runs
 
 import (
+	"encoding/json"
 	"math"
 	"testing"
 	"time"
@@ -59,6 +60,9 @@ func TestAnalyticsOverlapAndCommandTime(t *testing.T) {
 		}}}},
 	}}
 	a := r.Analytics()
+	if a.Usage.Basis != "unattributed_interactive_session" || a.Usage.Reason != "interactive_launch_has_no_attributed_usage_receipt" {
+		t.Fatalf("mixed run usage = %+v", a.Usage)
+	}
 	requireDuration(t, a.LedgerWall, 20, 1, 0, 0)
 	requireExecution(t, a.Execution, 17, 10, 3, 4, 0, 0)
 	requireExecution(t, a.Workers.Execution, 14, 10, 2, 3, 0, 0)
@@ -78,6 +82,27 @@ func TestAnalyticsOverlapAndCommandTime(t *testing.T) {
 		t.Fatalf("producer groups = %+v", a.Groups)
 	}
 	requireExecution(t, a.Groups[1].Execution, 8, 8, 1, 2, 0, 0)
+}
+
+func TestAnalyticsUsageWithoutWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		name, basis, reason string
+		tasks               map[string]*Task
+	}{
+		{name: "empty", basis: "no_recorded_attempts", reason: "no_recorded_attempts"},
+		{name: "command only", basis: "command_unmeasured", reason: "command_usage_not_measured",
+			tasks: map[string]*Task{"gate": {Command: &CommandEvidence{}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Run{Tasks: tc.tasks}
+			if got := r.Analytics().Usage; got != (analyticsUsage{
+				Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+				Status: "unavailable", Coverage: "none", Basis: tc.basis, Reason: tc.reason,
+			}) {
+				t.Fatalf("run usage = %+v", got)
+			}
+		})
+	}
 }
 
 func TestAnalyticsCoverageAndLineage(t *testing.T) {
@@ -128,8 +153,31 @@ func TestAnalyticsCoverageAndLineage(t *testing.T) {
 		t.Errorf("out-of-window utilization = %+v", a.Utilization)
 	}
 	if a.FirstPass.Status != "unavailable" || a.FirstPass.Rate != nil || a.DependencyWait != "unavailable" ||
-		a.Usage != (analyticsUsage{"unavailable", "unavailable", "unavailable"}) {
+		a.Usage != (analyticsUsage{
+			Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+			Status: "unavailable", Coverage: "none", Basis: "unattributed_interactive_session",
+			Reason: "interactive_launch_has_no_attributed_usage_receipt",
+		}) {
 		t.Errorf("unavailable evidence = %+v", a)
+	}
+	data, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Usage map[string]string `json:"usage"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"tokens": "unavailable", "cached_tokens": "unavailable", "cost": "unavailable",
+		"status": "unavailable", "coverage": "none", "basis": "unattributed_interactive_session",
+		"reason": "interactive_launch_has_no_attributed_usage_receipt",
+	} {
+		if got := wire.Usage[key]; got != want {
+			t.Errorf("analytics usage.%s = %q, want %q", key, got, want)
+		}
 	}
 }
 

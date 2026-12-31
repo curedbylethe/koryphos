@@ -30,6 +30,10 @@ type analyticsUsage struct {
 	Tokens       string `json:"tokens"`
 	CachedTokens string `json:"cached_tokens"`
 	Cost         string `json:"cost"`
+	Status       string `json:"status"`
+	Basis        string `json:"basis"`
+	Reason       string `json:"reason"`
+	Coverage     string `json:"coverage"`
 }
 
 type workerAnalytics struct {
@@ -333,7 +337,10 @@ func (r *Run) Analytics() analytics {
 	result := analytics{
 		SchemaVersion: 1, Run: r.ID, Groups: []workerGroup{},
 		DependencyWait: "unavailable",
-		Usage:          analyticsUsage{Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable"},
+		Usage: analyticsUsage{
+			Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+			Status: "unavailable", Coverage: "none",
+		},
 	}
 	result.FirstPass, result.Attribution = r.analyticsAttribution()
 	window := interval{r.CreatedAt, r.UpdatedAt}
@@ -353,6 +360,14 @@ func (r *Run) Analytics() analytics {
 		} else {
 			recordWorker(task, &workers, groupFor)
 		}
+	}
+	switch {
+	case len(groups) > 0:
+		result.Usage.Basis, result.Usage.Reason = "unattributed_interactive_session", "interactive_launch_has_no_attributed_usage_receipt"
+	case len(r.Tasks) > 0:
+		result.Usage.Basis, result.Usage.Reason = "command_unmeasured", "command_usage_not_measured"
+	default:
+		result.Usage.Basis, result.Usage.Reason = "no_recorded_attempts", "no_recorded_attempts"
 	}
 	for key, group := range groups {
 		group.Execution = group.execution.summarize(workerElapsedBasis)

@@ -168,6 +168,10 @@ func TestProfileCheckMissingExecutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertChecks(t, result, []string{"failed", "unverified", "unverified", "unverified", "unverified"})
+	if quota := result.AccountQuota; quota == nil || quota.Scope != "account_quota" ||
+		quota.Status != "unavailable" || quota.Reason != "executable_missing" || quota.Source != "" || len(quota.Groups) != 0 {
+		t.Fatalf("missing executable quota = %+v", quota)
+	}
 	want := []string{"model", "effort", "speed", "account", "native_profile"}
 	if !reflect.DeepEqual(result.Inherited, want) {
 		t.Fatalf("inherited = %v; want %v", result.Inherited, want)

@@ -161,6 +161,10 @@ type resultUsage struct {
 	Tokens       string `json:"tokens"`
 	CachedTokens string `json:"cached_tokens"`
 	Cost         string `json:"cost"`
+	Status       string `json:"status"`
+	Basis        string `json:"basis"`
+	Reason       string `json:"reason"`
+	Coverage     string `json:"coverage"`
 }
 
 func attemptResult(runID, taskID string, args []string) (resultEvidence, error) {
@@ -201,7 +205,13 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 		Producer: evidence.Producer, Outcome: evidence.Outcome, Blockers: evidence.Blockers,
 		Timing: observedTiming(evidence.Timing), Revision: resultRevision{Reserved: reserved, Reported: evidence.ReportedRevision},
 		Artifacts: []runs.ArtifactReference{},
-		Usage:     resultUsage{Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable"},
+		Usage: resultUsage{
+			Tokens: "unavailable", CachedTokens: "unavailable", Cost: "unavailable",
+			Status: "unavailable", Coverage: "none",
+		},
+	}
+	if task.Command != nil {
+		result.Producer.Kind = "command"
 	}
 	brief := entry.Brief
 	var terminal terminalRecord
@@ -215,7 +225,6 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 			result.ReportedClaims = &resultClaims{Text: task.Report, Source: source}
 		}
 		if task.Command != nil {
-			result.Producer.Kind = "command"
 			result.Command = &task.Command.Execution
 			result.Outcome.State, result.Outcome.StaleFrom = task.State, task.StaleFrom
 			result.Blockers = runs.AttemptBlockers{Message: task.Blocker, StaleReason: task.StaleReason}
@@ -230,8 +239,16 @@ func attemptResult(runID, taskID string, args []string) (resultEvidence, error) 
 	if result.Producer.Kind == "" {
 		result.Producer.Kind = "worker"
 	}
-	if result.Producer.Kind == "worker" && result.Producer.Harness == "" {
-		result.Producer.Harness = responseHarness(task, terminal)
+	switch result.Producer.Kind {
+	case "command":
+		result.Usage.Basis, result.Usage.Reason = "command_unmeasured", "command_usage_not_measured"
+	case "worker":
+		result.Usage.Basis, result.Usage.Reason = "unattributed_interactive_session", "interactive_launch_has_no_attributed_usage_receipt"
+		if result.Producer.Harness == "" {
+			result.Producer.Harness = responseHarness(task, terminal)
+		}
+	default:
+		result.Usage.Basis, result.Usage.Reason = "unattributed_producer", "producer_usage_not_measured"
 	}
 	addArtifact := func(artifact runs.ArtifactReference) {
 		if run.ArtifactAvailable(artifact.Path) {

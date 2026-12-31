@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
+### Added
+
+- Run verification commands without an agent, inspect attempt results and timing, select profiles by category, and check the engineering setup. ([#36](https://github.com/curedbylethe/koryphos/pull/36)) by @curedbylethe
+- **Migration:** Keep the original CLI available for active runs. Use the new CLI for runs with command tasks. Older versions can discard new evidence when saving a ledger. Isolate trial state and defer shared category settings until 0.1.1 managers are retired. [v020.eng.html](https://github.com/user-attachments/files/37034399/v020.eng.html)
+
 ## [0.1.1] - 2026-12-30
 
 ### Other Changes

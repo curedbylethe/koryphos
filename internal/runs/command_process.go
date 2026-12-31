@@ -112,8 +112,7 @@ func superviseCommand(ctx context.Context, cmd *exec.Cmd, result *CommandExecuti
 			time.Sleep(commandGrace)
 		}
 	}
-	killErr := signalCommandGroup(pid, syscall.SIGKILL)
-	if killErr != nil {
+	if signalCommandGroup(pid, syscall.SIGKILL) != nil {
 		_ = cmd.Process.Kill()
 	}
 	done := make(chan error, 1)
@@ -147,7 +146,8 @@ func superviseCommand(ctx context.Context, cmd *exec.Cmd, result *CommandExecuti
 	for !commandGroupGone(pid) && time.Now().Before(deadline) {
 		time.Sleep(commandPoll)
 	}
-	return err == nil && killErr == nil && commandGroupGone(pid)
+	// macOS can return EPERM for a group with only an exited leader. Verify after Wait.
+	return err == nil && commandGroupGone(pid)
 }
 
 func contextFailure(ctx context.Context) string {

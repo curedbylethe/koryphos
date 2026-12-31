@@ -47,7 +47,33 @@ func (s *sessionFlags) admission(runID, replaces, brief string) (*runs.SessionAd
 	return &runs.SessionAdmission{Predecessor: ref, FallbackFresh: s.fallback, InstructionDigest: runs.InstructionDigest(brief)}, nil
 }
 
-func previewSession(run *runs.Run, request runs.Reservation, selection routeSelection) (any, error) {
+const codexPredecessorBlocker = "session_missing: predecessor Codex process is still running; close it before -resume-from or use -fallback-fresh"
+
+func (c cli) codexPredecessorRunning(run *runs.Run, predecessorRef string) bool {
+	refRunID, taskID, qualified := strings.Cut(predecessorRef, "/")
+	if _, err := runs.NormalizeTaskRef(run.ID, predecessorRef); !qualified || err != nil {
+		return true
+	}
+	if refRunID != run.ID {
+		other, err := runs.Load(refRunID)
+		if err != nil {
+			return true
+		}
+		run = other
+	}
+	prior := run.Tasks[taskID]
+	if prior == nil || prior.ConfiguredHarness() != "codex" {
+		return false
+	}
+	record, err := recordedTerminal(prior)
+	if err != nil || (record.PID == 0 && record.StartTime == "") || c.terminal.processGone == nil {
+		return false
+	}
+	gone, err := c.terminal.processGone(record.ProcessIdentity)
+	return err != nil || !gone
+}
+
+func (c cli) previewSession(run *runs.Run, request runs.Reservation, selection routeSelection) (any, error) {
 	candidate := selection.Plan.Candidates[selection.index]
 	config, err := json.Marshal(candidate.Settings)
 	if err != nil {
@@ -58,6 +84,14 @@ func previewSession(run *runs.Run, request runs.Reservation, selection routeSele
 	plan, err := run.PreviewSession(request)
 	if err != nil {
 		return nil, err
+	}
+	if plan.Mode == runs.SessionResumed && c.codexPredecessorRunning(run, plan.Predecessor) {
+		if !request.Session.FallbackFresh {
+			return nil, errors.New(codexPredecessorBlocker)
+		}
+		plan.Mode, plan.InvalidatedReason = runs.SessionFallbackFresh, runs.SessionMissing
+		plan.Reason = "predecessor_codex_process_running"
+		plan.ReuseCount, plan.ExpiresAt = 0, time.Time{}
 	}
 	type preview struct {
 		Predecessor       string                   `json:"predecessor,omitempty"`
@@ -86,6 +120,7 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 		}
 		isolated := isolatedSessionLaunch(task)
 		var reason runs.SessionInvalidation
+		var blocker string
 		if isolated {
 			var err error
 			reason, err = run.CheckSessionDispatch(task, time.Now().UTC())
@@ -98,6 +133,8 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 				reason = runs.SessionWorktreeChanged
 			case candidate.SessionBinding() != task.Session.Binding.AccountBinding:
 				reason = runs.SessionSettingsChanged
+			case task.Session != nil && task.Session.Mode == runs.SessionResumed && c.codexPredecessorRunning(run, task.Session.Predecessor):
+				reason, blocker = runs.SessionMissing, codexPredecessorBlocker
 			}
 			if reason == "" {
 				argv, err = candidate.WorkerCommandWithSession(task.Tree, task.Session.SessionID, receiver...)
@@ -125,7 +162,10 @@ func (c cli) launchSessionWorker(runID, taskID, pane, cwd string, dir *os.File, 
 			if task.Session.Mode == runs.SessionResumed {
 				task.InvalidateSession(reason)
 			}
-			task.State, task.Blocker = "failed", reason.Error()
+			if blocker == "" {
+				blocker = reason.Error()
+			}
+			task.State, task.Blocker = "failed", blocker
 			return nil
 		}
 		settings := candidate.Settings

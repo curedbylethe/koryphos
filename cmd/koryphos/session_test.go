@@ -121,6 +121,114 @@ func TestSessionResumeNewReceiverAndRedaction(t *testing.T) {
 	}
 }
 
+func TestSessionResumePredecessorProcess(t *testing.T) {
+	const blocker = "session_missing: predecessor Codex process is still running; close it before -resume-from or use -fallback-fresh"
+	for _, test := range []struct {
+		name     string
+		gone     bool
+		probeErr error
+		fallback bool
+		empty    bool
+	}{
+		{name: "running"},
+		{name: "running with fallback", fallback: true},
+		{name: "probe failed", probeErr: errors.New("probe failed")},
+		{name: "probe failed with fallback", probeErr: errors.New("probe failed"), fallback: true},
+		{name: "stopped", gone: true},
+		{name: "empty identity", empty: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := sessionFixture(t, "read-only")
+			identity := transport.ProcessIdentity{PID: 123, StartTime: "recorded start"}
+			if test.empty {
+				identity = transport.ProcessIdentity{}
+			}
+			if _, err := updateTask("run", "task", func(task *runs.Task) error {
+				record, err := recordedTerminal(task)
+				if err != nil {
+					return err
+				}
+				record.ProcessIdentity = identity
+				return storeTerminal(task, record)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			probes := 0
+			f.terminal.processGone = func(got transport.ProcessIdentity) (bool, error) {
+				probes++
+				if got != identity || test.empty {
+					t.Fatalf("unexpected process probe: %+v", got)
+				}
+				return test.gone, test.probeErr
+			}
+			var launches [][]string
+			f.terminal.start = func(name, pane, placement, cwd, harness string, argv []string) (transport.Terminal, error) {
+				launches = append(launches, slices.Clone(argv))
+				return isolatedTestWorker(name, pane, placement, cwd, harness, argv)
+			}
+			runID := "run"
+			if !test.gone {
+				runID = "other"
+				mustInvoke(t, f.terminal, "run", "create", runID)
+			}
+			args := []string{"worker", "start", runID, "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "run/task"}
+			if test.fallback {
+				args = append(args, "-fallback-fresh")
+			}
+			code, out, stderr := invoke(f.terminal, append(slices.Clone(args), "-dry-run")...)
+			wantMode := runs.SessionResumed
+			switch {
+			case test.fallback:
+				wantMode = runs.SessionFallbackFresh
+				if !strings.Contains(out, `"invalidated_reason":"session_missing"`) ||
+					!strings.Contains(out, `"reason":"predecessor_codex_process_running"`) {
+					t.Fatalf("fallback preview = %s", out)
+				}
+			case !test.gone && !test.empty:
+				if code != 1 || strings.TrimSpace(stderr) != blocker {
+					t.Fatalf("blocked preview = (%d, %q, %q)", code, out, stderr)
+				}
+				code, out, stderr = invoke(f.terminal, args...)
+				if code != attentionExit || strings.TrimSpace(stderr) != blocker {
+					t.Fatalf("blocked start = (%d, %q, %q)", code, out, stderr)
+				}
+				task, err := loadTask(runID, "new")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if task.State != "failed" || task.Session.InvalidatedReason != runs.SessionMissing ||
+					len(task.Terminal) != 0 || len(launches) != 0 || probes != 2 {
+					t.Fatalf("blocked launch = %s, %+v, terminal %s, launches %q, probes %d",
+						task.State, task.Session, task.Terminal, launches, probes)
+				}
+				return
+			}
+			mode := `"mode":"` + wantMode + `"`
+			if code != 0 || stderr != "" || !strings.Contains(out, mode) || len(launches) != 0 {
+				t.Fatalf("preview = (%d, %q, %q), launches %q", code, out, stderr, launches)
+			}
+			code, out, stderr = invoke(f.terminal, args...)
+			if code != 0 || stderr != "" || !strings.Contains(out, mode) || len(launches) != 1 {
+				t.Fatalf("start = (%d, %q, %q), launches %q", code, out, stderr, launches)
+			}
+			argv := launches[0]
+			if test.fallback {
+				if slices.Contains(argv, "resume") || slices.Contains(argv, privateSession) {
+					t.Fatalf("fresh fallback argv = %q", argv)
+				}
+			} else {
+				index := slices.Index(argv, "resume")
+				if index < 1 || filepath.Base(argv[index-1]) != "codex" || argv[len(argv)-1] != privateSession {
+					t.Fatalf("resume argv = %q", argv)
+				}
+			}
+			if !test.empty && probes != 2 {
+				t.Fatalf("process probes = %d, want 2", probes)
+			}
+		})
+	}
+}
+
 func TestSessionRedactionWithUnreadableSibling(t *testing.T) {
 	f := sessionFixture(t, "read-only")
 	const unknown = "undiscovered-native-session"

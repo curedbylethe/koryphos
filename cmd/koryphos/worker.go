@@ -517,7 +517,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		Attribution: attribution, NonReview: *nonReview,
 	}
 	if *dryRun {
-		return previewSession(run, reservation, selection)
+		return c.previewSession(run, reservation, selection)
 	}
 	if task := run.Tasks[taskID]; task != nil && task.Route != nil {
 		return nil, fmt.Errorf("task %q already has a launch claim. Use resume to reconcile its worker", taskID)

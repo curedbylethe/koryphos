@@ -397,23 +397,31 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 			return nil, err
 		}
 	}
-	argv, err := profile.Command(settings, worktree, "", receiver...)
-	if err != nil {
-		return nil, err
-	}
 	if *dryRun {
+		if _, err := profile.Command(settings, worktree, "", receiver...); err != nil {
+			return nil, err
+		}
 		return struct {
 			DryRun bool `json:"dry_run"`
 			profile.Settings
 			Inherited []string `json:"inherited"`
 		}{true, settings, settings.Inherited()}, nil
 	}
+	dir, cwd, err := runs.PinWorkerDirectory(worktree)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	argv, err := profile.WorkerCommand(settings, worktree, cwd, receiver...)
+	if err != nil {
+		return nil, err
+	}
 	targetPane, err := resolvePane(*pane)
 	if err != nil {
 		return nil, err
 	}
 	if settings.Harness == "antigravity" {
-		check := profile.CheckAntigravityModel(context.Background(), worktree, argv[0], settings.Model)
+		check := profile.CheckAntigravityModel(context.Background(), cwd, argv[0], settings.Model)
 		if check.Status != "ok" {
 			return nil, errors.New(check.Detail)
 		}
@@ -428,14 +436,19 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 			return nil, err
 		}
 	}
-	if _, err := runs.Reserve(runID, runs.Reservation{
+	reserved, err := runs.Reserve(runID, runs.Reservation{
 		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Config: config, Limit: settings.Concurrency,
 		Replaces: *replaces, Reviews: *reviews, OverBudget: *overBudget,
 		Producer: runs.AttemptProducer{Kind: "worker", Profile: *name, Harness: settings.Harness},
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
-	terminal, launchErr := c.terminal.start(workerName(runID, taskID), targetPane, settings.Placement, worktree, settings.Harness, argv)
+	var terminal transport.Terminal
+	launchErr := reserved.Tasks[taskID].VerifyWorkerDirectory(dir)
+	if launchErr == nil {
+		terminal, launchErr = c.terminal.start(workerName(runID, taskID), targetPane, settings.Placement, cwd, settings.Harness, argv)
+	}
 	task, err := c.recordLaunch(runID, taskID, terminal, launchErr)
 	if err != nil {
 		return nil, err

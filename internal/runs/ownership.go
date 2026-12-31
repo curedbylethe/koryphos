@@ -109,7 +109,15 @@ func legacyWorktreeIdentity(repo string, task *Task) (worktreeIdentity, error) {
 	return identity, nil
 }
 
-func (r *Run) checkTreeOwnership(tree, access string, command bool) (worktreeIdentity, error) {
+type ownershipCheck int
+
+const (
+	workerOwnership ownershipCheck = iota
+	commandReservation
+	commandAcceptance
+)
+
+func (r *Run) checkTreeOwnership(tree, access string, check ownershipCheck) (worktreeIdentity, error) {
 	identity, err := identifyWorktree(tree)
 	if err != nil {
 		return identity, fmt.Errorf("check ownership: %w", err)
@@ -127,7 +135,11 @@ func (r *Run) checkTreeOwnership(tree, access string, command bool) (worktreeIde
 			}
 			held := task.TreeIdentity
 			if held == (worktreeIdentity{}) {
-				if !sameRepo && !command && task.Command == nil {
+				if check == commandReservation && sameRepo && task.Command == nil {
+					conflict = fmt.Errorf("cannot establish persistent worktree identity: %w", worktreeHolder(run.ID, task))
+					continue
+				}
+				if !sameRepo && check == workerOwnership && task.Command == nil {
 					continue
 				}
 				var err error

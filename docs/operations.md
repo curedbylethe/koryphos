@@ -44,6 +44,10 @@ ID, keep its reservation until you can account for the worker.
 
 ## Recover an unconfirmed launch
 
+On macOS, Koryphos requires a verified volume path for the worker checkout
+and for native command launch. If the filesystem cannot supply that path,
+launch stops before the worker or command starts.
+
 If cmux created a worker but the launch timed out, run `koryphos resume RUN`.
 It looks for the exact generated worker name, worktree and harness. With one
 match it saves the terminal identity and leaves the original brief pending.

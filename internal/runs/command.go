@@ -121,7 +121,7 @@ func (task *Task) hasCleanCommandResult() bool {
 		result.Before.Tree == task.Tree && result.Before.Branch == task.Branch && result.Before.Status == "clean"
 }
 
-func (request CommandRequest) validate() (os.FileInfo, error) {
+func (request CommandRequest) validate() (*os.File, error) {
 	if !request.Authorized {
 		return nil, errors.New("-authorize is required for this invocation")
 	}
@@ -149,15 +149,39 @@ func (request CommandRequest) validate() (os.FileInfo, error) {
 			return nil, errors.New("command arguments must be valid UTF-8 without NUL and total at most 64 KiB")
 		}
 	}
-	return executable(request.Args[0])
+	return openCommandExecutable(request.Args[0])
 }
 
-func executable(path string) (os.FileInfo, error) {
-	info, err := os.Stat(path)
+func openCommandExecutable(path string) (*os.File, error) {
+	program, err := os.OpenFile(path, commandExecutableFlags, 0)
+	if err != nil {
+		return nil, errors.New("program must be an accessible regular executable")
+	}
+	if _, err := executableInfo(program); err != nil {
+		program.Close()
+		return nil, err
+	}
+	return program, nil
+}
+
+func executableInfo(program *os.File) (os.FileInfo, error) {
+	info, err := program.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 		return nil, errors.New("program must be an accessible regular executable")
 	}
 	return info, nil
+}
+
+func pinCommandExecutable(cmd *exec.Cmd, program *os.File) error {
+	info, err := executableInfo(program)
+	if err != nil {
+		return err
+	}
+	current, err := os.Stat(cmd.Path)
+	if err != nil || !os.SameFile(info, current) {
+		return errors.New("authorized program changed before spawn")
+	}
+	return setCommandExecutable(cmd, program, info)
 }
 
 func lockCommand(runID, taskID string) (string, *os.File, error) {
@@ -277,7 +301,7 @@ func reserveCommand(ctx context.Context, runID string, request CommandRequest) (
 		if actual.head != request.Revision {
 			return fmt.Errorf("requested revision %s does not match HEAD %s", request.Revision, actual.head)
 		}
-		identity, err := run.checkTreeOwnership(actual.root, writeAccess, true)
+		identity, err := run.checkTreeOwnership(actual.root, writeAccess, commandReservation)
 		if err != nil {
 			return err
 		}
@@ -332,6 +356,7 @@ func ExecuteCommand(ctx context.Context, runID string, request CommandRequest) (
 	if err != nil {
 		return nil, err
 	}
+	defer program.Close()
 	dir, lock, err := lockCommand(runID, request.ID)
 	if err != nil {
 		return nil, err
@@ -360,11 +385,10 @@ func ExecuteCommand(ctx context.Context, runID string, request CommandRequest) (
 	if before != (CommandGitEvidence{}) {
 		result.Before = before
 	}
-	current, programErr := executable(request.Args[0])
 	switch {
 	case ctx.Err() != nil:
 		result.Failure = contextFailure(ctx)
-	case err != nil || programErr != nil || !os.SameFile(program, current):
+	case err != nil:
 		result.Failure = "preflight"
 	}
 	if result.Failure != "" {
@@ -376,7 +400,7 @@ func ExecuteCommand(ctx context.Context, runID string, request CommandRequest) (
 		result.Failure, result.Cleanup = "setup", "confirmed"
 		return finishCommand(runID, task, result, nil)
 	}
-	streams, cleanup := runCommandProcess(ctx, runID, task, request, cwd, home, &result)
+	streams, cleanup := runCommandProcess(ctx, runID, task, request, cwd, program, home, &result)
 	if cleanup {
 		_ = os.RemoveAll(home)
 	}
@@ -408,8 +432,14 @@ func commandDirectory(task *Task, dir *os.File) (string, error) {
 	var path string
 	switch runtime.GOOS {
 	case "darwin":
-		// Hold the open directory through Start so the inode cannot be reused.
-		path = fmt.Sprintf("/.vol/%d/%d", uint32(identity.Device), identity.Inode)
+		info, err := dir.Stat()
+		if err != nil {
+			return "", err
+		}
+		if pinned, err := directoryIdentity(task.Tree, info); err != nil || pinned != identity {
+			return "", fmt.Errorf("pinned worktree directory could not be verified")
+		}
+		return volumePath(info)
 	case "linux":
 		// The forked child changes directory before exec closes this descriptor.
 		path = fmt.Sprintf("/proc/self/fd/%d", dir.Fd())
@@ -422,7 +452,7 @@ func commandDirectory(task *Task, dir *os.File) (string, error) {
 	return path, nil
 }
 
-func runCommandProcess(ctx context.Context, runID string, task *Task, request CommandRequest, cwd *os.File, home string, result *CommandExecution) ([]*commandStream, bool) {
+func runCommandProcess(ctx context.Context, runID string, task *Task, request CommandRequest, cwd, program *os.File, home string, result *CommandExecution) ([]*commandStream, bool) {
 	var streams []*commandStream
 	result.Cleanup = "confirmed" // Until Start succeeds there is no process to stop.
 	for range 2 {
@@ -452,6 +482,10 @@ func runCommandProcess(ctx context.Context, runID string, task *Task, request Co
 		return nil, true
 	}
 	cmd.Dir = dir
+	if err := pinCommandExecutable(cmd, program); err != nil {
+		result.Failure = "preflight"
+		return nil, true
+	}
 	started := time.Now()
 	execution, cancel := context.WithDeadline(ctx, started.Add(request.Timeout))
 	defer cancel()
@@ -566,7 +600,7 @@ func AcceptCommand(runID, taskID, revision string) (*Task, error) {
 		if task.State != "completed" || !task.hasCleanCommandResult() || revision != task.Start {
 			return errors.New("acceptance requires a completed successful clean execution and its exact revision")
 		}
-		if _, err := run.checkTreeOwnership(task.Tree, writeAccess, true); err != nil {
+		if _, err := run.checkTreeOwnership(task.Tree, writeAccess, commandAcceptance); err != nil {
 			return err
 		}
 		if _, err := probeCommand(context.Background(), run, task); err != nil {

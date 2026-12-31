@@ -111,6 +111,13 @@ func TestNativeCommandMovedOwnership(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "cannot establish worktree identity") {
 				t.Fatalf("worker admission with an ambiguous legacy branch: %v", err)
 			}
+			if owner == "worker" {
+				testGit(t, moved, "switch", "-c", "moved")
+				third := anotherRun(t, "third", repo, 1)
+				request := nativeRequest(t, "gate", moved, "/usr/bin/true")
+				_, err := reserveCommand(t.Context(), third.ID, request)
+				requireHolder(t, err, run.ID, "holder", "reserved")
+			}
 		})
 	}
 }
@@ -129,17 +136,23 @@ func TestNativeCommandReplacementBeforeSpawn(t *testing.T) {
 	}
 	task := reserved.Tasks[request.ID]
 	cwd := testCommandDirectory(t, task)
+	if err := task.VerifyWorkerDirectory(cwd); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := probeCommand(t.Context(), reserved, task); err != nil {
 		t.Fatal(err)
 	}
 	testGit(t, repo, "worktree", "move", original, moved)
 	testGit(t, repo, "worktree", "add", "-b", "replacement", original)
+	if err := task.VerifyWorkerDirectory(cwd); err == nil {
+		t.Fatal("worker launch accepted a substituted worktree")
+	}
 	testGit(t, original, "commit", "--allow-empty", "-m", "replacement revision")
 	replacement := nativeRequest(t, "replacement", original, "/usr/bin/true")
 	_, err = reserveCommand(t.Context(), other.ID, replacement)
 	requireHolder(t, err, run.ID, task.ID, "uncertain")
 	result := task.Command.Execution
-	streams, stopped := runCommandProcess(t.Context(), run.ID, task, request, cwd, t.TempDir(), &result)
+	streams, stopped := runCommandProcess(t.Context(), run.ID, task, request, cwd, testCommandExecutable(t, request.Args[0]), t.TempDir(), &result)
 	if len(streams) != 0 || !stopped || result.Failure != "preflight" || task.Command.PID != 0 {
 		t.Fatalf("replaced directory reached spawn: %+v, PID %d", result, task.Command.PID)
 	}
@@ -156,6 +169,9 @@ func TestNativeCommandPinnedDirectoryAcrossSpawn(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(original, "marker"), []byte(value), 0600); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(filepath.Join(original, "check"), []byte("#!/bin/sh\nprintf '"+value+":'\n/bin/cat marker\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	writeMarker("original")
 	identity, err := identifyWorktree(original)
@@ -168,15 +184,73 @@ func TestNativeCommandPinnedDirectoryAcrossSpawn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), "/bin/cat", "marker")
+	cmd := exec.CommandContext(t.Context(), filepath.Join(original, "check"))
 	cmd.Dir = dir
+	program := testCommandExecutable(t, cmd.Path)
+	if err := pinCommandExecutable(cmd, program); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Rename(original, moved); err != nil {
 		t.Fatal(err)
 	}
 	writeMarker("replacement")
-	if output, err := cmd.Output(); err != nil || string(output) != "original" {
-		t.Fatalf("spawn used the wrong directory: %q, %v", output, err)
+	if err := pinCommandExecutable(exec.Command(filepath.Join(original, "check")), program); err == nil {
+		t.Fatal("preflight accepted a substituted program")
 	}
+	if output, err := cmd.Output(); err != nil || string(output) != "original:original" {
+		t.Fatalf("spawn used the wrong program or directory: %q, %v", output, err)
+	}
+}
+
+func TestNativeCommandPinnedBinaryAcrossSpawn(t *testing.T) {
+	const child = "KORYPHOS_TEST_PRINT_ARGV0"
+	if os.Getenv(child) == "1" {
+		_, _ = os.Stdout.WriteString(os.Args[0])
+		os.Exit(0)
+	}
+	bin := filepath.Join(testRepo(t), "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	binary, replacement := filepath.Join(bin, "check"), filepath.Join(bin, "replacement")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binary, data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replacement, []byte("#!/bin/sh\nprintf replacement\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestNativeCommandPinnedBinaryAcrossSpawn$")
+	cmd.Env = append(os.Environ(), child+"=1")
+	if err := pinCommandExecutable(cmd, testCommandExecutable(t, binary)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(binary, filepath.Join(bin, "original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, binary); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := cmd.Output(); err != nil || string(output) != binary {
+		t.Fatalf("pinned binary output = %q, %v; want original argv[0] %q", output, err, binary)
+	}
+}
+
+func testCommandExecutable(t *testing.T, path string) *os.File {
+	t.Helper()
+	program, err := openCommandExecutable(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { program.Close() })
+	return program
 }
 
 func testCommandDirectory(t *testing.T, task *Task) *os.File {
@@ -209,6 +283,7 @@ func TestNativeCommandSupervisionDuringLedgerContention(t *testing.T) {
 			}
 			task := reserved.Tasks[request.ID]
 			cwd := testCommandDirectory(t, task)
+			program := testCommandExecutable(t, request.Args[0])
 			lock, err := lockRun(run.dir)
 			if err != nil {
 				t.Fatal(err)
@@ -216,7 +291,7 @@ func TestNativeCommandSupervisionDuringLedgerContention(t *testing.T) {
 			result := task.Command.Execution
 			finished := make(chan bool, 1)
 			go func() {
-				_, stopped := runCommandProcess(ctx, run.ID, task, request, cwd, home, &result)
+				_, stopped := runCommandProcess(ctx, run.ID, task, request, cwd, program, home, &result)
 				finished <- stopped
 			}()
 			defer func() {
@@ -266,7 +341,7 @@ func TestNativeCommandPIDPublicationFailure(t *testing.T) {
 	task := reserved.Tasks[request.ID]
 	cwd := testCommandDirectory(t, task)
 	result := task.Command.Execution
-	streams, stopped := runCommandProcess(t.Context(), run.ID, task, request, cwd, t.TempDir(), &result)
+	streams, stopped := runCommandProcess(t.Context(), run.ID, task, request, cwd, testCommandExecutable(t, request.Args[0]), t.TempDir(), &result)
 	if err := os.Chmod(lockPath, 0600); err != nil {
 		t.Fatal(err)
 	}

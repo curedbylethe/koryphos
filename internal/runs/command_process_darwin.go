@@ -2,8 +2,21 @@ package runs
 
 import (
 	"errors"
+	"os"
+	"os/exec"
 	"syscall"
 )
+
+const commandExecutableFlags = syscall.O_EVTONLY | syscall.O_NONBLOCK
+
+func setCommandExecutable(cmd *exec.Cmd, _ *os.File, info os.FileInfo) error {
+	path, err := volumePath(info)
+	if err != nil {
+		return err
+	}
+	cmd.Path = path
+	return nil
+}
 
 func watchCommand(pid int) (func() (bool, error), func(), error) {
 	fd, err := syscall.Kqueue()

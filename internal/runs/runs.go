@@ -142,7 +142,7 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 		return err
 	}
 	access := configuredAccess(config)
-	identity, err := r.checkTreeOwnership(actual.root, access, false)
+	identity, err := r.checkTreeOwnership(actual.root, access, workerOwnership)
 	if err != nil {
 		return err
 	}

@@ -352,6 +352,7 @@ func opencodeConfigArg(t *testing.T, argv []string) map[string]any {
 
 func TestCommandOpenCodeManaged(t *testing.T) {
 	dir := t.TempDir()
+	pinned := t.TempDir()
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
 	for _, harness := range []string{"opencode", "opencode-native"} {
@@ -362,14 +363,24 @@ func TestCommandOpenCodeManaged(t *testing.T) {
 		if want := []string{binary, dir}; err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s legacy Command = %v, %v; want %v", harness, got, err, want)
 		}
+		worker, err := WorkerCommand(Settings{Harness: harness}, dir, pinned)
+		if want := []string{binary, pinned}; err != nil || !reflect.DeepEqual(worker, want) {
+			t.Fatalf("%s worker Command = %v, %v; want %v", harness, worker, err, want)
+		}
 
-		got, err = Command(Settings{Harness: harness, Model: "provider/model", Effort: "max", Sandbox: "read-only"}, dir, "")
+		settings := Settings{Harness: harness, Model: "provider/model", Effort: "max", Sandbox: "read-only"}
+		got, err = Command(settings, dir, "")
 		if err != nil {
 			t.Fatalf("%s managed Command error = %v", harness, err)
 		}
 		config := opencodeConfigArg(t, got)
 		if got[3] != binary || got[5] != dir {
 			t.Fatalf("%s managed argv = %q", harness, got)
+		}
+		worker, err = WorkerCommand(settings, dir, pinned)
+		got[5] = pinned
+		if err != nil || !reflect.DeepEqual(worker, got) {
+			t.Fatalf("%s managed worker Command = %q, %v; want %q", harness, worker, err, got)
 		}
 		if config["model"] != "provider/model" || config["default_agent"] != "koryphos-worker" {
 			t.Fatalf("%s config root = %v", harness, config)

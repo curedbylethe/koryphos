@@ -172,8 +172,8 @@ func (c cli) followUp(runID string, task *runs.Task, next int, brief, overBudget
 		return nil, errors.New("verify the previous submission before a follow-up")
 	}
 	observed, inspectErr := c.observe(record)
-	currentRecord := withObservation(task, record, observed, inspectErr)
-	if inspectErr != nil || currentRecord.Status != "idle" || !turnOver(currentRecord.Turn) {
+	currentRecord, accepted := observeSample(task, record, observed, inspectErr)
+	if !accepted || inspectErr != nil || currentRecord.Status != "idle" || !turnOver(currentRecord.Turn) {
 		saved, err := recordObservation(runID, task, record, observed, inspectErr, "")
 		if err != nil {
 			return nil, err
@@ -305,7 +305,11 @@ func (c cli) reportTerminal(previous *runs.Task, confirmStopped bool) (terminalR
 	if record.Status != "exited" {
 		var observed transport.Terminal
 		observed, inspectErr = c.observe(record)
-		record = withObservation(previous, record, observed, inspectErr)
+		var accepted bool
+		record, accepted = observeSample(previous, record, observed, inspectErr)
+		if !accepted {
+			return record, errors.New("terminal observation is stale")
+		}
 	}
 	switch {
 	case confirmStopped:

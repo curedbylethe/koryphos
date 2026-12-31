@@ -312,11 +312,6 @@ func sameJSON(a, b json.RawMessage) bool {
 	return json.Compact(&left, a) == nil && json.Compact(&right, b) == nil && bytes.Equal(left.Bytes(), right.Bytes())
 }
 
-func withObservation(task *runs.Task, record terminalRecord, observed transport.Terminal, err error) terminalRecord {
-	next, _ := observeSample(task, record, observed, err)
-	return next
-}
-
 // observeSample rejects observations older than the last verified root status.
 func observeSample(task *runs.Task, record terminalRecord, observed transport.Terminal, err error) (terminalRecord, bool) {
 	switch {

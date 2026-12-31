@@ -358,13 +358,16 @@ func (c cli) inspectContext(ctx context.Context, t Terminal, pending bool) (Term
 	if err := t.validate(); err != nil {
 		return t, errors.Join(ErrIdentity, err)
 	}
-	var record terminalRecord
+	var record *terminalRecord
 	if err := c.readJSONContext(ctx, &record, "terminal", t.ID, "show"); err != nil {
 		var exit *exec.ExitError
 		if errors.Is(err, ErrIdentity) && errors.As(err, &exit) && exit.Exited() {
 			err = fmt.Errorf("%w: %w", ErrTerminalMissing, err)
 		}
 		return t, err
+	}
+	if record == nil {
+		return t, fmt.Errorf("%w: null cmux show record for %q", ErrProtocol, t.ID)
 	}
 	// cmux can retain the terminal record after closing its last tab.
 	if record.ID == t.ID && record.Tab == "" && record.Tabs != nil && len(record.Tabs) == 0 {

@@ -538,6 +538,49 @@ func TestWorkerObserversRejectSequenceRegressionAfterReceipt(t *testing.T) {
 	}
 }
 
+func TestObserveStaleWorkerEligibility(t *testing.T) {
+	for _, action := range []string{"retire", "report", "send"} {
+		t.Run(action, func(t *testing.T) {
+			f := submittedFixture(t)
+			if _, err := updateTask("run", "task", func(task *runs.Task) error {
+				record, err := recordedTerminal(task)
+				if err != nil {
+					return err
+				}
+				record.Status, record.State, record.Sequence, record.Turn = "idle", "done", "20", finished
+				record.ProcessIdentity = testProcess
+				return storeTerminal(task, record)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			before := mustTask(t, "task")
+			f.terminal.inspect = sample{state: "working", seq: "15"}.observe
+			f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return false, nil }
+			args := []string{"worker", action, "run", "task"}
+			switch action {
+			case "retire":
+				args = append(args, "-reason", "replacement")
+			case "report":
+				args = append(args, "-file", f.brief)
+			case "send":
+				args = append(args, "-next", "2", "-brief", nextBrief(t, f.brief, 2))
+			}
+			code, _, stderr := invoke(f.terminal, args...)
+			if after := mustTask(t, "task"); code != 1 || !reflect.DeepEqual(before, after) {
+				t.Fatalf("stale observation = exit %d, stderr %q, task state/attempt %s/%d -> %s/%d",
+					code, stderr, before.State, before.Attempt, after.State, after.Attempt)
+			}
+			if action == "retire" {
+				f.terminal.processGone = func(transport.ProcessIdentity) (bool, error) { return true, nil }
+				mustInvoke(t, f.terminal, args...)
+				if got := mustTask(t, "task").State; got != "retired" {
+					t.Fatalf("verified process exit left task %s", got)
+				}
+			}
+		})
+	}
+}
+
 func TestRunEventsReceiptReplayAfterInterruption(t *testing.T) {
 	f := submittedFixture(t)
 	receipt := codexPayload(t, "session", "one", "answer", "secret prompt")
@@ -742,6 +785,19 @@ func TestRunWaitReportsPermanentProbeFailure(t *testing.T) {
 		code, _, stderr := invoke(api, "run", "wait", "run", "-timeout", "500ms")
 		if code != 1 || attempts.Load() != 1 || !strings.Contains(stderr, "decode cmux") {
 			t.Fatalf("protocol failure = exit %d, attempts %d, stderr %q", code, attempts.Load(), stderr)
+		}
+	})
+	t.Run("null terminal show", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "null-cmux")
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n[ \"$4\" = show ] || exit 2\nprintf 'null\\n'\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CMUX_TUI_CLI", path)
+		before := mustTask(t, "worker")
+		code, _, stderr := invoke(systemTerminal, "run", "wait", "run", "-timeout", "500ms")
+		if after := mustTask(t, "worker"); code != 1 || !strings.Contains(stderr, "null") || !reflect.DeepEqual(before, after) {
+			t.Fatalf("null terminal show = exit %d, stderr %q, task state %s -> %s",
+				code, stderr, before.State, after.State)
 		}
 	})
 }

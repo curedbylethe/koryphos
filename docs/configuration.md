@@ -131,14 +131,25 @@ Koryphos enforces bounds in the order shown for `effort` above, from lowest
 to highest, and rejects a minimum above the maximum. With either bound set,
 set an explicit effective `effort` in the profile or pass `-effort` or
 `-worker-effort` on launch. Koryphos rejects inherited harness effort and
-any effective value outside the bounds. For `opencode`, `opencode-native`
-and `antigravity`, use advisory guidance. Koryphos rejects bounds for those
-harnesses because they have no defined effort ordering.
+any effective value outside the bounds. Model overrides still use the selected
+profile's bounds. Koryphos checks those bounds against the effective harness.
+For `opencode`, `opencode-native` and `antigravity`, use advisory guidance.
+Koryphos rejects bounds for those harnesses because they have no defined effort
+ordering.
 
 Write `guidance` as preference data for choosing a profile and effort.
 Keep credentials, account paths, and other sensitive data out of `guidance`.
 Koryphos never executes it, treats it as authorization, injects it into a
 worker brief or harness arguments, or lets it override enforced settings.
+Guidance applies to the model and harness named in the user profile. A model
+without a named harness uses the default harness. Guidance without a model is
+model-independent. Guidance without either setting is generic across harnesses.
+
+If a project setting or CLI flag changes the effective model or harness
+outside that scope, the JSON settings include
+`guidance_applicability_uncertain: true`. In that case, use other evidence to
+choose a model or reduce effort. Changing effort alone does not set the flag.
+
 The following user-file example shows illustrative user preferences for
 work on a familiar package.
 
@@ -163,8 +174,9 @@ The `effort_policy` object shows `enforced`, `ordered_levels`,
 expose `minimum_effort`, `maximum_effort`, `guidance`, `effort_policy`
 and `guidance_advisory`. Use `koryphos doctor -profile NAME`,
 `koryphos profiles route` or `worker start` with `-dry-run` as appropriate.
-Changing guidance or either bound changes `route.preview_token`. Refresh
-and review the preview before starting with `-route-token`.
+Changing guidance, its applicability, or either bound changes
+`route.preview_token`. Refresh and review the preview before starting with
+`-route-token`.
 
 ## Select a profile by category
 

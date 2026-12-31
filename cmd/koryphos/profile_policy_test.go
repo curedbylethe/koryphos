@@ -42,6 +42,7 @@ func TestProfileGuidanceInspection(t *testing.T) {
 team = %q
 [profiles.engineer]
 account = 'team'
+model = 'configured-model'
 sandbox = 'read-only'
 effort = 'high'
 minimum_effort = 'medium'
@@ -73,7 +74,7 @@ guidance = '''%s'''
 	}
 	assertPolicy := func(settings profile.Settings, policy profile.EffortPolicy, advisory bool) {
 		t.Helper()
-		if settings.Guidance != guidance || settings.Effort != "high" || settings.Sandbox != "read-only" ||
+		if settings.Guidance != guidance || settings.GuidanceApplicabilityUncertain || settings.Effort != "high" || settings.Sandbox != "read-only" ||
 			settings.Account != "team" || settings.Concurrency != 2 || !advisory || !policy.Enforced ||
 			policy.MinimumEffort != "medium" || policy.MaximumEffort != "high" || !slices.Contains(policy.OrderedLevels, "medium") {
 			t.Fatalf("settings or policy = %+v, %+v, advisory=%t", settings, policy, advisory)
@@ -102,6 +103,33 @@ guidance = '''%s'''
 			t.Fatalf("candidate did not match selected preview: %+v", candidate)
 		}
 	}
+	projectPath := filepath.Join(f.repo, ".koryphos.toml")
+	writeProfileTestFile(t, projectPath, "[profiles.engineer]\nmodel = 'project-model'\n", 0600)
+	read(&details, "profiles", "list", "-details")
+	read(&doctor, "doctor", "-profile", "engineer")
+	for _, settings := range []profile.Settings{details[1].Settings, doctor.Settings} {
+		if !settings.GuidanceApplicabilityUncertain || settings.Model != "project-model" || settings.Guidance != guidance {
+			t.Fatalf("expected uncertain guidance on the project model: %+v", settings)
+		}
+	}
+
+	override := []string{"-profile", "engineer", "-model", "invocation-model", "-worker-model", "worker-model", "-effort", "medium"}
+	read(&route, append([]string{"profiles", "route"}, override...)...)
+	read(&dry, append([]string{"worker", "start", "run", "task", "-brief", f.brief, "-dry-run"}, override...)...)
+	for _, preview := range []routePreview{route, dry} {
+		candidate := preview.Route.Plan.Candidates[0]
+		if preview.Settings != candidate.Settings || preview.Model != "worker-model" || preview.Effort != "medium" ||
+			!preview.GuidanceApplicabilityUncertain || preview.Guidance != guidance ||
+			!candidate.EffortPolicy.Enforced || candidate.EffortPolicy.MinimumEffort != "medium" ||
+			preview.Route.Token == "" || preview.Route.Token != route.Route.Token {
+			t.Fatalf("expected uncertain guidance with profile bounds in preview: %+v", preview)
+		}
+	}
+	code, _, stderr = invoke(f.terminal, "profiles", "route", "-profile", "engineer", "-model", "invocation-model", "-effort", "low")
+	if code != 1 || !strings.Contains(stderr, "below minimum_effort") {
+		t.Fatalf("model override bypassed effort bounds: (%d, %q)", code, stderr)
+	}
+
 	for _, command := range [][]string{
 		{"profiles", "list", "-details"},
 		{"doctor", "-profile", "engineer"},
@@ -445,6 +473,9 @@ max_attempts = 2
 		}
 	}
 	for _, mutate := range []func(*profile.Candidate){
+		func(c *profile.Candidate) {
+			c.Settings.GuidanceApplicabilityUncertain = true
+		},
 		func(c *profile.Candidate) {
 			c.Sources = maps.Clone(c.Sources)
 			c.Sources["guidance"] = "changed"

@@ -177,3 +177,38 @@ sandbox = 'plan'
 		t.Fatalf("legacy settings = %s, %v", out, err)
 	}
 }
+
+func TestGuidanceApplicability(t *testing.T) {
+	const advice = "Use medium for bounded work."
+	model := Settings{Model: "model-a", Guidance: advice}
+	harness := Settings{Harness: "codex", Guidance: advice}
+	generic := Settings{Guidance: advice}
+	otherModel := Settings{Model: "model-b"}
+	otherHarness := Settings{Harness: "claude"}
+	for _, tc := range []struct {
+		name                              string
+		user, project, invocation, worker Settings
+		uncertain                         bool
+	}{
+		{"project model change", model, otherModel, Settings{}, Settings{}, true},
+		{"invocation model change", model, Settings{}, otherModel, Settings{}, true},
+		{"worker model change", model, Settings{}, Settings{Model: "model-a"}, otherModel, true},
+		{"worker restores configured model", model, otherModel, otherModel, Settings{Model: "model-a"}, false},
+		{"same model and default harness", model, Settings{}, Settings{Model: "model-a", Harness: "codex", Effort: "medium"}, Settings{}, false},
+		{"project harness change against default", model, otherHarness, Settings{}, Settings{}, true},
+		{"invocation harness change", harness, Settings{}, otherHarness, Settings{}, true},
+		{"worker harness change", harness, Settings{}, Settings{Harness: "codex"}, otherHarness, true},
+		{"harness-only guidance survives model change", harness, otherModel, Settings{}, Settings{}, false},
+		{"fully generic guidance survives both changes", generic, otherHarness, otherModel, Settings{}, false},
+		{"without guidance", Settings{Model: "model-a"}, otherModel, otherHarness, Settings{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := config{Profiles: map[string]Settings{defaultName: tc.user}}
+			project := config{Profiles: map[string]Settings{defaultName: tc.project}}
+			s, err := resolveSettings(defaultName, user, project, tc.invocation, tc.worker, nil)
+			if err != nil || s.Guidance != tc.user.Guidance || s.GuidanceApplicabilityUncertain != tc.uncertain {
+				t.Fatalf("resolved settings = %+v, %v; want uncertainty %t", s, err, tc.uncertain)
+			}
+		})
+	}
+}

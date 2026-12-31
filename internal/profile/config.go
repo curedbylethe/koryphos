@@ -36,6 +36,8 @@ type Settings struct {
 	MinimumEffort string `json:"minimum_effort,omitempty" toml:"minimum_effort"`
 	MaximumEffort string `json:"maximum_effort,omitempty" toml:"maximum_effort"`
 	Guidance      string `json:"guidance,omitempty" toml:"guidance"`
+
+	GuidanceApplicabilityUncertain bool `json:"guidance_applicability_uncertain,omitempty" toml:"-"`
 }
 
 // Example is a user configuration using the built-in profile name.
@@ -188,6 +190,15 @@ func resolveSettings(name string, user, project config, invocation, worker Setti
 		}
 	}
 	s = defaults
+	if userSettings.Guidance != "" {
+		// A configured model belongs to its profile's harness, including the default harness.
+		guidanceHarness := userSettings.Harness
+		if userSettings.Model != "" {
+			guidanceHarness = userSettings.withHarnessDefaults().Harness
+		}
+		s.GuidanceApplicabilityUncertain = (guidanceHarness != "" && guidanceHarness != s.Harness) ||
+			(userSettings.Model != "" && userSettings.Model != s.Model)
+	}
 	if oneOf(userSettings.Sandbox, "read-only", "plan") &&
 		projectSettings.Sandbox != "" && projectSettings.Sandbox != userSettings.Sandbox {
 		return s, fmt.Errorf("project profile %q sandbox %q weakens the user sandbox setting. Use %q or omit sandbox", name, projectSettings.Sandbox, userSettings.Sandbox)

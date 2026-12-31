@@ -73,7 +73,12 @@ func (c cli) worker(action, runID, taskID string, args []string) (any, error) {
 			if digest != runs.InstructionDigest(brief) {
 				return nil, errors.New("brief differs from the reserved brief")
 			}
-			return c.dispatchReservedBrief(runID, task)
+			if task.Route.ReservedBriefDigest != "" {
+				return c.dispatchReservedBrief(runID, task)
+			}
+		}
+		if task.Route != nil && task.Attempt == 1 && task.Handoff != nil && task.Handoff.Route != nil {
+			return nil, errors.New("cannot verify the legacy routing handoff in the reserved brief. Use worker retire and start a replacement")
 		}
 		prepared, err := prepareRecordedBrief(task, brief)
 		if err != nil {
@@ -159,15 +164,17 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 	if err != nil {
 		return nil, err
 	}
+	digest := runs.InstructionDigest(instruction)
 	for attempt := 1; attempt <= task.Attempt; attempt++ {
-		if attempt < task.Attempt && task.Attempts[attempt].Brief == "" {
-			continue // Older versions did not record it.
+		repeated := task.InstructionDigestForAttempt(attempt) == digest
+		if !repeated && (attempt == task.Attempt || task.Attempts[attempt].Brief != "") {
+			earlier, err := attemptBrief(task, attempt)
+			if err != nil {
+				return nil, fmt.Errorf("cannot rule out a repeated brief: %w. Use worker retire and start a replacement", err)
+			}
+			repeated = earlier == strings.TrimSpace(brief)
 		}
-		earlier, err := attemptBrief(task, attempt)
-		if err != nil {
-			return nil, fmt.Errorf("cannot rule out a repeated brief: %w. Use worker retire and start a replacement", err)
-		}
-		if earlier == strings.TrimSpace(brief) {
+		if repeated {
 			return nil, fmt.Errorf("brief is identical to the brief of attempt %d. Use worker wait to check that attempt, or say in the new brief why the work continues", attempt)
 		}
 	}
@@ -206,7 +213,7 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 		if err := run.FollowUp(current, brief, overBudget); err != nil {
 			return err
 		}
-		current.SaveInstructionDigest(runs.InstructionDigest(instruction))
+		current.SaveInstructionDigest(digest)
 		entry := current.Attempts[current.Attempt]
 		entry.Evidence.ReservedRevision = revision
 		current.SaveAttempt(current.Attempt, entry)
@@ -354,6 +361,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	cause := set.String("cause", "", "recorded routing outcome or review_escalation")
 	because := set.String("because", "", "evidence reference for the routing outcome")
 	cooldown := set.String("cooldown-until", "", "manager-confirmed cooldown end and unchanged quota scope for rate_limit_reached (RFC3339)")
+	reconciliation := set.String("reconcile-delivery", "", "evidence reference confirming the original brief's unresolved delivery has been reconciled")
 	token := set.String("route-token", "", "require the same decision as this preview token")
 	var deps []string
 	afterFlag(set, &deps)
@@ -394,7 +402,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	if common != run.Repo {
 		return nil, errors.New("worker tree belongs to a different Git repository")
 	}
-	next, err := c.routePredecessor(run, *replaces, *cause, *because, *cooldown, &request, *reviews, brief)
+	next, err := c.routePredecessor(run, *replaces, *cause, *because, *cooldown, *reconciliation, &request, *reviews, brief)
 	if err != nil {
 		return nil, err
 	}
@@ -452,7 +460,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 		remaining := task.Route.AttemptBudget - task.Route.AttemptsUsed
 		action := runs.RouteTransition(task.Route.Policy, task.Route.ExplicitProfile, remaining, evidence, time.Now())
 		reason := string(outcome)
-		if next.evidence.DeliveryUncertain && action != "stop" {
+		if action != "stop" && (next.evidence.DeliveryUncertain || task.Route.UnconfirmedBriefDigests[task.InstructionDigest()]) {
 			action, reason = "stop", string(runs.UnconfirmedDelivery)
 		}
 		if remaining <= 0 && outcome == runs.StartupFailure {
@@ -545,6 +553,9 @@ func (c cli) dispatchReservedBrief(runID string, task *runs.Task) (*runs.Task, e
 	content, err := os.ReadFile(task.Brief)
 	if err != nil {
 		return nil, fmt.Errorf("read reserved brief: %w", err)
+	}
+	if task.Route != nil && task.Route.ReservedBriefDigest != runs.BriefContentDigest(content) {
+		return nil, errors.New("brief differs from the reserved brief")
 	}
 	return c.dispatch(runID, task, string(content))
 }

@@ -134,22 +134,34 @@ type RouteRecord struct {
 	BriefDigest     string              `json:"brief_digest,omitempty"` // Original instruction for attempt 1.
 	EvidenceRef     string              `json:"evidence_ref,omitempty"`
 
-	AttemptBriefDigests map[int]string `json:"attempt_brief_digests,omitempty"`
+	ReservedBriefDigest     string          `json:"reserved_brief_digest,omitempty"` // Exact contents of the current attempt's brief.
+	AttemptBriefDigests     map[int]string  `json:"attempt_brief_digests,omitempty"`
+	UnconfirmedBriefDigests map[string]bool `json:"unconfirmed_brief_digests"`         // Nil in records written before delivery tracking.
+	DeliveryReconciliation  string          `json:"delivery_reconciliation,omitempty"` // Evidence for clearing BriefDigest.
 }
 
 // InstructionDigest identifies the original brief before profile text or a handoff is added.
 func InstructionDigest(brief string) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(brief))))
+	return BriefContentDigest([]byte(strings.TrimSpace(brief)))
+}
+
+// BriefContentDigest identifies the exact bytes saved for dispatch.
+func BriefContentDigest(brief []byte) string {
+	return fmt.Sprintf("%x", sha256.Sum256(brief))
 }
 
 func (task *Task) InstructionDigest() string {
+	return task.InstructionDigestForAttempt(task.Attempt)
+}
+
+func (task *Task) InstructionDigestForAttempt(attempt int) string {
 	if task.Route == nil {
 		return ""
 	}
-	if digest := task.Route.AttemptBriefDigests[task.Attempt]; digest != "" {
+	if digest := task.Route.AttemptBriefDigests[attempt]; digest != "" {
 		return digest
 	}
-	if task.Attempt == 1 {
+	if attempt == 1 {
 		return task.Route.BriefDigest
 	}
 	return ""
@@ -311,6 +323,9 @@ func (r *Run) claimRoute(task *Task, admission *RouteAdmission) error {
 	if prior := admission.Previous; prior != nil {
 		record.AttemptsUsed += prior.Route.AttemptsUsed
 		record.VisitedNodes = slices.Clone(prior.Route.VisitedNodes)
+		if record.UnconfirmedBriefDigests == nil {
+			record.UnconfirmedBriefDigests = maps.Clone(prior.Route.UnconfirmedBriefDigests)
+		}
 		if admission.Action == "escalate" {
 			if slices.Contains(record.VisitedNodes, node) {
 				return errors.New("route escalation revisits a recorded phase")
@@ -324,6 +339,9 @@ func (r *Run) claimRoute(task *Task, admission *RouteAdmission) error {
 		if automatic && (task.Branch != prior.Branch || task.TreeIdentity != prior.TreeIdentity) {
 			return errors.New("automatic routed replacement requires the predecessor's recorded checkout")
 		}
+	}
+	if record.UnconfirmedBriefDigests == nil {
+		record.UnconfirmedBriefDigests = make(map[string]bool)
 	}
 	for _, candidate := range append(slices.Clone(record.PreflightSkips), record.SelectedProfile) {
 		visited := node + "#" + candidate

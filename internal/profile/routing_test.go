@@ -73,6 +73,7 @@ max_attempts = 2
 		{"[routing]\nprofiles = ['missing']", "unknown user profile"},
 		{"[routing]\nmax_attempts = 0", "positive integer"},
 		{"[routing]\non_rate_limit = 'retry'", "requires one of"},
+		{"[routing.implementation]\non_review_escalation = 'escalate'\nescalate_to = 'remediation'\nmax_attempts = 2", "invalid escalation destination"},
 		{"[routing]\non_auth = 'fallback'", "unknown routing setting"},
 		{"[routing.typo]\n", "unknown routing setting"},
 		{"[routing.review]\nescalate_to = 'review'", "escalation cycle"},

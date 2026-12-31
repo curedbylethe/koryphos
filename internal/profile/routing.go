@@ -175,12 +175,18 @@ func (cfg *config) parsePolicy(node string, table map[string]any) error {
 // A target matching the requested phase keeps the current category.
 func (p RoutePolicy) EscalationDestination(category, phase string) (string, string) {
 	if p.EscalateTo == "remediation" && phase == InitialPhase {
-		return category, "remediation"
-	}
-	if p.EscalateTo != "" && p.EscalateTo != phase {
+		phase = "remediation"
+	} else if p.EscalateTo != "" && p.EscalateTo != phase {
 		category = p.EscalateTo
 	}
 	return category, phase
+}
+
+func validateRouteDestination(category, phase string) error {
+	if err := allowedValue("category", category, categories...); err != nil {
+		return err
+	}
+	return allowedValue("phase", phase, InitialPhase, "remediation", "review")
 }
 
 func (cfg config) checkRouteCycles() error {
@@ -204,11 +210,18 @@ func (cfg config) checkRouteCycles() error {
 			phases = append(phases, "review")
 		}
 		// Check explicitly configured targets even with escalation disabled.
-		if len(phases) == 0 && policy.EscalateTo != "" {
+		dormant := len(phases) == 0
+		if dormant && policy.EscalateTo != "" {
 			phases = append(phases, from.phase)
 		}
 		for _, phase := range phases {
 			category, phase := policy.EscalationDestination(from.category, phase)
+			if err := validateRouteDestination(category, phase); err != nil {
+				if dormant {
+					continue // There is no enabled edge for this phase.
+				}
+				return fmt.Errorf("routing %q: invalid escalation destination %q: %w", from.category+"/"+from.phase, category+"/"+phase, err)
+			}
 			to := node{category, phase}
 			if to == from && policy.EscalateTo == "" {
 				continue // An implicit continuation within a phase cannot escalate.
@@ -338,16 +351,15 @@ func ResolveRoute(ctx context.Context, root, tree string, request RouteRequest) 
 		return RoutePlan{}, err
 	}
 	for i := range plan.Candidates {
-		plan.Candidates[i].preflight(ctx, tree, plan.Routed, !plan.Explicit && plan.Policy.OnUnavailable == "fallback")
+		candidate := &plan.Candidates[i]
+		candidate.homeDigest = previewHomeDigest(candidate.accountHome, candidate.Settings.Harness, tree)
+		candidate.preflight(ctx, tree, plan.Routed, !plan.Explicit && plan.Policy.OnUnavailable == "fallback")
 	}
 	return plan, nil
 }
 
 func buildRoute(root string, request RouteRequest) (RoutePlan, error) {
-	if err := allowedValue("category", request.Category, categories...); err != nil {
-		return RoutePlan{}, err
-	}
-	if err := allowedValue("phase", request.Phase, InitialPhase, "remediation", "review"); err != nil {
+	if err := validateRouteDestination(request.Category, request.Phase); err != nil {
 		return RoutePlan{}, err
 	}
 	if request.Phase == "" {
@@ -416,7 +428,6 @@ func buildRoute(root string, request RouteRequest) (RoutePlan, error) {
 			}
 			accounts[s.Account] = account{candidate.accountHome, candidate.binding}
 		}
-		candidate.homeDigest = previewHomeDigest(candidate.accountHome, s.Harness)
 		plan.Candidates = append(plan.Candidates, candidate)
 	}
 	return plan, nil
@@ -534,13 +545,21 @@ func (c Candidate) PhaseBlock(previous Settings, previousBinding string) string 
 	return ""
 }
 
-func previewHomeDigest(home, harness string) [sha256.Size]byte {
+func previewHomeDigest(home, harness, tree string) [sha256.Size]byte {
 	if home == "" && harness == "codex" {
 		home = os.Getenv("CODEX_HOME")
 		if home == "" {
 			if userHome, err := os.UserHomeDir(); err == nil {
 				home = filepath.Join(userHome, ".codex")
 			}
+		}
+	}
+	if home != "" {
+		if !filepath.IsAbs(home) && tree != "" {
+			home = tree + string(filepath.Separator) + home
+		}
+		if canonical, err := filepath.EvalSymlinks(home); err == nil {
+			home = canonical
 		}
 	}
 	return sha256.Sum256([]byte(home))

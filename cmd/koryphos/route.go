@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
@@ -117,10 +118,13 @@ func routeProject(worktree, repo string) string {
 }
 
 type routeContinuation struct {
-	previous *runs.Task
-	ref      string
-	action   string
-	evidence runs.RouteEvidence
+	previous               *runs.Task
+	ref                    string
+	action                 string
+	evidence               runs.RouteEvidence
+	unconfirmedBriefs      map[string]bool
+	deliveryReconciliation string
+	reconciledBriefDigest  string
 }
 
 func chooseRoute(plan profile.RoutePlan, next routeContinuation, runID, taskID, worktree string) routeSelection {
@@ -260,6 +264,9 @@ func routeToken(selection routeSelection, next routeContinuation, worktree strin
 	if next.previous != nil && next.previous.Route != nil {
 		fmt.Fprintf(h, "\x00%s\x00%s", next.previous.Route.LaunchClaimID, next.previous.UpdatedAt)
 	}
+	if next.deliveryReconciliation != "" {
+		fmt.Fprintf(h, "\x00%s\x00%s", next.deliveryReconciliation, next.reconciledBriefDigest)
+	}
 	for _, candidate := range selection.Plan.Candidates {
 		fmt.Fprintf(h, "\x00%s", candidate.PreviewToken())
 	}
@@ -268,14 +275,7 @@ func routeToken(selection routeSelection, next routeContinuation, worktree strin
 
 var routeEvidenceID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/#-]{0,255}$`)
 
-func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown string, request *profile.RouteRequest, reviews, brief string) (routeContinuation, error) {
-	if ref == "" {
-		if cause != "" || because != "" || cooldown != "" ||
-			(request.Phase != "" && request.Phase != profile.InitialPhase) {
-			return routeContinuation{}, errors.New("a phase transition or routing outcome requires -replaces")
-		}
-		return routeContinuation{}, nil
-	}
+func routeReplacementTask(run *runs.Run, ref string) (*runs.Run, *runs.Task, error) {
 	runID, taskID, qualified := strings.Cut(ref, "/")
 	if !qualified {
 		runID, taskID = run.ID, ref
@@ -285,17 +285,56 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown strin
 		var err error
 		source, err = runs.Load(runID)
 		if err != nil {
-			return routeContinuation{}, err
+			return nil, nil, err
 		}
 		if source.Repo != run.Repo {
-			return routeContinuation{}, errors.New("routed predecessor belongs to a different repository")
+			return nil, nil, errors.New("routed predecessor belongs to a different repository")
 		}
 	}
-	previous := source.Tasks[taskID]
-	if previous == nil {
-		return routeContinuation{}, fmt.Errorf("unknown replacement task %q in run %q", taskID, runID)
+	task := source.Tasks[taskID]
+	if task == nil {
+		return nil, nil, fmt.Errorf("unknown replacement task %q in run %q", taskID, runID)
 	}
-	next := routeContinuation{previous: previous, ref: runID + "/" + taskID}
+	return source, task, nil
+}
+
+func routeUnconfirmedBriefs(run *runs.Run, task *runs.Task) (map[string]bool, error) {
+	digests := make(map[string]bool)
+	for {
+		record, _ := recordedTerminal(task)
+		if digest := task.InstructionDigest(); digest != "" && routeDeliveryUncertain(task, record) {
+			digests[digest] = true
+		}
+		if task.Route.UnconfirmedBriefDigests != nil || task.Replaces == "" {
+			maps.Copy(digests, task.Route.UnconfirmedBriefDigests)
+			return digests, nil
+		}
+		// Older ledgers have no set, so recover unresolved sends from their predecessors.
+		source, previous, err := routeReplacementTask(run, task.Replaces)
+		if err != nil {
+			return nil, err
+		}
+		if previous.Route == nil || previous.Route.ID != task.Route.ID ||
+			previous.Route.AttemptsUsed >= task.Route.AttemptsUsed {
+			return nil, errors.New("cannot verify unresolved delivery in the predecessor route")
+		}
+		run, task = source, previous
+	}
+}
+
+func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown, reconciliation string, request *profile.RouteRequest, reviews, brief string) (routeContinuation, error) {
+	if ref == "" {
+		if cause != "" || because != "" || cooldown != "" || reconciliation != "" ||
+			(request.Phase != "" && request.Phase != profile.InitialPhase) {
+			return routeContinuation{}, errors.New("a phase transition, routing outcome, or delivery reconciliation requires -replaces")
+		}
+		return routeContinuation{}, nil
+	}
+	source, previous, err := routeReplacementTask(run, ref)
+	if err != nil {
+		return routeContinuation{}, err
+	}
+	next := routeContinuation{previous: previous, ref: source.ID + "/" + previous.ID}
 	explicitPhase := request.Phase != ""
 	prior := previous.Route
 	if prior != nil && prior.Version != runs.RouteVersion {
@@ -304,6 +343,10 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown strin
 	record, recordErr := recordedTerminal(previous)
 	next.evidence.DeliveryUncertain = routeDeliveryUncertain(previous, record)
 	if prior != nil {
+		next.unconfirmedBriefs, err = routeUnconfirmedBriefs(source, previous)
+		if err != nil {
+			return routeContinuation{}, err
+		}
 		request.RequireRoutedTrust = true
 		if request.Category == "" {
 			request.Category = prior.Category
@@ -312,6 +355,19 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown strin
 			request.Phase = prior.Phase
 		}
 	}
+	digest := runs.InstructionDigest(brief)
+	if reconciliation != "" {
+		if !routeEvidenceID.MatchString(reconciliation) || !next.unconfirmedBriefs[digest] {
+			return routeContinuation{}, errors.New("-reconcile-delivery requires an evidence reference for an unresolved original instruction")
+		}
+		delete(next.unconfirmedBriefs, digest)
+		next.deliveryReconciliation = reconciliation
+		next.reconciledBriefDigest = digest
+		if digest == previous.InstructionDigest() {
+			next.evidence.DeliveryUncertain = false
+		}
+	}
+	next.evidence.DeliveryUncertain = next.evidence.DeliveryUncertain || next.unconfirmedBriefs[digest]
 	if cause == "" {
 		if because != "" || cooldown != "" || (prior != nil && (request.Phase != prior.Phase || request.Category != prior.Category)) ||
 			(prior == nil && request.Phase != "" && request.Phase != profile.InitialPhase) {
@@ -343,6 +399,7 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown strin
 	case runs.StartupFailure:
 		evidence = launchEvidence
 		evidence.Reference = because
+		evidence.DeliveryUncertain = next.evidence.DeliveryUncertain
 	case runs.RateLimitReached:
 		evidence.Stopped = launchEvidence.Stopped || (recordErr == nil && c.routeWorkerStopped(record))
 		evidence.Reconciled = evidence.Stopped && (launchEvidence.BeforeDelivery ||
@@ -432,13 +489,10 @@ func (c cli) checkRoutedExits(runID string) cli {
 }
 
 func (c cli) routeWorkerStopped(record terminalRecord) bool {
-	if record.Status != "exited" || record.ID == "" {
-		return false
-	}
-	if record.PID == 0 && record.StartTime == "" {
-		return true // Terminal adapter confirmed an exit for this identity.
-	}
-	if c.terminal.processGone == nil {
+	// The terminal's exited status can reflect an ended agent row even while
+	// the terminal is running. Require independent proof for a routed worker.
+	if record.Status != "exited" || record.ID == "" || record.PID <= 0 ||
+		record.StartTime == "" || c.terminal.processGone == nil {
 		return false
 	}
 	gone, err := c.terminal.processGone(record.ProcessIdentity)
@@ -492,6 +546,7 @@ func routeAdmission(selection routeSelection, next routeContinuation, runID, tas
 		CandidateIndex: selection.index, SelectedProfile: candidate.Name, SelectionSource: selection.Source,
 		ExplicitProfile: plan.Explicit, Settings: candidate.Settings, Sources: candidate.Sources,
 		AttemptBudget: selection.budget, AccountBinding: candidate.Binding(), BriefDigest: runs.InstructionDigest(brief),
+		UnconfirmedBriefDigests: next.unconfirmedBriefs, DeliveryReconciliation: next.deliveryReconciliation,
 	}
 	for _, decision := range selection.Decisions {
 		if decision.Action == "skip" {

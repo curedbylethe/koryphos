@@ -129,6 +129,7 @@ printf '%s\n' '{"models":[{"slug":"second-model","supported_reasoning_levels":[{
 
 func TestRouteConfirmedStartupFallbackAndBudget(t *testing.T) {
 	f := fixture(t, 3)
+	routeVerifiedProcessExit(&f.terminal)
 	writeRouteFixture(t, "on_startup_failure = 'fallback'", "")
 	var launched []string
 	f.terminal.start = func(name, _, _, _, _ string, argv []string) (transport.Terminal, error) {
@@ -159,6 +160,7 @@ func TestRouteConfirmedStartupFallbackAndBudget(t *testing.T) {
 
 func TestRouteEscalationRecoversClaimWithoutAnotherSpawn(t *testing.T) {
 	f := fixture(t, 3)
+	routeVerifiedProcessExit(&f.terminal)
 	writeRouteFixture(t, "on_defect = 'escalate'\nescalate_to = 'remediation'", `
 [routing.implementation.remediation]
 profiles = ['second']
@@ -216,7 +218,7 @@ profiles = ['second']
 	f.terminal.send = func(terminal transport.Terminal, brief string, _ time.Duration) (transport.Terminal, error) {
 		sends++
 		if terminal.ID != "recovered" || brief != string(reserved) || !strings.Contains(brief, "Routing handoff") {
-			t.Fatalf("recovered send used the wrong terminal or brief: %s %q", terminal.ID, brief)
+			return terminal, errors.New("recovered send used the wrong terminal or brief")
 		}
 		return terminal, nil
 	}
@@ -228,6 +230,24 @@ profiles = ['second']
 	if err := os.WriteFile(repair, []byte("\n Repair the confirmed defect in the authorized worktree and rerun the failing check. \n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("altered reservation", func(t *testing.T) {
+		path := mustTask(t, "repair").Brief
+		if err := os.WriteFile(path, append(slices.Clone(reserved), '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.WriteFile(path, reserved, 0600); err != nil {
+				t.Error(err)
+			}
+		})
+		if code, _, diagnostic := invoke(f.terminal, append(slices.Clone(send), repair)...); code != 1 ||
+			!strings.Contains(diagnostic, "brief differs from the reserved brief") || sends != 0 {
+			t.Errorf("altered reservation = %d, %q, sends %d", code, diagnostic, sends)
+		}
+	})
+	if sends != 0 {
+		return // The unsafe recovery path already consumed this reservation.
+	}
 	mustInvoke(t, f.terminal, append(send, repair)...)
 	record, err := recordedTerminal(mustTask(t, "repair"))
 	if err != nil || record.Dispatch != submitted || sends != 1 {
@@ -235,8 +255,37 @@ profiles = ['second']
 	}
 }
 
+func TestRouteFollowUpRejectsDuplicateOriginalInstruction(t *testing.T) {
+	f := fixture(t, 3)
+	routeVerifiedProcessExit(&f.terminal)
+	writeRouteFixture(t, "on_startup_failure = 'fallback'", "")
+	f.terminal.start = func(name, pane, placement, dir, harness string, argv []string) (transport.Terminal, error) {
+		if slices.Contains(argv, "first-model") {
+			return transport.Terminal{ID: name, Status: "exited"}, nil
+		}
+		return idleTestWorker(name, pane, placement, dir, harness, argv)
+	}
+	f.terminal.inspect = sample{state: "idle", seq: "10"}.observe
+	sends := 0
+	f.terminal.send = func(terminal transport.Terminal, brief string, _ time.Duration) (transport.Terminal, error) {
+		if sends == 0 && !strings.Contains(brief, "Routing handoff") {
+			t.Error("successor brief has no handoff")
+		}
+		sends++
+		return terminal, nil
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+	child := routeSuccessorID("task", "run/task", 2)
+	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
+	requireCLIError(t, f.terminal, "identical to the brief of attempt 1", "worker", "send", "run", child, "-next", "2", "-brief", f.brief)
+	if sends != 1 || mustTask(t, child).Attempt != 1 {
+		t.Fatalf("duplicate instruction changed the attempt or sent another brief, sends %d", sends)
+	}
+}
+
 func TestRouteRateLimitRequiresReconciledSameBinding(t *testing.T) {
 	f := fixture(t, 3)
+	routeVerifiedProcessExit(&f.terminal)
 	home := writeRouteFixture(t, "on_rate_limit = 'fallback'", "")
 	launches := 0
 	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
@@ -295,8 +344,16 @@ func routeCatalog(t *testing.T, slug string) {
 	}
 }
 
+func routeVerifiedProcessExit(terminal *terminalAPI) {
+	terminal.process = func(string) transport.ProcessIdentity { return testProcess }
+	terminal.processGone = func(process transport.ProcessIdentity) (bool, error) {
+		return process == testProcess, nil
+	}
+}
+
 func TestRouteEscalationCannotSkipReaderToWriter(t *testing.T) {
 	f := fixture(t, 3)
+	routeVerifiedProcessExit(&f.terminal)
 	writeRouteFixture(t, "on_defect = 'escalate'", `
 [profiles.writer]
 account = 'team'
@@ -396,7 +453,11 @@ func TestRouteUnverifiedExitKeepsWriterOwnership(t *testing.T) {
 
 func TestRouteReplacementDoesNotSubstituteUnconfirmedBrief(t *testing.T) {
 	f := fixture(t, 3)
+	routeVerifiedProcessExit(&f.terminal)
 	writeRouteFixture(t, "on_unavailable = 'fallback'", "")
+	editRouteFixture(t, func(config string) string {
+		return strings.Replace(config, "max_attempts = 2", "max_attempts = 3", 1)
+	})
 	routeCatalog(t, "first-model")
 	f.terminal.start = idleTestWorker
 	f.terminal.inspect = echoTerminal
@@ -416,10 +477,91 @@ func TestRouteReplacementDoesNotSubstituteUnconfirmedBrief(t *testing.T) {
 	if code != attentionExit || !strings.Contains(diagnostic, "unconfirmed_delivery") {
 		t.Fatalf("replacement = %d %q", code, diagnostic)
 	}
+	routeCatalog(t, "first-model")
+	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		return transport.Terminal{ID: name, Status: "exited"}, nil
+	}
+	checkWorkerResult(t, f.terminal, attentionExit, "next", "terminal exited",
+		"worker", "start", "run", "next", "-replaces", "task", "-brief", f.brief)
+	stopped := mustTask(t, "next")
+	digest := stopped.InstructionDigest()
+	if !stopped.Route.UnconfirmedBriefDigests[digest] {
+		t.Fatal("stopped replacement lost the original instruction's unconfirmed delivery")
+	}
+	routeCatalog(t, "second-model")
+	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+		t.Error("automatically substituted an ancestor's unconfirmed brief")
+		return transport.Terminal{ID: name, Status: "exited"}, nil
+	}
+	code, _, diagnostic = invoke(f.terminal, "worker", "start", "run", "last", "-replaces", "next", "-brief", f.brief)
+	if code != attentionExit || !strings.Contains(diagnostic, "unconfirmed_delivery") {
+		t.Fatalf("descendant replacement = %d %q", code, diagnostic)
+	}
+	// A replacement saved before delivery tracking must recover the same restriction.
+	if _, err := runs.Update("run", func(run *runs.Run) error {
+		run.Tasks["next"].Route.UnconfirmedBriefDigests = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, _, diagnostic = invoke(f.terminal, "worker", "start", "run", "last", "-replaces", "next", "-brief", f.brief)
+	if code != attentionExit || !strings.Contains(diagnostic, "unconfirmed_delivery") {
+		t.Fatalf("legacy descendant replacement = %d %q", code, diagnostic)
+	}
+	requireCLIError(t, f.terminal, "unresolved original instruction", "worker", "start", "run", "last",
+		"-replaces", "next", "-brief", nextBrief(t, f.brief, 2), "-reconcile-delivery", "check:delivery")
+	f.terminal.start = func(name, _, _, _, _ string, argv []string) (transport.Terminal, error) {
+		if !slices.Contains(argv, "second-model") {
+			t.Error("reconciled replacement did not select the available profile")
+		}
+		return transport.Terminal{ID: name, Status: "exited"}, nil
+	}
+	checkWorkerResult(t, f.terminal, attentionExit, "last", "terminal exited",
+		"worker", "start", "run", "last", "-replaces", "next", "-brief", f.brief, "-reconcile-delivery", "check:delivery")
+	if task := mustTask(t, "last"); task.Route.UnconfirmedBriefDigests == nil || task.Route.UnconfirmedBriefDigests[digest] ||
+		task.Route.DeliveryReconciliation != "check:delivery" {
+		t.Fatalf("reconciliation was not saved: %+v", task.Route)
+	}
+}
+
+func TestRouteContradictoryExitWithoutProcessIdentity(t *testing.T) {
+	f := fixture(t, 3)
+	writeRouteFixture(t, "on_startup_failure = 'fallback'", "")
+	editRouteFixture(t, func(config string) string {
+		return strings.ReplaceAll(config, "'read-only'", "'workspace-write'")
+	})
+	path := cmuxSendFixture(t, f, 0)
+	script, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script = []byte(strings.Replace(string(script), `"harness":"codex","status":"idle"`, `"harness":"codex","status":"ended"`, 1))
+	if err := os.WriteFile(path, script, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.terminal.start, f.terminal.inspect = transport.Start, transport.Inspect
+	f.terminal.process = transport.TerminalProcess
+	checkWorkerResult(t, f.terminal, attentionExit, "task", "",
+		"worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+	for _, resume := range []bool{false, true} {
+		if resume {
+			mustInvoke(t, f.terminal, "resume", "run")
+		}
+		run, err := runs.Load("run")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if task := run.Tasks["task"]; task.State != "uncertain" || len(run.Tasks) != 1 ||
+			run.RouteDecisions[len(run.RouteDecisions)-1].Evidence.Outcome != runs.UncertainExecution {
+			t.Fatalf("contradictory exit released ownership or authorized fallback: %+v", run)
+		}
+	}
+	requireCLIError(t, f.terminal, "task", "worker", "start", "run", "other", "-brief", f.brief)
 }
 
 func TestRouteSingletonEscalationEnforcesRoutedTrust(t *testing.T) {
 	f := fixture(t, 3)
+	routeVerifiedProcessExit(&f.terminal)
 	writeRouteFixture(t, "on_defect = 'escalate'\nescalate_to = 'mechanical'", "")
 	editRouteFixture(t, func(config string) string {
 		config = strings.Replace(config, "max_attempts = 2", "max_attempts = 3", 1)
@@ -487,8 +629,54 @@ func TestRouteTokenBindsUnverifiableAccountHome(t *testing.T) {
 	}
 }
 
+func TestRouteTokenBindsInheritedHomeSymlinks(t *testing.T) {
+	for _, inherited := range []bool{true, false} {
+		name := "default"
+		if inherited {
+			name = "CODEX_HOME"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := fixture(t, 3)
+			writeRouteFixture(t, "on_unavailable = 'fallback'", "")
+			editRouteFixture(t, func(config string) string {
+				return strings.ReplaceAll(config, "account = 'team'\n", "")
+			})
+			routeCatalog(t, "first-model")
+			link := filepath.Join(os.Getenv("HOME"), ".codex")
+			t.Setenv("CODEX_HOME", "")
+			if inherited {
+				link = filepath.Join(os.Getenv("HOME"), "inherited-home")
+				t.Setenv("CODEX_HOME", link)
+			}
+			retarget := func(home string) {
+				if err := os.Remove(link); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(home, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			retarget(t.TempDir())
+			preview := readRoutePreview(t, f.terminal, "profiles", "route", "-category", "implementation")
+			retarget(t.TempDir())
+			f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+				t.Error("stale token launched with a different inherited account home")
+				return transport.Terminal{ID: name, Status: "exited"}, nil
+			}
+			requireCLIError(t, f.terminal, "route decision changed", "worker", "start", "run", "task",
+				"-brief", f.brief, "-category", "implementation", "-route-token", preview.Route.Token)
+			routeCatalog(t, "second-model")
+			next := readRoutePreview(t, f.terminal, "profiles", "route", "-category", "implementation")
+			if len(next.Route.Decisions) != 2 || next.Route.Decisions[1].Reason != "account_continuity_unverified" {
+				t.Fatalf("inherited home authorized substitution: %+v", next.Route)
+			}
+		})
+	}
+}
+
 func TestRouteEscalationRequiresNewBriefAfterFollowUp(t *testing.T) {
 	f := fixture(t, 3)
+	routeVerifiedProcessExit(&f.terminal)
 	writeRouteFixture(t, "on_defect = 'escalate'\nescalate_to = 'remediation'", "")
 	editRouteFixture(t, func(config string) string {
 		return strings.Replace(config, "[profiles.first]", "[profiles.first]\nworkflow = 'trusted'", 1)

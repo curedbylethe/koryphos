@@ -192,6 +192,7 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 		if request.Route.Previous != nil {
 			brief = task.Handoff.routedBrief(brief, task, request.Route.Previous)
 		}
+		task.Route.ReservedBriefDigest = BriefContentDigest([]byte(brief))
 	}
 	path, err := writeBrief(r.dir, id, brief)
 	if err != nil {
@@ -443,6 +444,11 @@ func (r *Run) FollowUp(task *Task, brief, overBudget string) error {
 	task.SaveAttempt(task.Attempt, previous)
 	task.Brief = path
 	task.Attempt++
+	if task.Route != nil {
+		route := *task.Route
+		route.ReservedBriefDigest = BriefContentDigest([]byte(brief))
+		task.Route = &route
+	}
 	task.SaveAttempt(task.Attempt, AttemptRecord{Evidence: AttemptEvidence{
 		Producer: previous.Evidence.Producer,
 		Timing:   AttemptTiming{ReservedAt: time.Now().UTC()},

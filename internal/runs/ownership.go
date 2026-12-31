@@ -1,11 +1,14 @@
 package runs
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 )
 
@@ -50,11 +53,60 @@ func identifyWorktree(tree string) (worktreeIdentity, error) {
 	if err != nil {
 		return worktreeIdentity{}, err
 	}
+	return directoryIdentity(tree, info)
+}
+
+func directoryIdentity(tree string, info os.FileInfo) (worktreeIdentity, error) {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !info.IsDir() || !ok || stat.Ino == 0 {
 		return worktreeIdentity{}, fmt.Errorf("cannot identify worktree directory %q", tree)
 	}
 	return worktreeIdentity{Device: uint64(stat.Dev), Inode: uint64(stat.Ino)}, nil
+}
+
+func legacyWorktreeIdentity(repo string, task *Task) (worktreeIdentity, error) {
+	identity, err := identifyWorktree(task.Tree)
+	if err != nil {
+		return identity, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), commandGitTimeout)
+	defer cancel()
+	probe := func(dir string, args ...string) (string, error) {
+		return commandGit(ctx, dir, args...)
+	}
+	actual, err := readCheckoutWithGit(task.Tree, probe)
+	if err != nil {
+		return identity, err
+	}
+	if !samePath(actual.root, task.Tree) || !samePath(actual.common, repo) || actual.branch != task.Branch {
+		return identity, fmt.Errorf("checkout no longer matches the recorded root, repository and branch")
+	}
+	// A forced worktree add can check out the same branch at the old path
+	// while the original checkout of that branch is still registered elsewhere.
+	list, err := probe(actual.root, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return identity, err
+	}
+	matches := 0
+	for record := range strings.SplitSeq(list, "\x00\x00") {
+		fields := strings.Split(record, "\x00")
+		if !slices.Contains(fields[1:], "branch refs/heads/"+task.Branch) {
+			continue
+		}
+		path, ok := strings.CutPrefix(fields[0], "worktree ")
+		if !ok || !samePath(path, task.Tree) {
+			return identity, fmt.Errorf("recorded branch has an ambiguous worktree")
+		}
+		matches++
+	}
+	current, err := identifyWorktree(task.Tree)
+	if err != nil {
+		return identity, err
+	}
+	if matches != 1 || current != identity {
+		return identity, fmt.Errorf("recorded worktree is unregistered or changed during validation")
+	}
+	return identity, nil
 }
 
 func (r *Run) checkTreeOwnership(tree, access string, command bool) (worktreeIdentity, error) {
@@ -69,15 +121,22 @@ func (r *Run) checkTreeOwnership(tree, access string, command bool) (worktreeIde
 			if conflict != nil || !task.holdsWorktree() || (access == readAccess && task.access() == readAccess) {
 				continue
 			}
+			if samePath(task.Tree, tree) {
+				conflict = worktreeHolder(run.ID, task)
+				continue
+			}
 			held := task.TreeIdentity
 			if held == (worktreeIdentity{}) {
 				if !sameRepo && !command && task.Command == nil {
 					continue
 				}
 				var err error
-				held, err = identifyWorktree(task.Tree)
+				if sameRepo {
+					held, err = legacyWorktreeIdentity(run.Repo, task)
+				} else {
+					held, err = identifyWorktree(task.Tree)
+				}
 				if err != nil {
-					// Legacy missing paths are ambiguous within the same repository.
 					if sameRepo || (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)) {
 						conflict = fmt.Errorf("cannot establish worktree identity: %w: %w", worktreeHolder(run.ID, task), err)
 					}

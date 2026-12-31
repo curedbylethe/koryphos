@@ -176,6 +176,12 @@ func TestWorktreeOwnershipScansLedgers(t *testing.T) {
 		r.Tasks["holder"].Tree = repo
 		return nil
 	})
+	_, err := Reserve(r.ID, Reservation{ID: "next", Tree: repo})
+	requireHolder(t, err, other.ID, "holder", "reserved")
+	updateRun(t, other.ID, func(r *Run) error {
+		r.Tasks["holder"].Tree = foreign
+		return nil
+	})
 	empty := filepath.Join(filepath.Dir(r.dir), "empty")
 	if err := os.Mkdir(empty, 0o755); err != nil {
 		t.Fatal(err)
@@ -184,7 +190,7 @@ func TestWorktreeOwnershipScansLedgers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(other.dir, ledgerName), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Reserve(r.ID, Reservation{ID: "next", Tree: repo})
+	_, err = Reserve(r.ID, Reservation{ID: "next", Tree: repo})
 	if err == nil || !strings.Contains(err.Error(), `run "foreign"`) {
 		t.Fatalf("damaged foreign ledger error = %v", err)
 	}

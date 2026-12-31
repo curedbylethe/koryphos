@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -346,6 +347,15 @@ func ExecuteCommand(ctx context.Context, runID string, request CommandRequest) (
 	if err != nil {
 		return nil, err
 	}
+	cwd, err := openCommandDirectory(task)
+	if err != nil {
+		result.Failure, result.Cleanup = "preflight", "confirmed"
+		if ctx.Err() != nil {
+			result.Failure = contextFailure(ctx)
+		}
+		return finishCommand(runID, task, result, nil)
+	}
+	defer cwd.Close()
 	before, err := probeCommand(ctx, run, task)
 	if before != (CommandGitEvidence{}) {
 		result.Before = before
@@ -366,14 +376,53 @@ func ExecuteCommand(ctx context.Context, runID string, request CommandRequest) (
 		result.Failure, result.Cleanup = "setup", "confirmed"
 		return finishCommand(runID, task, result, nil)
 	}
-	streams, cleanup := runCommandProcess(ctx, runID, task, request, home, &result)
+	streams, cleanup := runCommandProcess(ctx, runID, task, request, cwd, home, &result)
 	if cleanup {
 		_ = os.RemoveAll(home)
 	}
 	return finishCommand(runID, task, result, streams)
 }
 
-func runCommandProcess(ctx context.Context, runID string, task *Task, request CommandRequest, home string, result *CommandExecution) ([]*commandStream, bool) {
+func openCommandDirectory(task *Task) (*os.File, error) {
+	dir, err := os.OpenFile(task.Tree, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := dir.Stat()
+	if err == nil {
+		var identity worktreeIdentity
+		identity, err = directoryIdentity(task.Tree, info)
+		if err == nil && identity == task.TreeIdentity {
+			return dir, nil
+		}
+	}
+	dir.Close()
+	return nil, fmt.Errorf("reserved worktree directory could not be verified")
+}
+
+func commandDirectory(task *Task, dir *os.File) (string, error) {
+	identity, err := identifyWorktree(task.Tree)
+	if err != nil || identity != task.TreeIdentity {
+		return "", fmt.Errorf("reserved worktree directory changed before spawn")
+	}
+	var path string
+	switch runtime.GOOS {
+	case "darwin":
+		// Hold the open directory through Start so the inode cannot be reused.
+		path = fmt.Sprintf("/.vol/%d/%d", uint32(identity.Device), identity.Inode)
+	case "linux":
+		// The forked child changes directory before exec closes this descriptor.
+		path = fmt.Sprintf("/proc/self/fd/%d", dir.Fd())
+	default:
+		return "", fmt.Errorf("pinned command directories are unavailable on %s", runtime.GOOS)
+	}
+	if pinned, err := identifyWorktree(path); err != nil || pinned != identity {
+		return "", fmt.Errorf("pinned worktree directory could not be verified")
+	}
+	return path, nil
+}
+
+func runCommandProcess(ctx context.Context, runID string, task *Task, request CommandRequest, cwd *os.File, home string, result *CommandExecution) ([]*commandStream, bool) {
 	var streams []*commandStream
 	result.Cleanup = "confirmed" // Until Start succeeds there is no process to stop.
 	for range 2 {
@@ -390,7 +439,6 @@ func runCommandProcess(ctx context.Context, runID string, task *Task, request Co
 		defer stream.close()
 	}
 	cmd := exec.Command(request.Args[0], request.Args[1:]...)
-	cmd.Dir = task.Tree
 	cmd.Env = []string{commandPath, "LC_ALL=C", "HOME=" + home, "TMPDIR=" + home}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout, cmd.Stderr = streams[0].write, streams[1].write
@@ -398,6 +446,12 @@ func runCommandProcess(ctx context.Context, runID string, task *Task, request Co
 		result.Failure = contextFailure(ctx)
 		return nil, true
 	}
+	dir, err := commandDirectory(task, cwd)
+	if err != nil {
+		result.Failure = "preflight"
+		return nil, true
+	}
+	cmd.Dir = dir
 	started := time.Now()
 	execution, cancel := context.WithDeadline(ctx, started.Add(request.Timeout))
 	defer cancel()
@@ -419,7 +473,7 @@ func runCommandProcess(ctx context.Context, runID string, task *Task, request Co
 	for _, stream := range streams {
 		stream.write.Close()
 	}
-	_, err := UpdateTask(runID, task.ID, func(current *Task) error {
+	_, err = UpdateTask(runID, task.ID, func(current *Task) error {
 		current.State, current.Blocker = "active", ""
 		current.Command.PID, current.Command.StartedAt = pid, started.UTC()
 		return nil

@@ -93,8 +93,100 @@ func TestNativeCommandMovedOwnership(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "cannot establish worktree identity") {
 				t.Fatalf("worker admission with unresolved legacy holder: %v", err)
 			}
+			if err := os.Mkdir(original, 0700); err != nil {
+				t.Fatal(err)
+			}
+			_, err = Reserve(other.ID, Reservation{ID: "legacy", Tree: moved})
+			if err == nil || !strings.Contains(err.Error(), "cannot establish worktree identity") {
+				t.Fatalf("worker admission with recreated legacy path: %v", err)
+			}
+			testGit(t, repo, "worktree", "add", "-b", "replacement", original)
+			_, err = Reserve(other.ID, Reservation{ID: "legacy", Tree: moved})
+			if err == nil || !strings.Contains(err.Error(), "cannot establish worktree identity") {
+				t.Fatalf("worker admission with a different branch at the legacy path: %v", err)
+			}
+			testGit(t, repo, "worktree", "remove", original)
+			testGit(t, repo, "worktree", "add", "--force", original, "holder")
+			_, err = Reserve(other.ID, Reservation{ID: "legacy", Tree: moved})
+			if err == nil || !strings.Contains(err.Error(), "cannot establish worktree identity") {
+				t.Fatalf("worker admission with an ambiguous legacy branch: %v", err)
+			}
 		})
 	}
+}
+
+func TestNativeCommandReplacementBeforeSpawn(t *testing.T) {
+	repo := testRepo(t)
+	root := t.TempDir()
+	original, moved := filepath.Join(root, "original"), filepath.Join(root, "moved")
+	testGit(t, repo, "worktree", "add", "-b", "holder", original)
+	run := testRun(t, repo, 1)
+	other := anotherRun(t, "other", repo, 1)
+	request := nativeRequest(t, "holder", original, "/usr/bin/true")
+	reserved, err := reserveCommand(t.Context(), run.ID, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := reserved.Tasks[request.ID]
+	cwd := testCommandDirectory(t, task)
+	if _, err := probeCommand(t.Context(), reserved, task); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, repo, "worktree", "move", original, moved)
+	testGit(t, repo, "worktree", "add", "-b", "replacement", original)
+	testGit(t, original, "commit", "--allow-empty", "-m", "replacement revision")
+	replacement := nativeRequest(t, "replacement", original, "/usr/bin/true")
+	_, err = reserveCommand(t.Context(), other.ID, replacement)
+	requireHolder(t, err, run.ID, task.ID, "uncertain")
+	result := task.Command.Execution
+	streams, stopped := runCommandProcess(t.Context(), run.ID, task, request, cwd, t.TempDir(), &result)
+	if len(streams) != 0 || !stopped || result.Failure != "preflight" || task.Command.PID != 0 {
+		t.Fatalf("replaced directory reached spawn: %+v, PID %d", result, task.Command.PID)
+	}
+}
+
+func TestNativeCommandPinnedDirectoryAcrossSpawn(t *testing.T) {
+	root := t.TempDir()
+	original, moved := filepath.Join(root, "original"), filepath.Join(root, "moved")
+	writeMarker := func(value string) {
+		t.Helper()
+		if err := os.Mkdir(original, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(original, "marker"), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeMarker("original")
+	identity, err := identifyWorktree(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := &Task{Tree: original, TreeIdentity: identity}
+	cwd := testCommandDirectory(t, task)
+	dir, err := commandDirectory(task, cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "/bin/cat", "marker")
+	cmd.Dir = dir
+	if err := os.Rename(original, moved); err != nil {
+		t.Fatal(err)
+	}
+	writeMarker("replacement")
+	if output, err := cmd.Output(); err != nil || string(output) != "original" {
+		t.Fatalf("spawn used the wrong directory: %q, %v", output, err)
+	}
+}
+
+func testCommandDirectory(t *testing.T, task *Task) *os.File {
+	t.Helper()
+	dir, err := openCommandDirectory(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dir.Close() })
+	return dir
 }
 
 func TestNativeCommandSupervisionDuringLedgerContention(t *testing.T) {
@@ -115,15 +207,16 @@ func TestNativeCommandSupervisionDuringLedgerContention(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			task := reserved.Tasks[request.ID]
+			cwd := testCommandDirectory(t, task)
 			lock, err := lockRun(run.dir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			task := reserved.Tasks[request.ID]
 			result := task.Command.Execution
 			finished := make(chan bool, 1)
 			go func() {
-				_, stopped := runCommandProcess(ctx, run.ID, task, request, home, &result)
+				_, stopped := runCommandProcess(ctx, run.ID, task, request, cwd, home, &result)
 				finished <- stopped
 			}()
 			defer func() {
@@ -171,8 +264,9 @@ func TestNativeCommandPIDPublicationFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	task := reserved.Tasks[request.ID]
+	cwd := testCommandDirectory(t, task)
 	result := task.Command.Execution
-	streams, stopped := runCommandProcess(t.Context(), run.ID, task, request, t.TempDir(), &result)
+	streams, stopped := runCommandProcess(t.Context(), run.ID, task, request, cwd, t.TempDir(), &result)
 	if err := os.Chmod(lockPath, 0600); err != nil {
 		t.Fatal(err)
 	}

@@ -1,9 +1,12 @@
 package transport
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 const testStart = "Tue Dec 29 11:52:29 2026"
@@ -61,4 +64,27 @@ func TestProcessGone(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProcessGoneContext(t *testing.T) {
+	identity := ProcessIdentity{123, testStart}
+	ps := fakePS(t, "/bin/sleep 1\nexit 1")
+	t.Run("deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		gone, err := identity.goneContext(ctx, ps)
+		if elapsed := time.Since(start); gone || !errors.Is(err, context.DeadlineExceeded) || elapsed >= 350*time.Millisecond {
+			t.Fatalf("gone = %t, %v after %s, want deadline error promptly", gone, err, elapsed)
+		}
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		start := time.Now()
+		gone, err := identity.goneContext(ctx, ps)
+		if elapsed := time.Since(start); gone || !errors.Is(err, context.Canceled) || elapsed >= 350*time.Millisecond {
+			t.Fatalf("gone = %t, %v after %s, want cancellation error promptly", gone, err, elapsed)
+		}
+	})
 }

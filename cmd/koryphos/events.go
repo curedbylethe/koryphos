@@ -272,7 +272,7 @@ func (c cli) probeRunWorker(ctx context.Context, start time.Time, task *runs.Tas
 	}
 	observed, err := inspect(probe, previous.Terminal, previous.Dispatch == pending)
 	err = verifyTerminal(previous.Terminal, observed, err)
-	err = c.verifyRoutedExit(task, previous, observed, err)
+	err = c.verifyRoutedExitContext(probe, task, previous, observed, err)
 	sample := runProbe{task: task, runStart: start, err: err}
 	if err == nil || errors.Is(err, transport.ErrIdentity) {
 		if next, accepted := observeSample(task, previous, observed, err); accepted {

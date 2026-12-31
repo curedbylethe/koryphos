@@ -17,21 +17,25 @@ import (
 )
 
 type terminalAPI struct {
-	process        func(string) transport.ProcessIdentity
-	processGone    func(transport.ProcessIdentity) (bool, error)
-	doctor         func() (string, error)
-	start          func(string, string, string, string, string, []string) (transport.Terminal, error)
-	findWorker     func(string, string, string) (transport.Terminal, error)
-	inspect        func(transport.Terminal, bool) (transport.Terminal, error)
-	inspectContext func(context.Context, transport.Terminal, bool) (transport.Terminal, error)
-	send           func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
-	now            func() time.Time
-	sleep          func(time.Duration)
-	read           func(transport.Terminal) (string, error)
+	process            func(string) transport.ProcessIdentity
+	processGone        func(transport.ProcessIdentity) (bool, error)
+	processGoneContext func(context.Context, transport.ProcessIdentity) (bool, error)
+	doctor             func() (string, error)
+	start              func(string, string, string, string, string, []string) (transport.Terminal, error)
+	findWorker         func(string, string, string) (transport.Terminal, error)
+	inspect            func(transport.Terminal, bool) (transport.Terminal, error)
+	inspectContext     func(context.Context, transport.Terminal, bool) (transport.Terminal, error)
+	send               func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
+	now                func() time.Time
+	sleep              func(time.Duration)
+	read               func(transport.Terminal) (string, error)
 }
 
 var systemTerminal = terminalAPI{
 	process: transport.TerminalProcess, processGone: transport.ProcessIdentity.Gone,
+	processGoneContext: func(ctx context.Context, p transport.ProcessIdentity) (bool, error) {
+		return p.GoneContext(ctx)
+	},
 	doctor: transport.Doctor, start: transport.Start, findWorker: transport.FindWorker, inspect: transport.Inspect,
 	inspectContext: transport.InspectContext, send: transport.Send, read: transport.Read, now: time.Now, sleep: time.Sleep,
 }

@@ -58,24 +58,30 @@ func readRunEvents(t *testing.T, since ...string) runs.EventPage {
 	return page
 }
 
+func configureRunWaitRoutedWorker(t *testing.T, terminal *terminalAPI) {
+	t.Helper()
+	writeRouteFixture(t, "", "")
+	editRouteFixture(t, func(config string) string {
+		return strings.ReplaceAll(config, "'read-only'", "'workspace-write'")
+	})
+	terminal.start = idleTestWorker
+	terminal.inspect = echoTerminal
+	terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+		return terminal, nil
+	}
+	terminal.process = func(string) transport.ProcessIdentity { return testProcess }
+}
+
 func TestRunWaitRoutedExitKeepsWriterOwnership(t *testing.T) {
 	for _, entry := range []string{"cli", "direct"} {
 		t.Run(entry, func(t *testing.T) {
 			f := fixture(t, 3)
-			writeRouteFixture(t, "", "")
-			editRouteFixture(t, func(config string) string {
-				return strings.ReplaceAll(config, "'read-only'", "'workspace-write'")
-			})
+			configureRunWaitRoutedWorker(t, &f.terminal)
 			launches := 0
 			f.terminal.start = func(name, pane, cwd, harness, placement string, argv []string) (transport.Terminal, error) {
 				launches++
 				return idleTestWorker(name, pane, cwd, harness, placement, argv)
 			}
-			f.terminal.inspect = echoTerminal
-			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
-				return terminal, nil
-			}
-			f.terminal.process = func(string) transport.ProcessIdentity { return testProcess }
 			mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
 
 			f.terminal.inspectContext = func(_ context.Context, term transport.Terminal, _ bool) (transport.Terminal, error) {
@@ -115,10 +121,15 @@ func TestRunWaitRoutedExitKeepsWriterOwnership(t *testing.T) {
 				t.Fatalf("competing writer = %d %q, launches %d", code, diagnostic, launches)
 			}
 
+			verified := 0
 			f.terminal.processGone = func(process transport.ProcessIdentity) (bool, error) {
+				verified++
 				return process == testProcess, nil
 			}
 			page = waitCLI(page.Cursor)
+			if verified != 1 {
+				t.Fatalf("verified exit made %d process checks, want 1", verified)
+			}
 			if task := mustTask(t, "task"); task.State != "failed" {
 				t.Fatalf("verified exit = %s, blocker %q", task.State, task.Blocker)
 			}
@@ -126,6 +137,106 @@ func TestRunWaitRoutedExitKeepsWriterOwnership(t *testing.T) {
 				return event.Task == "task" && event.Type == "attention" && event.Condition == "worker_failed"
 			}) {
 				t.Fatalf("verified exit event missing: %+v", page.Events)
+			}
+		})
+	}
+}
+
+func TestRunWaitRoutedExitCancelsProcessProbe(t *testing.T) {
+	for _, mode := range []string{"deadline", "interrupt", "sibling completion"} {
+		t.Run(mode, func(t *testing.T) {
+			f := fixture(t, 3)
+			configureRunWaitRoutedWorker(t, &f.terminal)
+			mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+			before := mustTask(t, "task")
+			if before.State != "active" {
+				t.Fatalf("routed worker started in state %q, want active", before.State)
+			}
+			const sibling = "sibling"
+			if mode == "sibling completion" {
+				addRunWaitWorker(t, f, sibling)
+			}
+			cursor := readRunEvents(t).Cursor
+			entered := make(chan struct{})
+			stopped := make(chan error, 1)
+			var enterOnce sync.Once
+			f.terminal.inspectContext = func(ctx context.Context, term transport.Terminal, _ bool) (transport.Terminal, error) {
+				if term.ID == sibling {
+					select {
+					case <-entered:
+						return sample{state: "done", seq: "12"}.observe(term, false)
+					case <-ctx.Done():
+						return term, ctx.Err()
+					}
+				}
+				return sample{status: "exited", state: "ended"}.observe(term, false)
+			}
+			f.terminal.processGoneContext = func(ctx context.Context, process transport.ProcessIdentity) (bool, error) {
+				if process != testProcess {
+					t.Errorf("checked wrong process: %+v", process)
+				}
+				enterOnce.Do(func() { close(entered) })
+				select {
+				case <-ctx.Done():
+					stopped <- ctx.Err()
+					return false, ctx.Err()
+				case <-time.After(500 * time.Millisecond):
+					return false, errors.New("process probe was not cancelled")
+				}
+			}
+			wantStop := context.Canceled
+			start := time.Now()
+			switch mode {
+			case "deadline":
+				wantStop = context.DeadlineExceeded
+				code, _, stderr := invoke(f.terminal, "run", "wait", "run", "-since", cursor, "-timeout", "40ms")
+				if code != 124 {
+					t.Fatalf("deadline exit = %d, want 124, stderr %q", code, stderr)
+				}
+			case "interrupt":
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				go func() {
+					select {
+					case <-entered:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+				_, err := (cli{f.terminal}).waitRun(ctx, "run", &cursor, time.Second)
+				var result resultError
+				if !errors.As(err, &result) || result.code != 130 || !errors.Is(result.error, context.Canceled) {
+					t.Fatalf("interrupted wait = %v, want exit 130 with context cancellation", err)
+				}
+			case "sibling completion":
+				code, out, stderr := invoke(f.terminal, "run", "wait", "run", "-since", cursor, "-timeout", "1s")
+				var page runs.EventPage
+				if err := json.Unmarshal([]byte(out), &page); err != nil || code != 0 || stderr != "" ||
+					!slices.ContainsFunc(page.Events, func(event runs.Event) bool {
+						return event.Task == sibling && event.Type == "turn_finished"
+					}) {
+					t.Fatalf("wait did not return sibling completion: (%d, %s, %q), decode %v", code, out, stderr, err)
+				}
+			}
+			if elapsed := time.Since(start); elapsed >= 350*time.Millisecond {
+				t.Fatalf("wait took %s, want under 350ms", elapsed)
+			}
+			select {
+			case err := <-stopped:
+				if !errors.Is(err, wantStop) {
+					t.Fatalf("process probe stopped with %v, want %v", err, wantStop)
+				}
+			default:
+				t.Fatal("wait returned without cancelling the process probe")
+			}
+			if after := mustTask(t, "task"); !reflect.DeepEqual(before, after) {
+				t.Fatalf("wait changed routed worker from %s to %s, blocker %q", before.State, after.State, after.Blocker)
+			}
+			if mode == "deadline" {
+				if code, _, diagnostic := invoke(f.terminal, "worker", "start", "run", "other", "-brief", f.brief); code != 1 ||
+					!strings.Contains(diagnostic, `task "task" (active) holds its worktree`) {
+					t.Fatalf("competing writer = %d %q", code, diagnostic)
+				}
 			}
 		})
 	}

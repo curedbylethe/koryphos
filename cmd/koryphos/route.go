@@ -483,6 +483,24 @@ func (c cli) verifyRoutedExit(task *runs.Task, record terminalRecord, observed t
 	return nil
 }
 
+func (c cli) verifyRoutedExitContext(ctx context.Context, task *runs.Task, record terminalRecord, observed transport.Terminal, err error) error {
+	if err != nil || task == nil || task.Route == nil || observed.Status != "exited" {
+		return err
+	}
+	record.Terminal = observed
+	stopped, goneErr := c.routeWorkerStoppedContext(ctx, record)
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(goneErr, context.Canceled) || errors.Is(goneErr, context.DeadlineExceeded) {
+		return goneErr
+	}
+	if !stopped {
+		return fmt.Errorf("%w: %s", transport.ErrIdentity, routeProcessExitUnverified)
+	}
+	return nil
+}
+
 // checkRoutedExits guards terminal observations for routed workers.
 func (c cli) checkRoutedExits(runID string) cli {
 	adapter := c.terminal
@@ -511,13 +529,6 @@ func (c cli) checkRoutedExits(runID string) cli {
 	c.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
 		return verify(adapter.inspect(terminal, pending))
 	}
-	inspectContext := adapter.inspectContext
-	if inspectContext == nil {
-		inspectContext = transport.InspectContext
-	}
-	c.terminal.inspectContext = func(ctx context.Context, terminal transport.Terminal, pending bool) (transport.Terminal, error) {
-		return verify(inspectContext(ctx, terminal, pending))
-	}
 	return c
 }
 
@@ -530,6 +541,19 @@ func (c cli) routeWorkerStopped(record terminalRecord) bool {
 	}
 	gone, err := c.terminal.processGone(record.ProcessIdentity)
 	return gone && err == nil
+}
+
+func (c cli) routeWorkerStoppedContext(ctx context.Context, record terminalRecord) (bool, error) {
+	if record.Status != "exited" || record.ID == "" || record.PID <= 0 || record.StartTime == "" {
+		return false, nil
+	}
+	if c.terminal.processGoneContext != nil {
+		return c.terminal.processGoneContext(ctx, record.ProcessIdentity)
+	}
+	if c.terminal.processGone != nil {
+		return c.terminal.processGone(record.ProcessIdentity)
+	}
+	return false, nil
 }
 
 func routeDeliveryUncertain(task *runs.Task, record terminalRecord) bool {

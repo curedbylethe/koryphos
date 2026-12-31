@@ -162,3 +162,28 @@ func TestEventCommitUsesWaitDeadlineAfterAcquiringLock(t *testing.T) {
 		t.Fatalf("observation was not published with its transition: %+v", updated.EventFeed)
 	}
 }
+
+func TestEventFeedKeepsLegacyReceiptsOutOfNewHistory(t *testing.T) {
+	run := testRun(t, testRepo(t), 1)
+	reserveTask(t, run.ID, "worker", filepath.Dir(run.Repo))
+	run, err := Load(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.EventFeed = nil
+	run.Tasks["worker"].SaveAttempt(1, AttemptRecord{Response: &Response{
+		Attempt: 1, File: filepath.Join(run.dir, "legacy.response"), Bytes: 5,
+		ReceivedAt: time.Now().UTC(), Session: "legacy",
+	}})
+	if err := writeRun(run.dir, run, os.Rename); err != nil {
+		t.Fatal(err)
+	}
+	updated := updateRun(t, run.ID, func(r *Run) error {
+		r.Tasks["worker"].State = "blocked"
+		return nil
+	})
+	events := updated.EventFeed.Events
+	if len(events) != 1 || events[0].Type != "blocked" || events[0].Seq != 1 {
+		t.Fatalf("legacy receipt gained history: %+v", events)
+	}
+}

@@ -99,7 +99,7 @@ func (r *Run) appendEvents(before map[string]Task, at time.Time) {
 	for _, id := range slices.Sorted(maps.Keys(r.Tasks)) {
 		old := before[id]
 		task := r.Tasks[id]
-		events = appendTaskEvents(events, old, task)
+		events = r.appendTaskEvents(events, old, task)
 	}
 	if len(events) == 0 {
 		return
@@ -119,13 +119,17 @@ func (r *Run) appendEvents(before map[string]Task, at time.Time) {
 	feed.RetainedFrom = feed.NextSeq - uint64(len(feed.Events))
 }
 
-func appendTaskEvents(events []Event, old Task, task *Task) []Event {
+func (r *Run) appendTaskEvents(events []Event, old Task, task *Task) []Event {
+	start := len(events)
 	item := taskItem(task)
 	add := func(kind, source string) {
 		events = append(events, Event{Type: kind, Source: source, Item: item})
 	}
 	oldState := old.State
 	if old.Attempt != task.Attempt {
+		if old.Attempt > 0 && task.Command == nil {
+			events = appendArchivedCompletion(events, old, task)
+		}
 		add("reserved", "ledger")
 		oldState = ""
 	}
@@ -178,8 +182,8 @@ func appendTaskEvents(events []Event, old Task, task *Task) []Event {
 		}
 		oldReceipt := old.Attempts[task.Attempt]
 		receipt := task.Attempts[task.Attempt].Response
-		receiptWrite := receipt != nil && (oldReceipt.Response == nil || receipt.File != oldReceipt.Response.File)
-		replayed := receiptWrite && oldReceipt.HasTurn(receipt.identity())
+		receiptWrite := receipt != nil && !sameReceipt(oldReceipt.Response, receipt)
+		replayed := receiptWrite && r.replayedReceipt(oldReceipt, receipt)
 		if outcome := terminal.finished(); outcome != "" && outcome != previous.finished() && !replayed {
 			source := "terminal"
 			if receiptWrite {
@@ -189,7 +193,10 @@ func appendTaskEvents(events []Event, old Task, task *Task) []Event {
 		}
 		for _, attempt := range slices.Sorted(maps.Keys(task.Attempts)) {
 			response := task.Attempts[attempt].Response
-			if response == nil || old.Attempts[attempt].HasTurn(response.identity()) {
+			prior := old.Attempts[attempt]
+			if response == nil || sameReceipt(prior.Response, response) ||
+				(attempt == task.Attempt && replayed) ||
+				(attempt != task.Attempt && r.replayedReceipt(prior, response)) {
 				continue
 			}
 			receipt := Item{Task: task.ID, Attempt: attempt, Kind: "worker", Condition: "response_received"}
@@ -208,11 +215,53 @@ func appendTaskEvents(events []Event, old Task, task *Task) []Event {
 		if oldState != "retired" && task.State == "retired" {
 			add("retired", "ledger")
 		}
+		if (item.Condition == "ready_to_send" || item.Condition == "ready_to_report") &&
+			(old.Attempt != task.Attempt || oldItem.Condition != item.Condition) &&
+			!slices.ContainsFunc(events[start:], func(event Event) bool {
+				return event.Attempt == item.Attempt && event.Condition == item.Condition
+			}) {
+			add(item.Condition, "terminal")
+		}
 	}
 	if oldState != "stale" && task.State == "stale" {
 		add("stale", "ledger")
 	}
 	return events
+}
+
+func appendArchivedCompletion(events []Event, old Task, task *Task) []Event {
+	before := old.Attempts[old.Attempt].Evidence.Outcome
+	archived := task.Attempts[old.Attempt].Evidence.Outcome
+	outcome := (eventTerminal{Turn: archived.Turn}).finished()
+	if outcome == "" || archived.Turn == before.Turn || outcome == taskEventTerminal(old).finished() {
+		return events
+	}
+	return append(events, Event{Type: "turn_finished", Source: "terminal", Item: Item{
+		Task: task.ID, Attempt: old.Attempt, Kind: "worker", State: archived.State,
+		Condition: "turn_finished", Outcome: outcome,
+	}})
+}
+
+func sameReceipt(previous, current *Response) bool {
+	return previous != nil && previous.Attempt == current.Attempt && previous.File == current.File &&
+		previous.Bytes == current.Bytes && previous.ReceivedAt.Equal(current.ReceivedAt) &&
+		previous.identity() == current.identity()
+}
+
+func (r *Run) replayedReceipt(prior AttemptRecord, current *Response) bool {
+	if current.Turn != "" {
+		return prior.HasTurn(current.identity())
+	}
+	previous := prior.Response
+	if previous == nil || previous.Attempt != current.Attempt || previous.identity() != current.identity() ||
+		previous.Bytes != current.Bytes {
+		return false
+	}
+	// Without a turn ID, matching content is the only replay evidence beyond
+	// the receipt metadata, which the hook rewrites on each delivery.
+	oldText, oldErr := r.ResponseText(*previous)
+	newText, newErr := r.ResponseText(*current)
+	return oldErr == nil && newErr == nil && oldText == newText
 }
 
 func dialogKind(kind string) string {

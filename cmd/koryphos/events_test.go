@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -406,17 +408,7 @@ func TestRunWaitInterrupt(t *testing.T) {
 func TestRunWaitDeadlineWithContextTransport(t *testing.T) {
 	f := fixture(t, 1)
 	addRunWaitWorker(t, f, "worker")
-	if _, err := updateTask("run", "worker", func(task *runs.Task) error {
-		record, err := recordedTerminal(task)
-		if err != nil {
-			return err
-		}
-		record.ID, record.Name = "term_worker", "worker"
-		record.Tab, record.Pane, record.Workspace = "tab", "pane_fixture", "workspace"
-		return storeTerminal(task, record)
-	}); err != nil {
-		t.Fatal(err)
-	}
+	configureRunWaitTerminal(t, "worker", "11")
 	before := readRunEvents(t)
 	tmp := t.TempDir()
 	path, marker := filepath.Join(tmp, "cmux"), filepath.Join(tmp, "entered")
@@ -435,5 +427,311 @@ func TestRunWaitDeadlineWithContextTransport(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("deadline test did not enter the subprocess: %v", err)
+	}
+}
+
+func TestRunEventsIDLessClaudeReceipt(t *testing.T) {
+	f := fixture(t, 2)
+	addRunWaitWorker(t, f, "claude")
+	addRunWaitWorker(t, f, "sibling")
+	start := readRunEvents(t).Cursor
+	deliver := func(text string) {
+		t.Helper()
+		payload, err := json.Marshal(map[string]string{
+			"hook_event_name": "Stop", "session_id": "session", "last_assistant_message": text,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := receiveTurn([]string{os.Getenv("XDG_STATE_HOME"), "run", "claude"}, strings.NewReader(string(payload))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deliver("first")
+	first := readRunEvents(t, start)
+	if len(first.Events) != 2 || first.Events[1].Type != "response_received" {
+		t.Fatalf("first receipt: %+v", first.Events)
+	}
+	if _, err := updateTask("run", "sibling", func(task *runs.Task) error {
+		task.State = "blocked"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deliver("first")
+	replayed := readRunEvents(t, first.Cursor)
+	if len(replayed.Events) != 1 || replayed.Events[0].Task != "sibling" || replayed.Events[0].Type != "blocked" {
+		t.Errorf("unchanged or replayed receipt emitted an event: %+v", replayed.Events)
+	}
+	deliver("other") // Same size, different content.
+	changed := readRunEvents(t, replayed.Cursor)
+	if len(changed.Events) != 1 || changed.Events[0].Type != "response_received" || changed.Events[0].Task != "claude" {
+		t.Fatalf("distinct ID-less receipt: %+v", changed.Events)
+	}
+}
+
+func TestRunWaitPreservesReceiptCompletion(t *testing.T) {
+	f := fixture(t, 1)
+	addRunWaitWorker(t, f, "worker")
+	if err := receiveTurn([]string{os.Getenv("XDG_STATE_HOME"), "run", "worker"}, strings.NewReader(
+		`{"hook_event_name":"Stop","session_id":"session","last_assistant_message":"done"}`,
+	)); err != nil {
+		t.Fatal(err)
+	}
+	cursor := readRunEvents(t).Cursor
+	var probed atomic.Bool
+	f.terminal.inspectContext = func(_ context.Context, term transport.Terminal, _ bool) (transport.Terminal, error) {
+		probed.Store(true)
+		return sample{state: "working", seq: "11"}.observe(term, false)
+	}
+	code, _, stderr := invoke(f.terminal, "run", "wait", "run", "-since", cursor, "-timeout", "120ms")
+	record, err := recordedTerminal(mustTask(t, "worker"))
+	if !probed.Load() || err != nil || record.Turn != finished || code != 124 {
+		t.Errorf("unchanged working sample after receipt: probed=%t turn=%q error=%v exit=%d stderr=%s",
+			probed.Load(), record.Turn, err, code, stderr)
+	}
+	f.terminal.inspectContext = func(_ context.Context, term transport.Terminal, _ bool) (transport.Terminal, error) {
+		return sample{state: "done", seq: "12"}.observe(term, false)
+	}
+	code, _, stderr = invoke(f.terminal, "run", "wait", "run", "-since", cursor, "-timeout", "120ms")
+	if page := readRunEvents(t, cursor); code != 0 || len(page.Events) != 1 || page.Events[0].Type != "ready_to_report" {
+		t.Fatalf("completion should only make the response reportable: exit=%d stderr=%s events=%+v", code, stderr, page.Events)
+	}
+}
+
+func TestRunWaitRetainsSequenceAcrossMissingRoot(t *testing.T) {
+	f := fixture(t, 1)
+	addRunWaitWorker(t, f, "worker")
+	configureRunWaitTerminal(t, "worker", "20")
+	path := filepath.Join(t.TempDir(), "cmux")
+	t.Setenv("CMUX_TUI_CLI", path)
+	writeRunWaitCMUX(t, path, "[]")
+	record, err := recordedTerminal(mustTask(t, "worker"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sample, err := transport.Inspect(record.Terminal, false); err != nil || sample.Status != "starting" || sample.Sequence != "" {
+		t.Fatalf("missing-root fixture: %+v, %v", sample, err)
+	}
+	cursor := readRunEvents(t).Cursor
+	code, _, stderr := invoke(systemTerminal, "run", "wait", "run", "-since", cursor, "-timeout", "1s")
+	if code != 0 {
+		t.Fatalf("incomplete sample should publish attention, exit=%d stderr=%s", code, stderr)
+	}
+	incomplete, err := recordedTerminal(mustTask(t, "worker"))
+	if err != nil || incomplete.Sequence != "20" {
+		t.Errorf("last verified sequence was lost: %+v, %v", incomplete, err)
+	}
+	cursor = readRunEvents(t).Cursor
+	writeRunWaitCMUX(t, path, `[{"app":"codex","state":"done","updated_seq":"15"}]`)
+	code, _, stderr = invoke(systemTerminal, "run", "wait", "run", "-since", cursor, "-timeout", "250ms")
+	if page := readRunEvents(t, cursor); code != 124 || len(page.Events) != 0 {
+		t.Fatalf("older completion escaped sequence guard: exit=%d stderr=%s events=%+v", code, stderr, page.Events)
+	}
+}
+
+func TestRunWaitWakesOnReadyToSend(t *testing.T) {
+	f := fixture(t, 1)
+	addRunWaitWorker(t, f, "worker")
+	if _, err := updateTask("run", "worker", func(task *runs.Task) error {
+		record, err := recordedTerminal(task)
+		if err != nil {
+			return err
+		}
+		record.Dispatch, record.Status, record.Turn = pending, "starting", notStarted
+		return storeTerminal(task, record)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cursor := readRunEvents(t).Cursor
+	f.terminal.inspectContext = func(_ context.Context, term transport.Terminal, _ bool) (transport.Terminal, error) {
+		return sample{state: "idle", seq: "12"}.observe(term, false)
+	}
+	page, err := (cli{f.terminal}).waitRun(t.Context(), "run", &cursor, 200*time.Millisecond)
+	if err != nil || len(page.Events) != 1 || page.Events[0].Type != "ready_to_send" {
+		t.Fatalf("pending worker did not wake incremental wait: events=%+v, err=%v", page.Events, err)
+	}
+}
+
+func TestRunEventsArchiveCompletionBeforeFollowUp(t *testing.T) {
+	f := submittedFixture(t)
+	record, err := recordedTerminal(mustTask(t, "task"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Status, record.State, record.Sequence, record.Turn = "working", "working", "11", running
+	if _, err := updateTask("run", "task", func(task *runs.Task) error { return storeTerminal(task, record) }); err != nil {
+		t.Fatal(err)
+	}
+	cursor := readRunEvents(t).Cursor
+	f.terminal.inspect = sample{state: "done", seq: "12"}.observe
+	mustInvoke(t, f.terminal, "worker", "send", "run", "task", "-next", "2", "-brief", nextBrief(t, f.brief, 2))
+	page := readRunEvents(t, cursor)
+	if len(page.Events) < 2 || page.Events[0].Type != "turn_finished" || page.Events[0].Attempt != 1 ||
+		page.Events[0].Outcome != "finished" || page.Events[1].Type != "reserved" || page.Events[1].Attempt != 2 ||
+		page.Events[1].Condition != "ready_to_send" {
+		t.Fatalf("completion must precede follow-up reservation: %+v", page.Events)
+	}
+	if slices.ContainsFunc(page.Events[2:], func(event runs.Event) bool {
+		return event.Type == "turn_finished" || event.Condition == "ready_to_send"
+	}) {
+		t.Fatalf("follow-up published a duplicate milestone: %+v", page.Events)
+	}
+}
+
+func TestRunWaitPublishesProbeBeforeShortDeadline(t *testing.T) {
+	f := fixture(t, 1)
+	addRunWaitWorker(t, f, "worker")
+	cursor := readRunEvents(t).Cursor
+	f.terminal.inspectContext = func(_ context.Context, term transport.Terminal, _ bool) (transport.Terminal, error) {
+		return sample{state: "done", seq: "12"}.observe(term, false)
+	}
+	page, err := (cli{f.terminal}).waitRun(t.Context(), "run", &cursor, 40*time.Millisecond)
+	if err != nil || len(page.Events) != 1 || page.Events[0].Type != "turn_finished" {
+		t.Fatalf("prompt completion probe missed the deadline: events=%+v, err=%v", page.Events, err)
+	}
+}
+
+func TestRunWaitReportsPermanentProbeFailure(t *testing.T) {
+	f := fixture(t, 1)
+	addRunWaitWorker(t, f, "worker")
+	configureRunWaitTerminal(t, "worker", "11")
+	missing := filepath.Join(t.TempDir(), "missing-cmux")
+	broken := filepath.Join(t.TempDir(), "broken-cmux")
+	if err := os.WriteFile(broken, []byte("#!/nonexistent-interpreter\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{missing, broken} {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			t.Setenv("CMUX_TUI_CLI", path)
+			code, _, stderr := invoke(systemTerminal, "run", "wait", "run", "-timeout", "150ms")
+			if code != 1 || !strings.Contains(stderr, path) {
+				t.Fatalf("executable failure = exit %d, stderr %q", code, stderr)
+			}
+		})
+	}
+}
+
+func TestRunWaitBoundsTransientProbeRetries(t *testing.T) {
+	f := fixture(t, 2)
+	addRunWaitWorker(t, f, "a-flaky")
+	addRunWaitWorker(t, f, "b-healthy")
+	var attempts atomic.Int32
+	f.terminal.inspectContext = func(ctx context.Context, term transport.Terminal, _ bool) (transport.Terminal, error) {
+		if term.ID == "a-flaky" {
+			attempts.Add(1)
+			return term, errors.New("temporary socket failure")
+		}
+		select {
+		case <-ctx.Done():
+			return term, ctx.Err()
+		case <-time.After(140 * time.Millisecond):
+			return sample{state: "done", seq: "12"}.observe(term, false)
+		}
+	}
+	page, err := (cli{f.terminal}).waitRun(t.Context(), "run", nil, time.Second)
+	if err != nil || len(page.Events) != 1 || page.Events[0].Task != "b-healthy" {
+		t.Fatalf("transient failure stalled sibling: events=%+v, err=%v", page.Events, err)
+	}
+	if count := attempts.Load(); count < 2 || count > 5 {
+		t.Fatalf("expected paced retries during sibling probe, got %d", count)
+	}
+}
+
+func TestRunWaitJoinsCancelledProbes(t *testing.T) {
+	f := fixture(t, 2)
+	addRunWaitWorker(t, f, "a-stalled")
+	addRunWaitWorker(t, f, "b-healthy")
+	started, stopped := make(chan struct{}), make(chan struct{})
+	f.terminal.inspectContext = func(ctx context.Context, term transport.Terminal, _ bool) (transport.Terminal, error) {
+		if term.ID == "a-stalled" {
+			close(started)
+			<-ctx.Done()
+			time.Sleep(25 * time.Millisecond) // Model cleanup after cancellation.
+			close(stopped)
+			return term, ctx.Err()
+		}
+		<-started
+		return sample{state: "done", seq: "12"}.observe(term, false)
+	}
+	if _, err := (cli{f.terminal}).waitRun(t.Context(), "run", nil, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("run wait returned before the cancelled probe finished")
+	}
+}
+
+func TestRunWaitCLIReapsSiblingProbe(t *testing.T) {
+	f := fixture(t, 2)
+	addRunWaitWorker(t, f, "stalled")
+	addRunWaitWorker(t, f, "worker")
+	configureRunWaitTerminal(t, "stalled", "11")
+	configureRunWaitTerminal(t, "worker", "11")
+	tmp := t.TempDir()
+	path, marker := filepath.Join(tmp, "cmux"), filepath.Join(tmp, "probe.pid")
+	t.Setenv("CMUX_TUI_CLI", path)
+	t.Setenv("KORY_EVENT_TEST_MARKER", marker)
+	writeRunWaitCMUX(t, path, `[{"app":"codex","state":"done","updated_seq":"12"}]`)
+	cmd := turnProcess(t, "run", "wait", "run", "-timeout", "3s")
+	cmd.Env = append(cmd.Env, "GORACE=atexit_sleep_ms=0")
+	out, err := cmd.CombinedOutput()
+	data, readErr := os.ReadFile(marker)
+	if readErr != nil {
+		t.Fatalf("probe did not start: %v, CLI output %s (%v)", readErr, out, err)
+	}
+	pid, pidErr := strconv.Atoi(strings.TrimSpace(string(data)))
+	if pidErr != nil || pid <= 1 {
+		t.Fatalf("invalid probe PID %q", data)
+	}
+	if probeErr := syscall.Kill(pid, 0); !errors.Is(probeErr, syscall.ESRCH) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Errorf("probe PID %d still existed at CLI exit: %v", pid, probeErr)
+	}
+	var page runs.EventPage
+	if err != nil || json.Unmarshal(out, &page) != nil || len(page.Events) != 1 ||
+		page.Events[0].Task != "worker" || page.Events[0].Type != "turn_finished" {
+		t.Fatalf("CLI failed to observe healthy worker: %s (%v)", out, err)
+	}
+}
+
+func configureRunWaitTerminal(t *testing.T, id, seq string) {
+	t.Helper()
+	if _, err := updateTask("run", id, func(task *runs.Task) error {
+		record, err := recordedTerminal(task)
+		if err != nil {
+			return err
+		}
+		record.ID, record.Name, record.Sequence = "term_"+id, id, seq
+		record.Tab, record.Pane, record.Workspace = "tab_"+id, "pane_fixture", "workspace"
+		return storeTerminal(task, record)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeRunWaitCMUX(t *testing.T, path, status string) {
+	t.Helper()
+	content := `#!/bin/sh
+case "$3 $4" in
+  'term_stalled show')
+    printf '%s\n' "$$" > "$KORY_EVENT_TEST_MARKER"
+    exec /bin/sleep 10 ;;
+  'term_worker show')
+    if [ -n "$KORY_EVENT_TEST_MARKER" ]; then
+      while [ ! -s "$KORY_EVENT_TEST_MARKER" ]; do /bin/sleep 0.01; done
+    fi
+    printf '%s\n' '{"id":"term_worker","tab_id":"tab_worker","running":true}' ;;
+  'list --agents')
+    printf '%s\n' '[{"terminal":"term_worker","tab_id":"tab_worker","pane_id":"pane_fixture","workspace_id":"workspace","harness":"codex","name":"worker"}]' ;;
+  'term_worker status')
+    printf '%s\n' '` + status + `' ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(content), 0700); err != nil {
+		t.Fatal(err)
 	}
 }

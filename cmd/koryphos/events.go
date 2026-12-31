@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"slices"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -66,7 +67,11 @@ type runProbe struct {
 // one lock, and checks for ledger-only changes independently of probe latency.
 func (c cli) waitRun(parent context.Context, runID string, since *string, timeout time.Duration) (runs.EventPage, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
-	defer cancel()
+	var probes sync.WaitGroup
+	defer func() {
+		cancel()
+		probes.Wait()
+	}()
 	run, err := runs.Load(runID)
 	if err != nil {
 		return runs.EventPage{}, err
@@ -84,10 +89,21 @@ func (c cli) waitRun(parent context.Context, runID string, since *string, timeou
 
 	samples := make(chan runProbe, runProbeSlots)
 	inFlight := make(map[string]bool)
+	probed := make(map[string]bool)
 	last := ""
 	ticker := time.NewTicker(runWaitInterval)
 	defer ticker.Stop()
 	pending := make([]runProbe, 0, runProbeSlots)
+	collect := func(sample runProbe) error {
+		delete(inFlight, sample.task.ID)
+		if errors.Is(sample.err, transport.ErrExecutable) {
+			return sample.err
+		}
+		if sample.record.ID != "" {
+			pending = append(pending, sample)
+		}
+		return nil
+	}
 	for {
 		if parent.Err() != nil {
 			return runs.EventPage{}, resultError{error: parent.Err(), code: 130}
@@ -98,18 +114,21 @@ func (c cli) waitRun(parent context.Context, runID string, since *string, timeou
 		if ctx.Err() != nil {
 			return page, resultError{error: ctx.Err(), value: page, code: deadlineExit}
 		}
-		c.startRunProbes(ctx, run, inFlight, &last, samples)
+		c.startRunProbes(ctx, run, inFlight, probed, &last, samples, &probes)
 		select {
 		case <-ctx.Done():
 		case <-ticker.C:
+			clear(probed)
+		case sample := <-samples:
+			if err := collect(sample); err != nil {
+				return runs.EventPage{}, err
+			}
 		}
 
 		// Drain only the results already available. Slow siblings keep their slots.
 		for count := len(samples); count > 0; count-- {
-			sample := <-samples
-			delete(inFlight, sample.task.ID)
-			if sample.record.ID != "" {
-				pending = append(pending, sample)
+			if err := collect(<-samples); err != nil {
+				return runs.EventPage{}, err
 			}
 		}
 		if len(pending) > 0 && ctx.Err() == nil {
@@ -140,7 +159,7 @@ func (c cli) waitRun(parent context.Context, runID string, since *string, timeou
 	}
 }
 
-func (c cli) startRunProbes(ctx context.Context, run *runs.Run, inFlight map[string]bool, last *string, samples chan<- runProbe) {
+func (c cli) startRunProbes(ctx context.Context, run *runs.Run, inFlight, probed map[string]bool, last *string, samples chan<- runProbe, probes *sync.WaitGroup) {
 	if len(inFlight) >= runProbeSlots {
 		return
 	}
@@ -153,15 +172,19 @@ func (c cli) startRunProbes(ctx context.Context, run *runs.Run, inFlight map[str
 	for offset := range ids {
 		id := ids[(start+offset)%len(ids)]
 		task := run.Tasks[id]
-		if inFlight[id] || task.Command != nil || !probeWorker(task) {
+		if inFlight[id] || probed[id] || task.Command != nil || !probeWorker(task) {
 			continue
 		}
 		record, err := recordedTerminal(task)
 		if err != nil || record.Status == "exited" || record.Dispatch == sending {
 			continue
 		}
-		inFlight[id], *last = true, id
-		go c.probeRunWorker(ctx, run.CreatedAt, task, record, samples)
+		inFlight[id], probed[id], *last = true, true, id
+		probes.Add(1)
+		go func() {
+			defer probes.Done()
+			c.probeRunWorker(ctx, run.CreatedAt, task, record, samples)
+		}()
 		if len(inFlight) >= runProbeSlots {
 			return
 		}
@@ -192,6 +215,8 @@ func (c cli) probeRunWorker(ctx context.Context, start time.Time, task *runs.Tas
 	err = verifyTerminal(previous.Terminal, observed, err)
 	sample := runProbe{task: task, runStart: start}
 	switch {
+	case errors.Is(err, transport.ErrExecutable):
+		sample.err = err
 	case probe.Err() != nil:
 		// A probe or waiter deadline is local to the observer.
 	case err != nil && !errors.Is(err, transport.ErrIdentity):

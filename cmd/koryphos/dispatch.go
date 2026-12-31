@@ -333,10 +333,6 @@ func turnOver(turn string) bool {
 
 // observeTurn is where evidence of completion is evaluated for the current attempt.
 func observeTurn(record *terminalRecord, previous terminalRecord, hasResponse bool) {
-	if previous.Turn == finished && hasResponse && record.State == "idle" && record.Status == "idle" {
-		record.Turn = finished
-		return
-	}
 	switch record.Dispatch {
 	case pending, sending:
 		record.Turn = notStarted
@@ -353,6 +349,13 @@ func observeTurn(record *terminalRecord, previous terminalRecord, hasResponse bo
 	}
 
 	state := record.State
+	last, lastErr := strconv.ParseUint(previous.Sequence, 10, 64)
+	sequence, seqErr := strconv.ParseUint(record.Sequence, 10, 64)
+	if previous.Turn == finished && hasResponse &&
+		((state == "idle" && record.Status == "idle") || seqErr != nil || lastErr != nil || sequence <= last) {
+		record.Turn = finished
+		return
+	}
 	if record.BaselineSequence == "" {
 		switch state {
 		case "done":
@@ -368,7 +371,6 @@ func observeTurn(record *terminalRecord, previous terminalRecord, hasResponse bo
 		}
 	} else {
 		baseline, baselineErr := strconv.ParseUint(record.BaselineSequence, 10, 64)
-		sequence, seqErr := strconv.ParseUint(record.Sequence, 10, 64)
 		switch {
 		case seqErr != nil || baselineErr != nil || sequence < baseline:
 			record.Turn = ""
@@ -390,10 +392,8 @@ func observeTurn(record *terminalRecord, previous terminalRecord, hasResponse bo
 		}
 	}
 	if record.Turn == ended && state == "idle" && previous.Turn == finished {
-		last, lastErr := strconv.ParseUint(previous.Sequence, 10, 64)
-		current, currentErr := strconv.ParseUint(record.Sequence, 10, 64)
-		if lastErr == nil && currentErr == nil && ((previous.State == "done" && current > last && current-last == 1) ||
-			(previous.State == "idle" && current == last)) {
+		if lastErr == nil && seqErr == nil && ((previous.State == "done" && sequence > last && sequence-last == 1) ||
+			(previous.State == "idle" && sequence == last)) {
 			record.Turn = finished
 		}
 	}
@@ -427,6 +427,14 @@ func saveTerminalObservation(task *runs.Task, record terminalRecord, observation
 	applyObservation(task, &record, observationErr)
 	if resultReason != "" {
 		task.Blocker = resultReason
+	}
+	// Preserve the last verified sequence when cmux omits its root status.
+	// Carry it forward after evaluating the sample's own evidence.
+	if _, err := strconv.ParseUint(record.Sequence, 10, 64); err != nil {
+		prior, _ := recordedTerminal(task)
+		if _, err := strconv.ParseUint(prior.Sequence, 10, 64); err == nil {
+			record.Sequence = prior.Sequence
+		}
 	}
 	previous := task.Terminal
 	if err := storeTerminal(task, record); err != nil {

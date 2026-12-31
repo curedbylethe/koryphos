@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -40,16 +41,19 @@ type Terminal struct {
 
 type cli string
 
+// ErrExecutable marks an invalid cmux configuration or an unusable binary.
+var ErrExecutable = errors.New("cmux executable unavailable")
+
 func nightly() (cli, error) {
 	path := os.Getenv("CMUX_TUI_CLI")
 	if path == "" {
 		path = bundledCLI
 	}
 	if !filepath.IsAbs(path) {
-		return "", errors.New("CMUX_TUI_CLI must point to an absolute executable path")
+		return "", fmt.Errorf("%w: CMUX_TUI_CLI must point to an absolute executable path", ErrExecutable)
 	}
 	if _, err := exec.LookPath(path); err != nil {
-		return "", fmt.Errorf("locate cmux Nightly: %w", err)
+		return "", fmt.Errorf("%w: locate cmux Nightly: %w", ErrExecutable, err)
 	}
 	return cli(path), nil
 }
@@ -572,6 +576,9 @@ func (c cli) runContext(parent context.Context, timeout time.Duration, input str
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
+	} else if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.ENOEXEC) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+		err = fmt.Errorf("%w: %w", ErrExecutable, err)
 	}
 	diagnostic := strings.TrimSpace(stderr.String())
 	if diagnostic == "" {

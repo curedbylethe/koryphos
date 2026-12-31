@@ -66,7 +66,7 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (retiremen
 	if inspectErr == nil && observed.Status == "exited" {
 		return retirementCheck{}, nil
 	}
-	next := withObservation(task, record, observed, inspectErr)
+	next, accepted := observeSample(task, record, observed, inspectErr)
 
 	hasProcess := record.PID != 0 || record.StartTime != ""
 	var processErr error
@@ -95,6 +95,8 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (retiremen
 	}
 
 	switch {
+	case !accepted:
+		return retirementCheck{}, errors.New("terminal observation is stale")
 	case next.Status == "working":
 		return retirementCheck{}, errors.New("worker is still working")
 	case next.Status == "blocked" && (next.State == "working" || next.Turn == running):

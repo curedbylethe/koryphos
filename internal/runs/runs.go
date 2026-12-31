@@ -20,6 +20,7 @@ type Run struct {
 	Tasks     map[string]*Task `json:"tasks"`
 	CreatedAt time.Time        `json:"created_at"`
 	UpdatedAt time.Time        `json:"updated_at"`
+	EventFeed *EventFeed       `json:"event_feed,omitempty"`
 
 	dir string
 }

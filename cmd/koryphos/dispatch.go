@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,22 +17,23 @@ import (
 )
 
 type terminalAPI struct {
-	process     func(string) transport.ProcessIdentity
-	processGone func(transport.ProcessIdentity) (bool, error)
-	doctor      func() (string, error)
-	start       func(string, string, string, string, string, []string) (transport.Terminal, error)
-	findWorker  func(string, string, string) (transport.Terminal, error)
-	inspect     func(transport.Terminal, bool) (transport.Terminal, error)
-	send        func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
-	now         func() time.Time
-	sleep       func(time.Duration)
-	read        func(transport.Terminal) (string, error)
+	process        func(string) transport.ProcessIdentity
+	processGone    func(transport.ProcessIdentity) (bool, error)
+	doctor         func() (string, error)
+	start          func(string, string, string, string, string, []string) (transport.Terminal, error)
+	findWorker     func(string, string, string) (transport.Terminal, error)
+	inspect        func(transport.Terminal, bool) (transport.Terminal, error)
+	inspectContext func(context.Context, transport.Terminal, bool) (transport.Terminal, error)
+	send           func(transport.Terminal, string, time.Duration) (transport.Terminal, error)
+	now            func() time.Time
+	sleep          func(time.Duration)
+	read           func(transport.Terminal) (string, error)
 }
 
 var systemTerminal = terminalAPI{
 	process: transport.TerminalProcess, processGone: transport.ProcessIdentity.Gone,
 	doctor: transport.Doctor, start: transport.Start, findWorker: transport.FindWorker, inspect: transport.Inspect,
-	send: transport.Send, read: transport.Read, now: time.Now, sleep: time.Sleep,
+	inspectContext: transport.InspectContext, send: transport.Send, read: transport.Read, now: time.Now, sleep: time.Sleep,
 }
 
 const (
@@ -310,19 +312,36 @@ func sameJSON(a, b json.RawMessage) bool {
 	return json.Compact(&left, a) == nil && json.Compact(&right, b) == nil && bytes.Equal(left.Bytes(), right.Bytes())
 }
 
-func withObservation(task *runs.Task, record terminalRecord, observed transport.Terminal, err error) terminalRecord {
+// observeSample rejects observations older than the last verified root status.
+func observeSample(task *runs.Task, record terminalRecord, observed transport.Terminal, err error) (terminalRecord, bool) {
 	switch {
 	case record.Status == "exited":
 		// A later lookup cannot undo an exit verified for this identity.
-		return record
+		return record, true
 	case err != nil:
 		record.Status = "unknown"
-		return record
+		return record, true
+	}
+	last, lastErr := strconv.ParseUint(record.Sequence, 10, 64)
+	sequence, seqErr := strconv.ParseUint(observed.Sequence, 10, 64)
+	if lastErr == nil && seqErr == nil && sequence < last {
+		// Worker wait still needs to flag an unverifiable submission when
+		// cmux regresses below its baseline before the turn starts.
+		baseline, baselineErr := strconv.ParseUint(record.BaselineSequence, 10, 64)
+		if record.Dispatch == submitted && record.Turn == notStarted && baselineErr == nil && sequence < baseline {
+			record.Turn = ""
+		}
+		return record, false
 	}
 	previous := record
 	record.Terminal = observed
 	observeTurn(&record, previous, task.Attempts[task.Attempt].Response != nil)
-	return record
+	// Evaluate the sample on its own evidence, but retain the high-water
+	// sequence when cmux omits its root status.
+	if seqErr != nil && lastErr == nil {
+		record.Sequence = previous.Sequence
+	}
+	return record, true
 }
 
 func turnOver(turn string) bool {
@@ -331,10 +350,6 @@ func turnOver(turn string) bool {
 
 // observeTurn is where evidence of completion is evaluated for the current attempt.
 func observeTurn(record *terminalRecord, previous terminalRecord, hasResponse bool) {
-	if previous.Turn == finished && hasResponse && record.State == "idle" && record.Status == "idle" {
-		record.Turn = finished
-		return
-	}
 	switch record.Dispatch {
 	case pending, sending:
 		record.Turn = notStarted
@@ -351,6 +366,13 @@ func observeTurn(record *terminalRecord, previous terminalRecord, hasResponse bo
 	}
 
 	state := record.State
+	last, lastErr := strconv.ParseUint(previous.Sequence, 10, 64)
+	sequence, seqErr := strconv.ParseUint(record.Sequence, 10, 64)
+	if previous.Turn == finished && hasResponse &&
+		((state == "idle" && record.Status == "idle") || seqErr != nil || lastErr != nil || sequence <= last) {
+		record.Turn = finished
+		return
+	}
 	if record.BaselineSequence == "" {
 		switch state {
 		case "done":
@@ -366,7 +388,6 @@ func observeTurn(record *terminalRecord, previous terminalRecord, hasResponse bo
 		}
 	} else {
 		baseline, baselineErr := strconv.ParseUint(record.BaselineSequence, 10, 64)
-		sequence, seqErr := strconv.ParseUint(record.Sequence, 10, 64)
 		switch {
 		case seqErr != nil || baselineErr != nil || sequence < baseline:
 			record.Turn = ""
@@ -388,10 +409,8 @@ func observeTurn(record *terminalRecord, previous terminalRecord, hasResponse bo
 		}
 	}
 	if record.Turn == ended && state == "idle" && previous.Turn == finished {
-		last, lastErr := strconv.ParseUint(previous.Sequence, 10, 64)
-		current, currentErr := strconv.ParseUint(record.Sequence, 10, 64)
-		if lastErr == nil && currentErr == nil && ((previous.State == "done" && current > last && current-last == 1) ||
-			(previous.State == "idle" && current == last)) {
+		if lastErr == nil && seqErr == nil && ((previous.State == "done" && sequence > last && sequence-last == 1) ||
+			(previous.State == "idle" && sequence == last)) {
 			record.Turn = finished
 		}
 	}
@@ -403,7 +422,11 @@ func recordObservation(runID string, previous *runs.Task, record terminalRecord,
 	if record.Status == "exited" {
 		observationErr = nil
 	}
-	return saveObservation(runID, previous, withObservation(previous, record, observed, observationErr), observationErr, resultReason)
+	next, accepted := observeSample(previous, record, observed, observationErr)
+	if !accepted {
+		return previous, nil
+	}
+	return saveObservation(runID, previous, next, observationErr, resultReason)
 }
 
 func saveObservation(runID string, previous *runs.Task, record terminalRecord, observationErr error, resultReason string) (*runs.Task, error) {
@@ -411,18 +434,29 @@ func saveObservation(runID string, previous *runs.Task, record terminalRecord, o
 		if !sameObservationSnapshot(task, previous) {
 			return errObservationConflict
 		}
-		if task.State == "retired" {
-			return nil
-		}
-		if observationErr == nil {
-			observeWorkerCompletion(task, record)
-		}
-		applyObservation(task, &record, observationErr)
-		if resultReason != "" {
-			task.Blocker = resultReason
-		}
-		return storeTerminal(task, record)
+		return saveTerminalObservation(task, record, observationErr, resultReason)
 	})
+}
+
+func saveTerminalObservation(task *runs.Task, record terminalRecord, observationErr error, resultReason string) error {
+	if task.State == "retired" {
+		return nil
+	}
+	if observationErr == nil {
+		observeWorkerCompletion(task, record)
+	}
+	applyObservation(task, &record, observationErr)
+	if resultReason != "" {
+		task.Blocker = resultReason
+	}
+	previous := task.Terminal
+	if err := storeTerminal(task, record); err != nil {
+		return err
+	}
+	if sameJSON(task.Terminal, previous) {
+		task.Terminal = previous
+	}
+	return nil
 }
 
 func applyObservation(task *runs.Task, record *terminalRecord, observationErr error) {
@@ -627,7 +661,7 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 		}
 
 		if inspectErr == nil || failures >= 3 || identityFailed {
-			next := withObservation(task, record, observed, inspectErr)
+			next, accepted := observeSample(task, record, observed, inspectErr)
 			state, reason := observationOutcome(next, inspectErr)
 			if needsAttention(state, next) || (brief == nil && next.Dispatch == submitted && next.Turn == finished) {
 				saved, err := saveObservation(runID, task, next, inspectErr, reason)
@@ -636,12 +670,12 @@ func (c cli) pollWorker(runID string, task *runs.Task, record terminalRecord, ti
 				}
 				return observedResult(saved, err)
 			}
-			if brief != nil && next.Status == "idle" && c.terminal.now().Before(deadline) {
+			if brief != nil && accepted && next.Status == "idle" && c.terminal.now().Before(deadline) {
 				if err := runs.ReconcileForDispatch(runID, task.ID); err != nil {
 					return nil, err
 				}
 				if c.terminal.now().Before(deadline) {
-					saved, err := c.submit(runID, task, record, observed, *brief, deadline)
+					saved, err := c.submit(runID, task, record, next.Terminal, *brief, deadline)
 					if errors.Is(err, errObservationConflict) {
 						continue
 					}

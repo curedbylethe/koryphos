@@ -136,12 +136,21 @@ func receiveTurn(args []string, stdin io.Reader) error {
 		if attempt < 1 {
 			return errors.New("no submitted brief for completion payload")
 		}
+		prior := task.Attempts[attempt].Response
+		if prior != nil && prior.Turn == turn && prior.Session == session &&
+			prior.Terminal == record.ID && prior.Bytes == len(*message) {
+			if text, err := run.ResponseText(*prior); err == nil && text == *message {
+				return runs.ErrUnchanged
+			}
+		}
 		if err := run.StoreResponse(task, runs.Response{
 			Attempt: attempt, Session: session, Turn: turn, Terminal: record.ID,
 		}, *message); err != nil {
 			return err
 		}
-		if attempt == task.Attempt {
+		// A repeated turn ID can refresh the response text without proving
+		// that the worker's current turn or delivery has changed.
+		if attempt == task.Attempt && knownAttempt == 0 {
 			record.Turn = finished
 			if record.Dispatch == sending {
 				recordDelivery(task, "response", task.Attempts[attempt].Response.ReceivedAt)

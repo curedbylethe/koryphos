@@ -19,12 +19,12 @@ import (
 )
 
 const exitHelp = `Exit codes
-  0    Command completed. For wait, the turn finished.
+  0    Command completed. Worker wait finished a turn. Run wait delivered a batch.
   1    Command error.
   3    Worker needs attention or command execution failed.
-  124  Deadline passed while waiting for a worker or running a command.
-  130  Command execution interrupted.
-Worker attention and wait deadlines include the task on stdout. Command execution failures with saved evidence include the result on stdout.`
+  124  Deadline passed while waiting for a worker, waiting on a run, or running a command.
+  130  Command execution or run wait interrupted.
+Worker attention and worker wait deadlines include the task on stdout. Run wait deadlines include the current event envelope on stdout. Command execution failures with saved evidence include the result on stdout.`
 
 type helpTopic struct {
 	name, positionals, description string
@@ -40,8 +40,10 @@ var helpTopics = []helpTopic{
 	{"profiles list", "", "List the available worker profiles.", false},
 	{"skill", "", "Use skill install to copy the companion skill.", false},
 	{"skill install", "DIR", "Install the companion skill in a new directory.", false},
-	{"run", "", "Use run create to create a run.", false},
+	{"run", "", "Create a run or observe run-wide events.", false},
 	{"run create", "RUN", "Create a run in the current Git repository.", true},
+	{"run events", "RUN", "Read current actions and committed events as compact JSON.", true},
+	{"run wait", "RUN", "Wait for a run-wide supervision batch as compact JSON.", true},
 	{"status", "RUN", "Show the saved run and its objectives.", false},
 	{"resume", "RUN", "Check the run against Git and the terminal session.", false},
 	{"analytics", "RUN", "Summarize saved run timing and evidence coverage as JSON.", false},
@@ -170,6 +172,8 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 				_, err = c.command([]string{"doctor", "-h"})
 			case "run create":
 				_, err = createRun("", helpArgs)
+			case "run events", "run wait":
+				_, err = c.runEvents(strings.TrimPrefix(topic.name, "run "), "", helpArgs)
 			case "result":
 				_, err = attemptResult("", "", helpArgs)
 			case "command run", "command accept", "command recover":
@@ -308,8 +312,13 @@ func (c cli) command(args []string) (any, error) {
 			return pathResult{args[2]}, installSkill(args[2])
 		}
 	case "run":
-		if len(args) >= 3 && args[1] == "create" && positional(args[2]) {
-			return createRun(args[2], args[3:])
+		if len(args) >= 3 && positional(args[2]) {
+			switch args[1] {
+			case "create":
+				return createRun(args[2], args[3:])
+			case "events", "wait":
+				return c.runEvents(args[1], args[2], args[3:])
+			}
 		}
 	case "status", "resume":
 		if len(args) == 2 && positional(args[1]) {

@@ -170,6 +170,17 @@ func (r *Run) eachRun(visit func(*Run)) error {
 	return r.scanRuns(visit, false)
 }
 
+// ErrLedgerLoad marks a failure while loading a sibling run ledger.
+var ErrLedgerLoad = errors.New("ledger load failed")
+
+type ledgerLoadError struct {
+	id  string
+	err error
+}
+
+func (e ledgerLoadError) Error() string   { return fmt.Sprintf("load run %q: %v", e.id, e.err) }
+func (e ledgerLoadError) Unwrap() []error { return []error{ErrLedgerLoad, e.err} }
+
 func (r *Run) scanRuns(visit func(*Run), keepGoing bool) error {
 	app := filepath.Dir(r.dir)
 	entries, err := os.ReadDir(app)
@@ -190,7 +201,7 @@ func (r *Run) scanRuns(visit func(*Run), keepGoing bool) error {
 			}
 			run, err = Load(id)
 			if err != nil {
-				err := fmt.Errorf("load run %q: %w", id, err)
+				err := ledgerLoadError{id: id, err: err}
 				if !keepGoing {
 					return err
 				}

@@ -12,6 +12,10 @@ import (
 	"github.com/curedbylethe/koryphos/internal/transport"
 )
 
+func namedIdleWorker(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
+	return transport.Terminal{ID: name, Status: "idle", State: "idle", Sequence: "1"}, nil
+}
+
 func TestWorkerAttributionReviewDisposition(t *testing.T) {
 	f := submittedFixture(t)
 	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
@@ -49,7 +53,7 @@ func TestWorkerAttributionReviewDisposition(t *testing.T) {
 	}
 	tree := filepath.Join(t.TempDir(), "reviewer")
 	f.git(t, "worktree", "add", "-b", "reviewer", tree)
-	f.terminal.start = idleTestWorker
+	f.terminal.start = namedIdleWorker
 	f.terminal.inspect = sample{state: "done", seq: "20"}.observe
 	sends := 0
 	f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
@@ -131,7 +135,7 @@ func TestAttributionReviewerDeliveryScopeAndInfraRetryFollowUp(t *testing.T) {
 	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-revision", f.revision)
 	tree := filepath.Join(t.TempDir(), "reviewer")
 	f.git(t, "worktree", "add", "-b", "reviewer", tree)
-	f.terminal.start = idleTestWorker
+	f.terminal.start = namedIdleWorker
 	f.terminal.inspect = sample{state: "done", seq: "20"}.observe
 	mustInvoke(t, f.terminal, "worker", "start", "run", "reviewer", "-tree", tree, "-brief", f.brief,
 		"-reviews", "task", "-review-scope", "full", "-candidate", f.revision, "-profile", "default")
@@ -319,7 +323,7 @@ func TestAttributionReviewEscalationPhaseWithoutReplaces(t *testing.T) {
 	mustInvoke(t, f.terminal, "worker", "report", "run", "task", "-file", f.brief, "-revision", f.revision)
 	tree := filepath.Join(t.TempDir(), "reviewer")
 	f.git(t, "worktree", "add", "-b", "reviewer", tree)
-	f.terminal.start = idleTestWorker
+	f.terminal.start = namedIdleWorker
 	f.terminal.inspect = sample{state: "done", seq: "20"}.observe
 	base := []string{"worker", "start", "run", "reviewer", "-tree", tree, "-brief", f.brief,
 		"-reviews", "task", "-review-scope", "full", "-candidate", f.revision, "-profile", "default",

@@ -426,7 +426,7 @@ func redactSessionOutput(value any, private map[string]bool, lookupErr error) an
 		ObjectivesError string                  `json:"objectives_error,omitempty"`
 	}:
 		v.Run = publicSessionRun(v.Run, redact, redactTurn)
-		v.ObjectivesError = redact(v.ObjectivesError)
+		v.ObjectivesError = privateSessionRedactor(private).Replace(v.ObjectivesError)
 		if v.Objectives != nil {
 			objectives := slices.Clone(*v.Objectives)
 			for i := range objectives {

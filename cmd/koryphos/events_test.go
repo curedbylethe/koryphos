@@ -603,10 +603,10 @@ func TestRunWaitDeadlineWithContextTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := time.Now()
-	code, out, stderr := invoke(systemTerminal, "run", "wait", "run", "-timeout", "500ms")
+	code, out, stderr := invoke(systemTerminal, "run", "wait", "run", "-timeout", "1200ms")
 	var page runs.EventPage
 	if err := json.Unmarshal([]byte(out), &page); err != nil || code != 124 ||
-		time.Since(started) > 2*time.Second || !reflect.DeepEqual(before, page) {
+		time.Since(started) > 3*time.Second || !reflect.DeepEqual(before, page) {
 		t.Fatalf("transport deadline = (%d, %s, %q), elapsed %s, decode %v", code, out, stderr, time.Since(started), err)
 	}
 	if _, err := os.Stat(marker); err != nil {

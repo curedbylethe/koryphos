@@ -338,7 +338,8 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	set := flags("worker start")
 	file := set.String("brief", "", "worker brief file")
 	tree := set.String("tree", "", "worker Git worktree")
-	name := set.String("profile", "default", "profile name")
+	name := set.String("profile", "default", "profile name (overrides the category mapping)")
+	category := set.String("category", "", "task category (exploration, mechanical, implementation, review, research, documentation)")
 	after := set.String("after", "", "comma-separated dependencies")
 	replaces := set.String("replaces", "", "predecessor task ID or RUN/TASK")
 	reviews := set.String("reviews", "", "task ID in this run to review")
@@ -350,6 +351,19 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 	settingsFlags(set, "worker-", &worker)
 	if err := parse(set, args); err != nil {
 		return nil, err
+	}
+	var explicitProfile *string
+	var categoryProvided bool
+	set.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "profile":
+			explicitProfile = name
+		case "category":
+			categoryProvided = true
+		}
+	})
+	if categoryProvided && *category == "" {
+		return nil, errors.New("-category requires a task category")
 	}
 	if *reviews == "" && *overBudget != "" {
 		return nil, errors.New("-over-budget requires -reviews")
@@ -392,7 +406,7 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 			project = manager
 		}
 	}
-	settings, err := profile.Resolve(project, *name, invocation, worker)
+	settings, err := profile.ResolveWorker(project, explicitProfile, *category, invocation, worker)
 	if err != nil {
 		return nil, err
 	}
@@ -437,10 +451,14 @@ func (c cli) start(runID, taskID string, args []string) (any, error) {
 			return nil, err
 		}
 	}
+	selectedProfile := *name
+	if settings.Profile != "" {
+		selectedProfile = settings.Profile
+	}
 	if _, err := runs.Reserve(runID, runs.Reservation{
 		ID: taskID, Tree: worktree, Brief: brief, Deps: deps, Config: config, Limit: settings.Concurrency,
 		Replaces: *replaces, Reviews: *reviews, OverBudget: *overBudget,
-		Producer: runs.AttemptProducer{Kind: "worker", Profile: *name, Harness: settings.Harness},
+		Producer: runs.AttemptProducer{Kind: "worker", Profile: selectedProfile, Harness: settings.Harness},
 	}); err != nil {
 		return nil, err
 	}

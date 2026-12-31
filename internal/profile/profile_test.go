@@ -140,9 +140,9 @@ func TestStrictConfiguration(t *testing.T) {
 		project     bool
 		want        string
 	}{
-		{name: "unknown", input: "extra = 'private value'", want: "unknown setting extra. Accepted keys are concurrency, placement, profiles, accounts"},
+		{name: "unknown", input: "extra = 'private value'", want: "unknown setting extra. Accepted keys are concurrency, placement, profiles, accounts, categories"},
 		{name: "project unknown", input: "extra = 'private value'", project: true, want: "unknown setting extra. Accepted keys are concurrency, placement, profiles"},
-		{name: "case sensitive", input: "Concurrency = 4", want: "unknown setting Concurrency. Accepted keys are concurrency, placement, profiles, accounts"},
+		{name: "case sensitive", input: "Concurrency = 4", want: "unknown setting Concurrency. Accepted keys are concurrency, placement, profiles, accounts, categories"},
 		{name: "profile unknown", input: "[profiles.default]\nspeeed = 'private value'", want: "unknown setting profiles.default.speeed. Accepted keys are harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency, account, native_profile"},
 		{name: "profile case sensitive", input: "[profiles.default]\nHarness = 'codex'", want: "unknown setting Harness. Accepted keys are harness, model, effort, speed, sandbox, skill, workflow, mode, placement, concurrency, account, native_profile"},
 		{name: "profile name", input: "[profiles.'bad.name']", want: `invalid profile name "bad.name". Use ASCII letters, digits, underscores and hyphens, with no leading hyphen`},
@@ -194,6 +194,24 @@ func TestProjectSandboxCannotWeakenUserProfile(t *testing.T) {
 	writeFile(t, project, "[profiles.default]\nsandbox = 'workspace-write'", 0600)
 	if _, err := Resolve(root, "", Settings{}, Settings{}); err == nil {
 		t.Fatal("expected a downgrade error")
+	}
+}
+
+func TestCategoryConfigValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name, contents, want string
+	}{
+		{"unknown", "categories = { triage = 'default' }", `unsupported category "triage"`},
+		{"empty category", "[categories]\n'' = 'default'\n", "category name must be nonempty"},
+		{"empty target", "[categories]\nreview = ''\n", `category "review" requires a profile name`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, user, _ := testConfig(t)
+			writeFile(t, user, tt.contents, 0600)
+			if _, err := List(root); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("List error = %v; want %q", err, tt.want)
+			}
+		})
 	}
 }
 

@@ -97,7 +97,34 @@ files and logs until the tool and database versions agree.
 
 ## Upgrade, repair or remove
 
-Save the previous binaries and configuration first. Preview an upgrade
+Save the previous binaries and configuration first. Finish or pause workers
+before upgrading. Keep the state directory private and make a backup while
+no process is writing to it. Version 0.2.0 reads older snapshots without
+inventing missing times. A 0.1.1 manager can reject a ledger that contains
+a completed command when it scans other runs. Keep new command runs out
+of a state directory that an older manager still uses.
+
+For a trial, set `XDG_STATE_HOME` to a separate absolute directory in a
+dedicated terminal. Keep it set for the entire trial. Use separate worktrees
+because ownership checks and review budgets cannot span state directories.
+Never move an active objective between them.
+
+Upgrade the CLI through the original package manager or repeat the
+[Go installation](configuration.md#install-with-go). Check `koryphos version`
+and `koryphos doctor -h`. The skill installer refuses an existing directory.
+Extract the new skill separately and compare it with your installed copy.
+
+```sh
+preview=$(mktemp -d)
+koryphos skill install "$preview/koryphos"
+diff -ru "$HOME/.agents/skills/koryphos" "$preview/koryphos"
+```
+
+A diff exit code of 1 means the copies differ. Back up your existing skill,
+preserve local edits when applying the changes and restart the manager
+session. Keep existing harness links pointed at the shared skill.
+
+For the engineering tools, preview an upgrade
 with the same targets, compare changes and rerun the checks. After partial
 setup, identify which provider failed and rerun its preview before applying
 a repair. Compare unrelated settings with the backup. Verify the intended

@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -14,6 +16,10 @@ import (
 func TestDoctorEngineeringMissing(t *testing.T) {
 	engineeringFixture(t)
 	report := invokeEngineering(t)
+	if report.Profile != "" || report.ProfileHarness != "" || report.CodexHomeSource != "ambient_default" ||
+		report.AgentsOverrideShadowing || len(report.Warnings) != 0 {
+		t.Fatalf("unexpected ambient scope: %+v", report)
+	}
 	for _, tool := range []string{"engentic", "tokless"} {
 		requireEngineeringStatus(t, report.Tools[tool], engineeringMissing)
 	}
@@ -56,6 +62,10 @@ func TestDoctorEngineeringPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := invokeEngineering(t)
+	if report.CodexHomeSource != "env_codex_home" || !report.AgentsOverrideShadowing ||
+		len(report.Warnings) != 1 || !strings.Contains(report.Warnings[0], "AGENTS.override.md takes precedence and shadows AGENTS.md") {
+		t.Fatalf("unexpected override scope: %+v", report)
+	}
 	requireEngineeringStatus(t, report.Tools["tokless"], engineeringUnverified)
 	codex := report.Harnesses["codex"]
 	requireEngineeringStatus(t, codex.Launcher, engineeringDetected)
@@ -134,7 +144,10 @@ other = "private-fixture-value"
 	requireEngineeringStatus(t, report.Harnesses["opencode"].Capabilities["codegraph"], engineeringDetected)
 	native := report.Harnesses["opencode-native"]
 	requireEngineeringStatus(t, native.Launcher, engineeringDetected)
-	requireEngineeringStatus(t, native.Capabilities["codegraph"], engineeringUnverified)
+	requireEngineeringStatus(t, native.Capabilities["engentic"], engineeringUnsupported)
+	for _, tool := range engineeringToolIDs {
+		requireEngineeringStatus(t, native.Capabilities[tool], engineeringUnverified)
+	}
 	agy := report.Harnesses["antigravity"]
 	requireEngineeringStatus(t, agy.Capabilities["context-mode"], engineeringDetected)
 	requireEngineeringStatus(t, agy.Capabilities["rtk"], engineeringDetected)
@@ -180,11 +193,7 @@ func TestDoctorEngineeringUnverifiedEvidence(t *testing.T) {
 
 func TestDoctorEngineeringFlags(t *testing.T) {
 	engineeringFixture(t)
-	code, stdout, stderr := invoke(terminalAPI{}, "doctor", "-engineering", "-profile", "")
-	if code != 1 || stdout != "" || !strings.Contains(stderr, "cannot be combined") {
-		t.Fatalf("combined flags = (%d, %q, %q)", code, stdout, stderr)
-	}
-	code, stdout, stderr = invoke(terminalAPI{}, "doctor", "-h")
+	code, stdout, stderr := invoke(terminalAPI{}, "doctor", "-h")
 	if code != 0 || stderr != "" || !strings.Contains(stdout, "-engineering") {
 		t.Fatalf("help = (%d, %q, %q)", code, stdout, stderr)
 	}
@@ -193,6 +202,116 @@ func TestDoctorEngineeringFlags(t *testing.T) {
 	code, stdout, stderr = invoke(terminal, "doctor", "-engineering=false")
 	if code != plainCode || stdout != plainOut || stderr != plainErr || code != 0 {
 		t.Fatalf("disabled flag = (%d, %q, %q), plain = (%d, %q, %q)", code, stdout, stderr, plainCode, plainOut, plainErr)
+	}
+}
+
+func TestDoctorEngineeringProfiles(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, bin := engineeringFixture(t)
+	if err := os.Symlink(git, filepath.Join(bin, "git")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s (%v)", out, err)
+	}
+	a, b := filepath.Join(home, "a"), filepath.Join(home, "other", "b")
+	link, target := filepath.Join(home, "alias"), filepath.Join(home, "other", "child")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", link+"/../.config")
+	config := filepath.Join(home, "other", ".config", "koryphos", "config.toml")
+	writeEngineeringFixture(t, config,
+		fmt.Sprintf(`[accounts]
+alpha = %q
+beta = %q
+[profiles.first]
+account = "alpha"
+[profiles.second]
+account = "beta"
+`, a, link+"/../b"), 0600)
+	writeEngineeringFixture(t, ".koryphos.toml", "[profiles.native]\nharness = \"opencode-native\"\n", 0600)
+	writeEngineeringFixture(t, filepath.Join(a, "config.toml"), "[mcp_servers.context_mode]\ncommand = \"private-fixture-value\"\n", 0600)
+	writeEngineeringFixture(t, filepath.Join(a, "AGENTS.md"), "## Build Discipline (ponytail)\n", 0600)
+	writeEngineeringFixture(t, filepath.Join(a, "AGENTS.override.md"), " \t\n", 0600)
+	writeEngineeringFixture(t, filepath.Join(b, "hooks.json"), `{"hooks":{"PreToolUse":[{"hooks":[{"command":"tokless rtk-hook codex"}]}]}}`, 0600)
+	writeEngineeringFixture(t, filepath.Join(b, "AGENTS.md"), "## Build Discipline (ponytail)\n", 0600)
+	writeEngineeringFixture(t, filepath.Join(b, "AGENTS.override.md"), "private-fixture-value\n", 0600)
+	writeEngineeringFixture(t, filepath.Join(home, ".codex", "config.toml"), "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n", 0600)
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+
+	before := engineeringSnapshot(t, home)
+	ambient := invokeEngineering(t)
+	first := invokeEngineering(t, "-profile", "first")
+	second := invokeEngineering(t, "-profile", "second")
+	native := invokeEngineering(t, "-profile", "native")
+	if after := engineeringSnapshot(t, home); !reflect.DeepEqual(before, after) {
+		t.Fatal("profile-scoped doctor modified the fixture tree")
+	}
+	for _, report := range []engineeringReport{first, second} {
+		if report.ProfileHarness != "codex" || report.CodexHomeSource != "profile_account" {
+			t.Fatalf("unexpected account scope: %+v", report)
+		}
+	}
+	if first.AgentsOverrideShadowing || len(first.Warnings) != 0 || !second.AgentsOverrideShadowing ||
+		len(second.Warnings) != 1 || !strings.Contains(second.Warnings[0], "shadows AGENTS.md") {
+		t.Fatalf("unexpected override evidence for first and second profiles: %+v, %+v", first, second)
+	}
+	if first.Profile != "first" || second.Profile != "second" {
+		t.Fatalf("profile names = %q and %q", first.Profile, second.Profile)
+	}
+	requireEngineeringStatus(t, first.Harnesses["codex"].Capabilities["context-mode"], engineeringDetected)
+	requireEngineeringStatus(t, first.Harnesses["codex"].Capabilities["ponytail"], engineeringDetected)
+	requireEngineeringStatus(t, first.Harnesses["codex"].Capabilities["rtk"], engineeringMissing)
+	requireEngineeringStatus(t, second.Harnesses["codex"].Capabilities["context-mode"], engineeringMissing)
+	requireEngineeringStatus(t, second.Harnesses["codex"].Capabilities["ponytail"], engineeringMissing)
+	requireEngineeringStatus(t, second.Harnesses["codex"].Capabilities["rtk"], engineeringDetected)
+	requireEngineeringStatus(t, ambient.Harnesses["codex"].Capabilities["codegraph"], engineeringDetected)
+	requireEngineeringStatus(t, first.Harnesses["codex"].Capabilities["codegraph"], engineeringMissing)
+	requireEngineeringStatus(t, second.Harnesses["codex"].Capabilities["codegraph"], engineeringMissing)
+	if native.Profile != "native" || native.ProfileHarness != "opencode-native" || native.CodexHomeSource != "env_codex_home" ||
+		!strings.Contains(native.Scope, "Codex row shows ambient evidence") || !reflect.DeepEqual(native.Harnesses, ambient.Harnesses) {
+		t.Fatalf("unexpected non-Codex profile scope: %+v", native)
+	}
+
+	t.Setenv("CODEX_HOME", a)
+	ambient = invokeEngineering(t)
+	if ambient.CodexHomeSource != "env_codex_home" || !reflect.DeepEqual(ambient.Harnesses, first.Harnesses) {
+		t.Fatal("ambient CODEX_HOME and the first profile produced different harness evidence")
+	}
+
+	t.Setenv("CODEX_HOME", "")
+	ambient = invokeEngineering(t)
+	defaultProfile := invokeEngineering(t, "-profile", "")
+	if defaultProfile.Profile != "default" || defaultProfile.ProfileHarness != "codex" ||
+		defaultProfile.CodexHomeSource != "ambient_default" || !reflect.DeepEqual(defaultProfile.Harnesses, ambient.Harnesses) {
+		t.Fatalf("unexpected default profile scope: %+v", defaultProfile)
+	}
+	requireEngineeringStatus(t, ambient.Harnesses["codex"].Capabilities["codegraph"], engineeringDetected)
+
+	t.Run("default user config through symlink", func(t *testing.T) {
+		t.Setenv("HOME", link+"/..")
+		t.Setenv("XDG_CONFIG_HOME", "")
+		report := invokeEngineering(t, "-profile", "second")
+		requireEngineeringStatus(t, report.Harnesses["codex"].Capabilities["rtk"], engineeringDetected)
+	})
+
+	code, stdout, stderr := invoke(terminalAPI{}, "doctor", "-engineering", "-profile", "nonexistent")
+	if code != 1 || stdout != "" || !strings.Contains(stderr, `unknown profile "nonexistent"`) {
+		t.Fatalf("unknown profile = (%d, %q, %q)", code, stdout, stderr)
+	}
+	writeEngineeringFixture(t, config,
+		"[profiles.example]\nharness = \"private-fixture-value\"\n", 0600)
+	code, stdout, stderr = invoke(terminalAPI{}, "doctor", "-engineering", "-profile", "example")
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "could not resolve profile") ||
+		strings.Contains(stderr, "private-fixture-value") || strings.Contains(stderr, home) {
+		t.Fatalf("invalid profile config = (%d, %q, %q)", code, stdout, stderr)
 	}
 }
 
@@ -209,13 +328,14 @@ func engineeringFixture(t *testing.T) (string, string) {
 	return home, bin
 }
 
-func invokeEngineering(t *testing.T) engineeringReport {
+func invokeEngineering(t *testing.T, args ...string) engineeringReport {
 	t.Helper()
-	code, stdout, stderr := invoke(terminalAPI{}, "doctor", "-engineering")
+	code, stdout, stderr := invoke(terminalAPI{}, append([]string{"doctor", "-engineering"}, args...)...)
 	var report engineeringReport
 	if err := json.Unmarshal([]byte(stdout), &report); code != 0 || stderr != "" || err != nil || report.RuntimeProbed ||
 		len(report.Tools) != 3 || len(report.Harnesses) != 6 || strings.Contains(stdout, "private-fixture-value") ||
-		strings.Contains(stdout, os.Getenv("HOME")) {
+		strings.Contains(stdout, os.Getenv("HOME")) || !strings.Contains(stdout, `"runtime_probed":false`) ||
+		!strings.Contains(report.Scope, "Context-Mode schema compatibility or service health") {
 		t.Fatalf("engineering doctor = (%d, %q, %q), parse error %v", code, stdout, stderr, err)
 	}
 	return report
@@ -248,6 +368,11 @@ func engineeringSnapshot(t *testing.T, home string) map[string]string {
 		if entry.IsDir() {
 			snapshot[path] = ""
 			return nil
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(path)
+			snapshot[path] = target
+			return err
 		}
 		body, err := os.ReadFile(path)
 		snapshot[path] = string(body)

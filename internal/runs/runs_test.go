@@ -332,10 +332,27 @@ func TestReconcileInvalidCheckout(t *testing.T) {
 		},
 		{
 			name: "missing Git metadata",
-			change: func(t *testing.T, _, tree string) {
+			change: func(t *testing.T, repo, tree string) {
 				if err := os.Rename(filepath.Join(tree, ".git"), tree+".git-pointer"); err != nil {
 					t.Fatal(err)
 				}
+				if got := testGit(t, tree, "rev-parse", "--show-toplevel"); got != repo {
+					t.Fatalf("Git fell through to %q, want enclosing repo %q", got, repo)
+				}
+				realGit, err := exec.LookPath("git")
+				if err != nil {
+					t.Fatal(err)
+				}
+				bin := t.TempDir()
+				// The production Git helper strips inherited GIT_* variables.
+				// Set the ceiling at the test subprocess boundary.
+				wrapper := "#!/bin/sh\nGIT_CEILING_DIRECTORIES=\"$RUNS_TEST_GIT_CEILING\" exec \"$RUNS_TEST_GIT\" \"$@\"\n"
+				if err := os.WriteFile(filepath.Join(bin, "git"), []byte(wrapper), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("RUNS_TEST_GIT", realGit)
+				t.Setenv("RUNS_TEST_GIT_CEILING", repo)
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 			},
 			reason: "invalid Git checkout",
 		},
@@ -343,6 +360,14 @@ func TestReconcileInvalidCheckout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := testRepo(t)
 			tree := filepath.Join(t.TempDir(), "worker")
+			if tc.name == "missing Git metadata" {
+				var err error
+				repo, err = canonicalDir(repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tree = filepath.Join(repo, "worker")
+			}
 			testGit(t, repo, "worktree", "add", "-b", "worker", tree)
 			r := testRun(t, repo, 2)
 			worker := reserveTask(t, r.ID, "worker", tree)

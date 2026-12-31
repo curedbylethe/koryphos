@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
+	"github.com/curedbylethe/koryphos/internal/profile"
 )
 
 const (
@@ -36,25 +38,74 @@ type engineeringHarness struct {
 }
 
 type engineeringReport struct {
-	Scope             string                        `json:"scope"`
-	RuntimeProbed     bool                          `json:"runtime_probed"`
-	Tools             map[string]engineeringCheck   `json:"tools"`
-	EngenticWithTools []string                      `json:"engentic_with_tools"`
-	Harnesses         map[string]engineeringHarness `json:"harnesses"`
+	Scope                   string                        `json:"scope"`
+	RuntimeProbed           bool                          `json:"runtime_probed"`
+	Tools                   map[string]engineeringCheck   `json:"tools"`
+	EngenticWithTools       []string                      `json:"engentic_with_tools"`
+	Harnesses               map[string]engineeringHarness `json:"harnesses"`
+	Profile                 string                        `json:"profile,omitempty"`
+	ProfileHarness          string                        `json:"profile_harness,omitempty"`
+	CodexHomeSource         string                        `json:"codex_home_source"`
+	AgentsOverrideShadowing bool                          `json:"agents_override_shadowing"`
+	Warnings                []string                      `json:"warnings,omitempty"`
 }
 
 var engineeringToolIDs = []string{
 	"rtk", "projectmem", "codegraph", "ponytail", "principles", "caveman", "context-mode", "headroom",
 }
 
-// checkEngineering deliberately bypasses the transport and profile checks.
-// Even help and version probes on third-party CLIs can initialize local state.
 func checkEngineering() engineeringReport {
+	return inspectEngineering("", "", "")
+}
+
+func checkProfileEngineering(name string) (engineeringReport, error) {
+	if name == "" {
+		name = "default"
+	}
+	root, err := gitRoot(".")
+	if err != nil {
+		return engineeringReport{}, errors.New("doctor: run profile-scoped engineering checks from a Git checkout")
+	}
+	settings, err := profile.Resolve(root, name, profile.Settings{}, profile.Settings{})
+	if err != nil {
+		// Profile parse and validation errors can contain private config values.
+		if strings.HasPrefix(err.Error(), "unknown profile ") {
+			return engineeringReport{}, fmt.Errorf("doctor: unknown profile %q", name)
+		}
+		return engineeringReport{}, fmt.Errorf("doctor: could not resolve profile %q from Koryphos configuration", name)
+	}
+	var accountHome string
+	if settings.Harness == "codex" && settings.Account != "" {
+		// Resolve validates the alias against the user config. Read that mapping
+		// directly because profile.Command also requires a harness executable.
+		configDir := os.Getenv("XDG_CONFIG_HOME")
+		if configDir == "" {
+			home, _ := os.UserHomeDir()
+			configDir = engineeringPathUnder(home, ".config")
+		}
+		config := readEngineeringConfig(engineeringPathUnder(configDir, "koryphos/config.toml"))
+		accountHome, _ = engineeringObject(config.data["accounts"])[settings.Account].(string)
+		if config.err != nil || !filepath.IsAbs(accountHome) || strings.ContainsRune(accountHome, 0) {
+			return engineeringReport{}, errors.New("doctor: could not resolve the Codex account home from Koryphos user configuration")
+		}
+	}
+	return inspectEngineering(name, settings.Harness, accountHome), nil
+}
+
+// Inspect files and PATH without invoking a harness. Even help and version
+// probes on third-party CLIs can initialize local state.
+func inspectEngineering(name, harness, accountHome string) engineeringReport {
 	home, _ := os.UserHomeDir()
 	if !filepath.IsAbs(home) {
 		home = ""
 	}
-	codex := engineeringPath("CODEX_HOME", home, ".codex")
+	codex, codexSource := filepath.Join(home, ".codex"), "ambient_default"
+	switch {
+	case accountHome != "":
+		codex, codexSource = accountHome, "profile_account"
+	case os.Getenv("CODEX_HOME") != "":
+		codex, codexSource = os.Getenv("CODEX_HOME"), "env_codex_home"
+	}
 	claude := engineeringPath("CLAUDE_CONFIG_DIR", home, ".claude")
 	claudeMCP := filepath.Join(home, ".claude.json")
 	if os.Getenv("CLAUDE_CONFIG_DIR") != "" {
@@ -78,20 +129,29 @@ func checkEngineering() engineeringReport {
 		native.Capabilities[tool] = engineeringCheck{engineeringUnverified, "Tokless OpenCode targets do not establish which configuration OpenCode Native loads"}
 	}
 
-	codexConfig := readEngineeringConfig(filepath.Join(codex, "config.toml"))
-	codexHarness := checkEngineeringHarness("codex", "codex", filepath.Join(codex, "AGENTS.md"), filepath.Join(codex, "AGENTS.override.md"), codexConfig,
-		"mcp_servers", readEngineeringConfig(filepath.Join(codex, "hooks.json")), "codex")
+	codexFile := func(name string) string {
+		if accountHome != "" {
+			return engineeringPathUnder(codex, name)
+		}
+		return filepath.Join(codex, name)
+	}
+	codexConfig := readEngineeringConfig(codexFile("config.toml"))
+	codexHarness := checkEngineeringHarness("codex", "codex", codexConfig,
+		"mcp_servers", readEngineeringConfig(codexFile("hooks.json")), "codex")
+	shadowing := codexHarness.checkInstructions(codexFile("AGENTS.md"), codexFile("AGENTS.override.md"))
 	codexHarness.Capabilities["headroom"] = codexConfig.check(codexConfig.data["model_provider"] == "headroom" &&
 		engineeringObject(engineeringObject(codexConfig.data["model_providers"])["headroom"]) != nil,
 		"Headroom provider is selected in local Codex configuration")
 
-	claudeHarness := checkEngineeringHarness("claude", "claude-code", filepath.Join(claude, "CLAUDE.md"), "", readEngineeringConfig(claudeMCP),
+	claudeHarness := checkEngineeringHarness("claude", "claude-code", readEngineeringConfig(claudeMCP),
 		"mcpServers", readEngineeringConfig(filepath.Join(claude, "settings.json")), "claude")
+	claudeHarness.checkInstructions(filepath.Join(claude, "CLAUDE.md"), "")
 
 	agyHooks := readEngineeringConfig(filepath.Join(agy, "config", "hooks.json"))
 	agyHooks.data = engineeringObject(agyHooks.data["rtk"])
-	agyHarness := checkEngineeringHarness("agy", "", filepath.Join(agy, "GEMINI.md"), "", readEngineeringConfig(filepath.Join(agy, "config", "mcp_config.json")),
+	agyHarness := checkEngineeringHarness("agy", "", readEngineeringConfig(filepath.Join(agy, "config", "mcp_config.json")),
 		"mcpServers", agyHooks, "agy")
+	agyHarness.checkInstructions(filepath.Join(agy, "GEMINI.md"), "")
 	agyHarness.Capabilities["engentic"] = engineeringRules(readEngineeringFile(filepath.Join(agy, "AGENTS.md")))
 
 	v2 := checkEngineeringOpenCode(openCodeV2, true)
@@ -100,8 +160,18 @@ func checkEngineering() engineeringReport {
 			v2.Launcher = engineeringCheck{engineeringUnverified, "opencode may launch v2; its version was not probed"}
 		}
 	}
+	scope := "Local user configuration and PATH evidence only. The opencode and opencode2 rows inspect upstream configuration targets. Project-level harness overrides and effective integration are unverified. Static detection does not verify Context-Mode schema compatibility or service health."
+	if name != "" && harness != "codex" {
+		scope += " The selected profile uses " + harness + ". The Codex row shows ambient evidence."
+	}
+	var warnings []string
+	if shadowing {
+		warnings = append(warnings, "Nonempty AGENTS.override.md takes precedence and shadows AGENTS.md instruction markers in the inspected Codex home.")
+	}
 	return engineeringReport{
-		Scope: "Local user configuration and PATH evidence only. The opencode and opencode2 rows inspect upstream configuration targets. Project overrides, profile-selected account homes, effective integration, and service health are unverified.",
+		Scope: scope, RuntimeProbed: false,
+		Profile: name, ProfileHarness: harness, CodexHomeSource: codexSource,
+		AgentsOverrideShadowing: shadowing, Warnings: warnings,
 		Tools: map[string]engineeringCheck{
 			"koryphos": {engineeringDetected, "running Koryphos " + version},
 			"engentic": engineeringExecutable("engentic"),
@@ -120,6 +190,13 @@ func engineeringPath(env, base, name string) string {
 		return path
 	}
 	return filepath.Join(base, name)
+}
+
+// Keep parent components so filesystem resolution follows symlinks first,
+// just as it does when a worker receives the configured account path.
+func engineeringPathUnder(dir, name string) string {
+	const separator = string(os.PathSeparator)
+	return strings.TrimSuffix(dir, separator) + separator + name
 }
 
 func engineeringDirExists(path string) bool {
@@ -149,9 +226,8 @@ func newEngineeringHarness(launcher, target string) engineeringHarness {
 	}
 }
 
-func checkEngineeringHarness(launcher, target, instructions, override string, mcp engineeringConfig, mcpKey string, hooks engineeringConfig, agent string) engineeringHarness {
+func checkEngineeringHarness(launcher, target string, mcp engineeringConfig, mcpKey string, hooks engineeringConfig, agent string) engineeringHarness {
 	result := newEngineeringHarness(launcher, target)
-	result.checkInstructions(instructions, override)
 	result.checkMCP(mcp, mcp.data[mcpKey], agent)
 	result.Capabilities["rtk"] = engineeringRTKHook(hooks, agent)
 	result.Capabilities["headroom"] = engineeringCheck{engineeringUnverified, "effective proxy routing requires separate verification"}
@@ -200,21 +276,33 @@ func checkEngineeringOpenCode(dir string, v2 bool) engineeringHarness {
 	return result
 }
 
-func (h engineeringHarness) checkInstructions(path, override string) {
+func (h engineeringHarness) checkInstructions(path, override string) (shadowing bool) {
 	body, err := readEngineeringFile(path)
 	if override != "" {
 		overrideBody, overrideErr := readEngineeringFile(override)
-		if strings.TrimSpace(overrideBody) != "" || (overrideErr != nil && !errors.Is(overrideErr, fs.ErrNotExist)) {
+		nonempty := strings.TrimSpace(overrideBody) != ""
+		if nonempty && err == nil {
+			for _, check := range engineeringInstructionChecks(body, nil) {
+				shadowing = shadowing || check.Status != engineeringMissing
+			}
+		}
+		if nonempty || (overrideErr != nil && !errors.Is(overrideErr, fs.ErrNotExist)) {
 			body, err = overrideBody, overrideErr
 		}
 	}
-	h.Capabilities["engentic"] = engineeringRules(body, err)
-	for tool, heading := range map[string]string{
-		"ponytail": "## Build Discipline (ponytail)", "caveman": "## Response Style (caveman)",
-	} {
-		h.Capabilities[tool] = engineeringEvidence(err, engineeringLine(body, heading), "instruction heading found")
+	for tool, check := range engineeringInstructionChecks(body, err) {
+		h.Capabilities[tool] = check
 	}
-	h.Capabilities["principles"] = engineeringPrinciples(body, err)
+	return shadowing
+}
+
+func engineeringInstructionChecks(body string, err error) map[string]engineeringCheck {
+	return map[string]engineeringCheck{
+		"engentic":   engineeringRules(body, err),
+		"ponytail":   engineeringEvidence(err, engineeringLine(body, "## Build Discipline (ponytail)"), "instruction heading found"),
+		"caveman":    engineeringEvidence(err, engineeringLine(body, "## Response Style (caveman)"), "instruction heading found"),
+		"principles": engineeringPrinciples(body, err),
+	}
 }
 
 var engineeringRulesMarkers = regexp.MustCompile(`(?m)^<!-- engentic:managed-rules:(start|end) -->\r?$`)

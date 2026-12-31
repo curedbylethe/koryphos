@@ -243,7 +243,7 @@ func (c cli) command(args []string) (any, error) {
 	case "doctor":
 		set := flags("doctor")
 		name := set.String("profile", "", "worker profile to check (empty checks the local connection and available tools)")
-		engineering := set.Bool("engineering", false, "report local engineering setup evidence read-only (incompatible with -profile)")
+		engineering := set.Bool("engineering", false, "report read-only engineering setup evidence, optionally scoped by -profile")
 		if err := parse(set, args[1:]); err != nil {
 			return nil, err
 		}
@@ -251,7 +251,7 @@ func (c cli) command(args []string) (any, error) {
 		set.Visit(func(option *flag.Flag) { profileSelected = profileSelected || option.Name == "profile" })
 		if *engineering {
 			if profileSelected {
-				return nil, errors.New("doctor: -engineering and -profile cannot be combined")
+				return checkProfileEngineering(*name)
 			}
 			return checkEngineering(), nil
 		}

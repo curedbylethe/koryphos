@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- - Add opt-in user-only `[routing]` policies, ordered `[categories]` profile arrays, `koryphos profiles route`, and `-route-token` launch previews with strict explicit-profile precedence, bounded escalation, permission and inherited Codex account-binding checks, and a 10-outcome escalation taxonomy. - Add opt-in `-resume-from [RUN/]TASK` and `-fallback-fresh` native session affinity for `codex` and `claude` (with capability-gated `harness_unsupported` for `opencode`, `opencode-native`, and `antigravity`), a two-continuation lineage limit, a 30-minute idle TTL, hard independent review isolation (`review_isolation`), private session ID redaction across CLI output and attribution prose, and cross-run Codex single-process conversation lock checks. - Add daemon-free `koryphos run events RUN [-since CURSOR] [-limit N]` and `koryphos run wait RUN [-any] [-since CURSOR] [-timeout DURATION]` with stable cursor paging, explicit reset reasons, compact redacted event envelopes, deterministic next-action hints, and exit codes `0`, `1`, `3`, `124`, and `130`. - Add explicit review dispositions (`worker report -revision`, `worker start`/`send -next`, `worker review -decision accept|changes-requested|inconclusive|escalate|exception`), idempotent operation replay, post-acceptance drift status, objective-level review budgets across replacements, `-confirm-stopped` delivery-uncertainty preservation, and `first_pass_acceptance` analytics. - Keep interactive attempt `tokens`, `cached_tokens`, and `cost` explicitly `"unavailable"` across all five interactive harnesses and separate read-only `account_quota` reporting in `koryphos doctor -profile`. - Extend `koryphos doctor -engineering -profile NAME` to inspect the profile-scoped Codex home, flag `AGENTS.override.md` shadowing, and explicitly report `runtime_probed: false` without activating Headroom or duplicating upstream installers. - Update the documentation, `example.toml`, and embedded manager skill references (keeping `SKILL.md` concise at 34 lines). ([#44](https://github.com/curedbylethe/koryphos/pull/44)) by @curedbylethe
+- **Migration:** - Keep existing managers on their matching configuration while running alongside this build. Older managers cannot decode category profile arrays or `[routing]` tables; wait to add those keys to a shared user configuration until v0.1.1 and v0.2.0 managers using that file are retired. - For `codex`, close the prior session process before cross-task `-resume-from`, or pass `-fallback-fresh` to start a fresh conversation when the predecessor holds the session lock or cannot be verified. Closes #38 Closes #39 Closes #40 Closes #41 Closes #42 Closes #43
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

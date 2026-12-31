@@ -322,8 +322,10 @@ func (c cli) command(args []string) (any, error) {
 			switch args[1] {
 			case "create":
 				return createRun(args[2], args[3:])
-			case "events", "wait":
+			case "events":
 				return c.runEvents(args[1], args[2], args[3:])
+			case "wait":
+				return c.checkRoutedExits(args[2]).runEvents(args[1], args[2], args[3:])
 			}
 		}
 	case "status", "resume":

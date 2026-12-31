@@ -419,17 +419,27 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown, reco
 	}
 	phaseTransition := outcome == runs.ConfirmedDefect || review
 	if (phaseTransition || (outcome == runs.RateLimitReached && record.Dispatch == submitted)) && !evidence.DeliveryUncertain {
-		digest := previous.InstructionDigest()
-		instruction := brief
-		if digest == "" {
-			content, err := os.ReadFile(previous.Brief)
+		digest := runs.InstructionDigest(brief)
+		repeated := false
+		if saved := previous.InstructionDigest(); saved != "" {
+			repeated = saved == digest
+		} else {
+			earlier, err := attemptBrief(previous, previous.Attempt)
 			if err != nil {
 				return routeContinuation{}, errors.New("cannot verify the predecessor brief")
 			}
-			digest = runs.InstructionDigest(string(content))
-			instruction = prepareBrief(prior.Settings, brief)
+			var prefix string
+			if len(previous.Config) == 0 {
+				prefix = prepareBrief(prior.Settings, "")
+			} else {
+				prefix, err = prepareRecordedBrief(previous, "")
+				if err != nil {
+					return routeContinuation{}, err
+				}
+			}
+			repeated = sameRecordedInstruction(earlier, prefix, prefix+brief, digest)
 		}
-		if digest == runs.InstructionDigest(instruction) {
+		if repeated {
 			return routeContinuation{}, errors.New("this transition requires a new bounded brief")
 		}
 	}
@@ -462,11 +472,21 @@ func (c cli) routePredecessor(run *runs.Run, ref, cause, because, cooldown, reco
 
 const routeProcessExitUnverified = "recorded worker process exit could not be verified"
 
-// checkRoutedExits guards the terminal observations used by dispatch and resume.
+func (c cli) verifyRoutedExit(task *runs.Task, record terminalRecord, observed transport.Terminal, err error) error {
+	if err != nil || task == nil || task.Route == nil || observed.Status != "exited" {
+		return err
+	}
+	record.Terminal = observed
+	if !c.routeWorkerStopped(record) {
+		return fmt.Errorf("%w: %s", transport.ErrIdentity, routeProcessExitUnverified)
+	}
+	return nil
+}
+
+// checkRoutedExits guards terminal observations for routed workers.
 func (c cli) checkRoutedExits(runID string) cli {
 	adapter := c.terminal
-	c.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
-		observed, err := adapter.inspect(terminal, pending)
+	verify := func(observed transport.Terminal, err error) (transport.Terminal, error) {
 		if err != nil || observed.Status != "exited" {
 			return observed, err
 		}
@@ -482,12 +502,21 @@ func (c cli) checkRoutedExits(runID string) cli {
 			if err != nil || !sameTerminal(record.Terminal, observed) {
 				continue
 			}
-			record.Terminal = observed
-			if !c.routeWorkerStopped(record) {
-				return observed, fmt.Errorf("%w: %s", transport.ErrIdentity, routeProcessExitUnverified)
+			if err := c.verifyRoutedExit(task, record, observed, nil); err != nil {
+				return observed, err
 			}
 		}
 		return observed, nil
+	}
+	c.terminal.inspect = func(terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+		return verify(adapter.inspect(terminal, pending))
+	}
+	inspectContext := adapter.inspectContext
+	if inspectContext == nil {
+		inspectContext = transport.InspectContext
+	}
+	c.terminal.inspectContext = func(ctx context.Context, terminal transport.Terminal, pending bool) (transport.Terminal, error) {
+		return verify(inspectContext(ctx, terminal, pending))
 	}
 	return c
 }

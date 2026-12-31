@@ -788,7 +788,10 @@ func TestRouteEscalationRequiresNewBriefAfterFollowUp(t *testing.T) {
 	}
 	mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
 	f.terminal.inspect = sample{state: "done", seq: "11"}.observe
-	followUp := nextBrief(t, f.brief, 2)
+	followUp := f.brief + "-2"
+	if err := os.WriteFile(followUp, []byte("Repair"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	mustInvoke(t, f.terminal, "worker", "send", "run", "task", "-next", "2", "-brief", followUp)
 	f.terminal.inspect = sample{status: "exited"}.observe
 	mustInvoke(t, f.terminal, "worker", "retire", "run", "task", "-reason", "worker stopped")
@@ -798,8 +801,21 @@ func TestRouteEscalationRequiresNewBriefAfterFollowUp(t *testing.T) {
 		!strings.Contains(diagnostic, "requires a new bounded brief") {
 		t.Fatalf("repeated current brief = %d %q", code, diagnostic)
 	}
+	if _, err := runs.Update("run", func(run *runs.Run) error {
+		run.Tasks["task"].Route.AttemptBriefDigests = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(followUp, []byte("  Repair"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	requireCLIError(t, f.terminal, "this transition requires a new bounded brief", append(slices.Clone(args), followUp)...)
+	if err := os.WriteFile(followUp, []byte("Repair finding 14 with new guard"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	f.terminal.start = func(name, _, _, _, _ string, _ []string) (transport.Terminal, error) {
 		return transport.Terminal{ID: name, Status: "exited"}, nil
 	}
-	checkWorkerResult(t, f.terminal, attentionExit, "repair", "terminal exited", append(args, f.brief)...)
+	checkWorkerResult(t, f.terminal, attentionExit, "repair", "terminal exited", append(args, followUp)...)
 }

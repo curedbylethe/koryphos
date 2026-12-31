@@ -109,7 +109,7 @@ func inspectEngineering(name, harness, accountHome string) engineeringReport {
 	claude := engineeringPath("CLAUDE_CONFIG_DIR", home, ".claude")
 	claudeMCP := filepath.Join(home, ".claude.json")
 	if os.Getenv("CLAUDE_CONFIG_DIR") != "" {
-		claudeMCP = filepath.Join(claude, ".claude.json")
+		claudeMCP = engineeringPathUnder(claude, ".claude.json")
 	}
 	xdg := engineeringPath("XDG_CONFIG_HOME", home, ".config")
 	openCode := engineeringPath("OPENCODE_CONFIG_DIR", xdg, "opencode")
@@ -130,7 +130,7 @@ func inspectEngineering(name, harness, accountHome string) engineeringReport {
 	}
 
 	codexFile := func(name string) string {
-		if accountHome != "" {
+		if codexSource != "ambient_default" {
 			return engineeringPathUnder(codex, name)
 		}
 		return filepath.Join(codex, name)
@@ -144,8 +144,8 @@ func inspectEngineering(name, harness, accountHome string) engineeringReport {
 		"Headroom provider is selected in local Codex configuration")
 
 	claudeHarness := checkEngineeringHarness("claude", "claude-code", readEngineeringConfig(claudeMCP),
-		"mcpServers", readEngineeringConfig(filepath.Join(claude, "settings.json")), "claude")
-	claudeHarness.checkInstructions(filepath.Join(claude, "CLAUDE.md"), "")
+		"mcpServers", readEngineeringConfig(engineeringPathUnder(claude, "settings.json")), "claude")
+	claudeHarness.checkInstructions(engineeringPathUnder(claude, "CLAUDE.md"), "")
 
 	agyHooks := readEngineeringConfig(filepath.Join(agy, "config", "hooks.json"))
 	agyHooks.data = engineeringObject(agyHooks.data["rtk"])
@@ -189,14 +189,17 @@ func engineeringPath(env, base, name string) string {
 	if path := os.Getenv(env); path != "" {
 		return path
 	}
-	return filepath.Join(base, name)
+	return engineeringPathUnder(base, name)
 }
 
 // Keep parent components so filesystem resolution follows symlinks first,
-// just as it does when a worker receives the configured account path.
+// just as it does when a worker receives an inherited configuration path.
 func engineeringPathUnder(dir, name string) string {
+	if dir == "" {
+		return filepath.Join(dir, name)
+	}
 	const separator = string(os.PathSeparator)
-	return strings.TrimSuffix(dir, separator) + separator + name
+	return strings.TrimRight(dir, separator) + separator + name
 }
 
 func engineeringDirExists(path string) bool {
@@ -244,13 +247,13 @@ func checkEngineeringOpenCode(dir string, v2 bool) engineeringHarness {
 		files = append([]string{"opencode2.jsonc", "opencode2.json", "opencode2.config.json"}, files...)
 	}
 	result := newEngineeringHarness(launcher, target)
-	result.checkInstructions(filepath.Join(dir, "AGENTS.md"), "")
+	result.checkInstructions(engineeringPathUnder(dir, "AGENTS.md"), "")
 	var config engineeringConfig
 	if override := os.Getenv("OPENCODE_CONFIG"); override != "" && !v2 {
 		config = readEngineeringConfig(override)
 	} else {
 		for _, name := range files {
-			config = readEngineeringConfig(filepath.Join(dir, name))
+			config = readEngineeringConfig(engineeringPathUnder(dir, name))
 			if !errors.Is(config.err, fs.ErrNotExist) {
 				break
 			}
@@ -270,7 +273,7 @@ func checkEngineeringOpenCode(dir string, v2 bool) engineeringHarness {
 			}
 		}
 	}
-	body, err := readEngineeringFile(filepath.Join(dir, "plugins", plugin))
+	body, err := readEngineeringFile(engineeringPathUnder(dir, filepath.Join("plugins", plugin)))
 	result.Capabilities["rtk"] = engineeringEvidence(err, strings.Contains(body, "rtk-rewrite") && strings.Contains(body, "TOKLESS_BIN"), "RTK plugin markers found")
 	result.Capabilities["headroom"] = engineeringCheck{engineeringUnverified, "effective proxy routing requires separate verification"}
 	return result

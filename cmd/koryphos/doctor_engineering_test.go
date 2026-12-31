@@ -311,6 +311,47 @@ account = "beta"
 	}
 	requireEngineeringStatus(t, ambient.Harnesses["codex"].Capabilities["codegraph"], engineeringDetected)
 
+	t.Run("inherited paths through symlink", func(t *testing.T) {
+		writeEngineeringFixture(t, filepath.Join(home, "b", "config.toml"), "[mcp_servers.context_mode]\ncommand = \"context-mode\"\n", 0600)
+		writeEngineeringFixture(t, filepath.Join(b, "config.toml"), "[mcp_servers.codegraph]\ncommand = \"codegraph\"\n", 0600)
+		writeEngineeringFixture(t, filepath.Join(b, "AGENTS.override.md"), "## Response Style (caveman)\n", 0600)
+		writeEngineeringFixture(t, filepath.Join(b, ".claude.json"), `{"mcpServers":{"projectmem":{"command":"pjm"}}}`, 0600)
+		writeEngineeringFixture(t, filepath.Join(b, "settings.json"), `{"hooks":{"PreToolUse":[{"hooks":[{"command":"rtk hook"}]}]}}`, 0600)
+		writeEngineeringFixture(t, filepath.Join(b, "CLAUDE.md"), "## Response Style (caveman)\n", 0600)
+		writeEngineeringFixture(t, filepath.Join(b, "opencode", "AGENTS.md"), "## Response Style (caveman)\n", 0600)
+		writeEngineeringFixture(t, filepath.Join(b, "opencode", "opencode.json"), `{"plugin":["context-mode"]}`, 0600)
+		writeEngineeringFixture(t, filepath.Join(b, "opencode2", "plugins", "tokless-rtk-v2.ts"), "TOKLESS_BIN; rtk-rewrite", 0600)
+		inherited := link + "/../b"
+		t.Setenv("CODEX_HOME", inherited)
+		t.Setenv("CLAUDE_CONFIG_DIR", inherited+"///")
+		t.Setenv("XDG_CONFIG_HOME", inherited)
+		t.Setenv("OPENCODE_CONFIG_DIR_V2", inherited+"/opencode2")
+		report := invokeEngineering(t, "-profile", "default")
+		if report.ProfileHarness != "codex" || report.CodexHomeSource != "env_codex_home" ||
+			!report.AgentsOverrideShadowing || len(report.Warnings) != 1 {
+			t.Fatalf("unexpected inherited scope: %+v", report)
+		}
+		codex := report.Harnesses["codex"].Capabilities
+		requireEngineeringStatus(t, codex["rtk"], engineeringDetected)
+		requireEngineeringStatus(t, codex["caveman"], engineeringDetected)
+		requireEngineeringStatus(t, codex["ponytail"], engineeringMissing)
+		requireEngineeringStatus(t, codex["codegraph"], engineeringDetected)
+		requireEngineeringStatus(t, codex["context-mode"], engineeringMissing)
+		claude := report.Harnesses["claude"].Capabilities
+		requireEngineeringStatus(t, claude["projectmem"], engineeringDetected)
+		requireEngineeringStatus(t, claude["rtk"], engineeringDetected)
+		requireEngineeringStatus(t, claude["caveman"], engineeringDetected)
+		requireEngineeringStatus(t, report.Harnesses["opencode"].Capabilities["caveman"], engineeringDetected)
+		requireEngineeringStatus(t, report.Harnesses["opencode"].Capabilities["context-mode"], engineeringDetected)
+		requireEngineeringStatus(t, report.Harnesses["opencode2"].Capabilities["rtk"], engineeringDetected)
+
+		t.Setenv("OPENCODE_CONFIG_DIR", inherited+"/opencode")
+		explicit := invokeEngineering(t, "-profile", "default")
+		if !reflect.DeepEqual(explicit.Harnesses["opencode"], report.Harnesses["opencode"]) {
+			t.Fatal("explicit OpenCode directory and XDG fallback produced different evidence")
+		}
+	})
+
 	t.Run("default user config through symlink", func(t *testing.T) {
 		t.Setenv("HOME", link+"/..")
 		t.Setenv("XDG_CONFIG_HOME", "")

@@ -58,6 +58,79 @@ func readRunEvents(t *testing.T, since ...string) runs.EventPage {
 	return page
 }
 
+func TestRunWaitRoutedExitKeepsWriterOwnership(t *testing.T) {
+	for _, entry := range []string{"cli", "direct"} {
+		t.Run(entry, func(t *testing.T) {
+			f := fixture(t, 3)
+			writeRouteFixture(t, "", "")
+			editRouteFixture(t, func(config string) string {
+				return strings.ReplaceAll(config, "'read-only'", "'workspace-write'")
+			})
+			launches := 0
+			f.terminal.start = func(name, pane, cwd, harness, placement string, argv []string) (transport.Terminal, error) {
+				launches++
+				return idleTestWorker(name, pane, cwd, harness, placement, argv)
+			}
+			f.terminal.inspect = echoTerminal
+			f.terminal.send = func(terminal transport.Terminal, _ string, _ time.Duration) (transport.Terminal, error) {
+				return terminal, nil
+			}
+			f.terminal.process = func(string) transport.ProcessIdentity { return testProcess }
+			mustInvoke(t, f.terminal, "worker", "start", "run", "task", "-brief", f.brief, "-category", "implementation")
+
+			f.terminal.inspectContext = func(_ context.Context, term transport.Terminal, _ bool) (transport.Terminal, error) {
+				return sample{status: "exited", state: "ended"}.observe(term, false)
+			}
+			f.terminal.processGone = func(process transport.ProcessIdentity) (bool, error) {
+				if process != testProcess {
+					t.Errorf("checked wrong process: %+v", process)
+				}
+				return false, nil
+			}
+			waitCLI := func(cursor string) runs.EventPage {
+				t.Helper()
+				code, out, stderr := invoke(f.terminal, "run", "wait", "run", "-any", "-since", cursor, "-timeout", "2s")
+				var page runs.EventPage
+				if err := json.Unmarshal([]byte(out), &page); err != nil || code != 0 || stderr != "" {
+					t.Fatalf("run wait = (%d, %s, %q), decode %v", code, out, stderr, err)
+				}
+				return page
+			}
+			cursor := readRunEvents(t).Cursor
+			var page runs.EventPage
+			if entry == "cli" {
+				page = waitCLI(cursor)
+			} else {
+				var err error
+				page, err = (cli{f.terminal}).waitRun(t.Context(), "run", &cursor, 2*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if task := mustTask(t, "task"); task.State != "uncertain" || !strings.Contains(task.Blocker, routeProcessExitUnverified) {
+				t.Fatalf("unverified exit = %s, blocker %q", task.State, task.Blocker)
+			}
+			if code, _, diagnostic := invoke(f.terminal, "worker", "start", "run", "other", "-brief", f.brief); code != 1 ||
+				!strings.Contains(diagnostic, `task "task" (uncertain) holds its worktree`) || launches != 1 {
+				t.Fatalf("competing writer = %d %q, launches %d", code, diagnostic, launches)
+			}
+
+			f.terminal.processGone = func(process transport.ProcessIdentity) (bool, error) {
+				return process == testProcess, nil
+			}
+			page = waitCLI(page.Cursor)
+			if task := mustTask(t, "task"); task.State != "failed" {
+				t.Fatalf("verified exit = %s, blocker %q", task.State, task.Blocker)
+			}
+			if !slices.ContainsFunc(page.Events, func(event runs.Event) bool {
+				return event.Task == "task" && event.Type == "attention" && event.Condition == "worker_failed"
+			}) {
+				t.Fatalf("verified exit event missing: %+v", page.Events)
+			}
+		})
+	}
+}
+
 func TestRunWaitConcurrentObservers(t *testing.T) {
 	f := fixture(t, 2)
 	addRunWaitWorker(t, f, "first")

@@ -174,11 +174,10 @@ func (c cli) followUp(runID string, task *runs.Task, next int, instruction, over
 			if err != nil {
 				return nil, fmt.Errorf("cannot rule out a repeated brief: %w. Use worker retire and start a replacement", err)
 			}
-			repeated = earlier == strings.TrimSpace(brief)
 			if savedDigest == "" {
-				if original, ok := strings.CutPrefix(earlier, prefix); ok {
-					repeated = runs.InstructionDigest(original) == digest
-				}
+				repeated = sameRecordedInstruction(earlier, prefix, brief, digest)
+			} else {
+				repeated = earlier == strings.TrimSpace(brief)
 			}
 		}
 		if repeated {
@@ -584,6 +583,16 @@ func settingsFlags(set *flag.FlagSet, prefix string, s *profile.Settings) {
 	set.StringVar(&s.Placement, prefix+"placement", "", "terminal placement")
 	set.StringVar(&s.NativeProfile, prefix+"native-profile", "", "harness profile")
 	set.IntVar(&s.Concurrency, prefix+"concurrency", 0, "profile concurrency")
+}
+
+func sameRecordedInstruction(earlier, prefix, prepared, digest string) bool {
+	if earlier == strings.TrimSpace(prepared) {
+		return true
+	}
+	if original, ok := strings.CutPrefix(earlier, prefix); ok {
+		return runs.InstructionDigest(original) == digest
+	}
+	return false
 }
 
 func prepareRecordedBrief(task *runs.Task, brief string) (string, error) {

@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"maps"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -657,54 +656,6 @@ func (c cli) recordRouteOutcome(runID string, task *runs.Task, evidence runs.Rou
 		return nil, err
 	}
 	return run.Tasks[task.ID], nil
-}
-
-// launchClaimedWorker holds the run lock from the final claim check through
-// publication of the observed terminal. On interruption the already committed
-// claim stays in run.json for resume to reconcile by the deterministic name.
-func (c cli) launchClaimedWorker(runID, taskID, pane, cwd string, dir *os.File, candidate profile.Candidate, argv []string) (*runs.Task, error) {
-	run, err := runs.Update(runID, func(run *runs.Run) error {
-		task := run.Tasks[taskID]
-		if task == nil || task.Route == nil || task.Route.LaunchClaimID != runID+"/"+taskID ||
-			task.State != "reserved" || len(task.Terminal) != 0 {
-			return errors.New("routing launch claim changed. Use resume to reconcile the worker")
-		}
-		if err := task.VerifyWorkerDirectory(dir); err != nil {
-			task.State, task.Blocker = "failed", "worktree verification failed before launch"
-			run.AddRouteOutcome(task, runs.RouteEvidence{Outcome: runs.VerificationFailure, Confirmed: true}, "stop", "worktree_changed")
-			return nil
-		}
-		if err := candidate.VerifyBinding(); err != nil {
-			task.State, task.Blocker = "failed", "account binding changed before launch"
-			run.AddRouteOutcome(task, runs.RouteEvidence{Outcome: runs.AuthPermissionRequired, Confirmed: true}, "stop", "account_binding_changed")
-			return nil
-		}
-		settings := candidate.Settings
-		terminal, launchErr := c.terminal.start(workerName(runID, taskID), pane, settings.Placement, cwd, settings.Harness, argv)
-		record := terminalRecord{Terminal: terminal, Dispatch: pending, Turn: notStarted}
-		if terminal.ID != "" && c.terminal.process != nil {
-			record.ProcessIdentity = c.terminal.process(terminal.ID)
-		}
-		if terminal.ID != "" && terminal.Status == "exited" && !c.routeWorkerStopped(record) {
-			record.Status = "unknown"
-			task.State, task.Blocker = "uncertain", routeProcessExitUnverified+". Run resume to reconcile the worker"
-			return storeTerminal(task, record)
-		}
-		switch {
-		case launchErr != nil || terminal.ID == "":
-			task.State, task.Blocker = "uncertain", "launch could not be verified. Run resume to reconcile the worker"
-		default:
-			applyObservation(task, &record, nil)
-		}
-		if terminal.ID != "" {
-			return storeTerminal(task, record)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return run.Tasks[taskID], nil
 }
 
 // A readable task ID stays bounded even when the manager supplied a long ID.

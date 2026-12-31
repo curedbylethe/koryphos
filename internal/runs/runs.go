@@ -55,6 +55,10 @@ type Task struct {
 
 	TreeIdentity worktreeIdentity `json:"tree_identity,omitzero"`
 
+	Session              *SessionAffinity `json:"session,omitempty"`
+	CheckpointRevision   string           `json:"checkpoint_revision,omitempty"`
+	CheckpointUnverified bool             `json:"checkpoint_unverified,omitempty"`
+
 	Route *RouteRecord `json:"route,omitempty"`
 
 	Command  *CommandEvidence      `json:"command,omitempty"`
@@ -81,6 +85,7 @@ type Reservation struct {
 	Reviews         string
 	OverBudget      string
 	Route           *RouteAdmission
+	Session         *SessionAdmission
 }
 
 // Reserve claims a worktree and publishes the task under the state lock.
@@ -100,16 +105,25 @@ func Reserve(runID string, request Reservation) (*Run, error) {
 		}
 	}()
 	return UpdateWithStateLock(runID, func(r *Run) error {
-		var err error
-		release, err = r.checkRouteAdmission(request)
-		if err != nil {
+		claimRoute := func() error {
+			var err error
+			release, err = r.checkRouteAdmission(request)
 			return err
 		}
-		return r.reserve(request, reconciliation)
+		if request.Session != nil && request.Session.FallbackFrom != "" {
+			return r.reserve(request, reconciliation, nil)
+		}
+		if request.Session != nil && request.Session.Predecessor != "" {
+			return r.reserve(request, reconciliation, claimRoute)
+		}
+		if err := claimRoute(); err != nil {
+			return err
+		}
+		return r.reserve(request, reconciliation, nil)
 	})
 }
 
-func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) error {
+func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation, claimRoute func() error) error {
 	id, tree, brief, deps, config, limit := request.ID, request.Tree, request.Brief, request.Deps, request.Config, request.Limit
 	if err := checkName(id); err != nil {
 		return err
@@ -123,6 +137,34 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 	replaces, inheritedObjective, handoff, err := r.readHandoff(request.Replaces, request.Reviews)
 	if err != nil {
 		return err
+	}
+	if replaces != "" && request.Session != nil && request.Session.Predecessor != "" {
+		predecessor, err := NormalizeTaskRef(r.ID, request.Session.Predecessor)
+		if err != nil || predecessor != replaces {
+			return errors.New("-replaces and -resume-from must refer to the same task")
+		}
+	}
+	if request.Session != nil && (request.Session.Predecessor != "" || request.Session.FallbackFrom != "") && reservationIsReview(request) {
+		return SessionReviewIsolation
+	}
+	var fallbackSource *Task
+	if request.Session != nil && request.Session.FallbackFrom != "" {
+		fallbackSource, err = r.sessionFallbackSource(request)
+		if err != nil {
+			return err
+		}
+		replaces, inheritedObjective = r.ID+"/"+fallbackSource.ID, fallbackSource.Objective
+		if fallbackSource.Route != nil {
+			route := *fallbackSource.Route
+			route.SelectionSource = "session_fallback"
+			request.Replaces = replaces
+			request.Route = &RouteAdmission{Record: route, Previous: fallbackSource}
+			release, err := r.checkRouteAdmission(request)
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
 	}
 	objective, err := r.taskObjective(id, request.Reviews, replaces, inheritedObjective)
 	if err != nil {
@@ -168,12 +210,9 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 		return err
 	}
 	access := configuredAccess(config)
-	identity, err := r.checkTreeOwnership(actual.root, access, workerOwnership)
+	identity, err := identifyWorktree(actual.root)
 	if err != nil {
 		return err
-	}
-	if inFlight >= limit {
-		return fmt.Errorf("run %q has reached its concurrency limit of %d", r.ID, limit)
 	}
 	now := time.Now().UTC()
 	task.Tree, task.Branch, task.Start = actual.root, actual.branch, actual.head
@@ -181,6 +220,47 @@ func (r *Run) reserve(request Reservation, reconciliation *gitReconciliation) er
 	task.State, task.Deps = "reserved", slices.Clone(deps)
 	task.Config, task.Access, task.Replaces, task.Handoff = slices.Clone(config), access, replaces, handoff
 	task.CreatedAt, task.UpdatedAt = now, now
+	if request.Route != nil {
+		task.Route = &request.Route.Record
+	}
+	if request.Session != nil {
+		admission := *request.Session
+		if admission.InstructionDigest == "" {
+			admission.InstructionDigest = InstructionDigest(brief)
+		}
+		var predecessor *Task
+		if fallbackSource != nil {
+			task.Session = fallbackSource.freshFallback(r, task, admission)
+			// Use a clean snapshot of the verified destination after checkout drift.
+			task.Handoff, err = snapshotHandoff(task.Tree, r.Repo)
+			predecessor = fallbackSource
+		} else {
+			task.Session, predecessor, err = r.planSession(task, admission, now)
+		}
+		if err != nil {
+			return err
+		}
+		if claimRoute != nil {
+			if err := claimRoute(); err != nil {
+				return err
+			}
+		}
+		if task.Replaces == "" && predecessor != nil && predecessor.Command == nil {
+			task.Objective = predecessor.Objective
+		}
+		if task.Session.Mode == SessionFallbackFresh {
+			brief = sessionHandoff(task, predecessor, brief)
+		}
+		task.SaveSessionInstructionDigest(admission.InstructionDigest)
+	}
+	if owned, err := r.checkTreeOwnership(actual.root, access, workerOwnership); err != nil {
+		return err
+	} else if owned != identity {
+		return SessionWorktreeChanged
+	}
+	if inFlight >= limit {
+		return fmt.Errorf("run %q has reached its concurrency limit of %d", r.ID, limit)
+	}
 	task.SaveAttempt(task.Attempt, AttemptRecord{Evidence: AttemptEvidence{
 		Producer:         request.Producer,
 		Timing:           AttemptTiming{ReservedAt: now},
@@ -382,6 +462,12 @@ func ProbeTaskRevision(runID string, task *Task) string {
 	actual, err := newEvidence(run).taskCheckout(task)
 	if err != nil {
 		return ""
+	}
+	if task.TreeIdentity != (worktreeIdentity{}) {
+		identity, err := identifyWorktree(actual.root)
+		if err != nil || identity != task.TreeIdentity {
+			return ""
+		}
 	}
 	return actual.head
 }

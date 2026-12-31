@@ -146,3 +146,14 @@ func snapshotHandoff(tree, repo string) (*Handoff, error) {
 	}
 	return &Handoff{Head: head, Paths: paths}, nil
 }
+
+// sessionHandoff adds only ledger references and the verified destination HEAD.
+// Native IDs, terminal output and predecessor instructions stay out of it.
+func sessionHandoff(task, previous *Task, brief string) string {
+	detail := ""
+	if previous != nil {
+		detail = fmt.Sprintf(" See the predecessor's recorded report and attempt %d for prior work.", previous.Attempt)
+	}
+	return fmt.Sprintf("%s\n\nSession handoff from %s. Fresh session because %s. Checkout HEAD %s.%s The brief above defines your authorized scope.",
+		brief, task.Session.Predecessor, task.Session.InvalidatedReason, task.Start, detail)
+}

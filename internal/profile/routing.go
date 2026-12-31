@@ -600,14 +600,36 @@ func (c Candidate) VerifyBinding() error {
 	return nil
 }
 
+// SessionBinding identifies the resolved Codex home, including the default account.
+func (c Candidate) SessionBinding() string {
+	if c.Settings.Harness != "codex" {
+		return ""
+	}
+	if c.Settings.Account != "" {
+		return c.binding
+	}
+	if c.accountHome != "" {
+		_, digest := accountBinding(c.accountHome)
+		return digest
+	}
+	return ""
+}
+
 func (c Candidate) WorkerCommand(dir string, receiver ...string) ([]string, error) {
+	return c.WorkerCommandWithSession(dir, "", receiver...)
+}
+
+func (c Candidate) WorkerCommandWithSession(dir, sessionID string, receiver ...string) ([]string, error) {
+	if err := validateResume(c.Settings, sessionID); err != nil {
+		return nil, err
+	}
 	if c.Status != "eligible" {
 		return nil, fmt.Errorf("profile %q cannot launch: %s", c.Name, c.Reason)
 	}
 	if err := c.VerifyBinding(); err != nil {
 		return nil, err
 	}
-	return commandWithBinding(c.Settings, dir, ".", "", receiver, c.binary, c.accountHome)
+	return commandWithBinding(c.Settings, dir, ".", "", receiver, c.binary, c.accountHome, sessionID)
 }
 
 func (c Candidate) CheckLiveModel(ctx context.Context, dir string) Check {

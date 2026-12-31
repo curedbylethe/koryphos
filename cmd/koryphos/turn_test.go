@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -76,7 +77,7 @@ func TestTurnCodexCompleteResponse(t *testing.T) {
 		t.Fatalf("receiver = %q, %v", out, err)
 	}
 	result := readResult(t)
-	if result.Run != "run" || result.Task != "task" || result.Attempt != 1 || result.Session != "session" ||
+	if result.Run != "run" || result.Task != "task" || result.Attempt != 1 || result.Session != "" ||
 		result.Turn != "one" || result.ReceivedAt.IsZero() || result.Text != text {
 		t.Fatal("result metadata or full text differs")
 	}
@@ -103,7 +104,7 @@ func TestTurnClaudeStop(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
 		t.Fatalf("receiver = %q, %v", out, err)
 	}
-	if result := readResult(t); result.Session != "claude-session" || result.Turn != "" || result.Text != "hello\nworld" {
+	if result := readResult(t); result.Session != "" || result.Turn != "" || result.Text != "hello\nworld" {
 		t.Fatalf("Claude result = %+v", result)
 	}
 	deliver := turnProcess(t, "turn", os.Getenv("XDG_STATE_HOME"), "run", "task")
@@ -293,6 +294,7 @@ func TestTurnMissingResponse(t *testing.T) {
 }
 
 func TestTurnLaunchStateHome(t *testing.T) {
+	t.Setenv("CODEX_HOME", "")
 	for _, harness := range []string{"codex", "claude", "opencode"} {
 		t.Run(harness, func(t *testing.T) {
 			f := fixture(t, 1)
@@ -422,7 +424,7 @@ func TestCodexTitleSession(t *testing.T) {
 			if order == "title after worker" {
 				deliverTurn(t, title)
 			}
-			if got := readResult(t); got.Session != "worker-session" || got.Text != "first response" {
+			if got := readResult(t); got.Session != "" || got.Text != "first response" {
 				t.Fatalf("worker result = %+v", got)
 			}
 			deliverTurn(t, codexPayload(t, "worker-session", "manual", "manual response", "user-typed message"))
@@ -719,6 +721,109 @@ func TestMatchCodexBriefs(t *testing.T) {
 			got, err := matchCodexBriefs(task, task.Attempt, test.input)
 			if got != test.want || (err != nil) != test.wantErr {
 				t.Fatalf("attempt = %d, %v; want %d, error %t", got, err, test.want, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestTurnResumeRejectsForeignSession(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	mustInvoke(t, f.terminal, "worker", "start", "run", "new", "-brief", f.brief, "-sandbox", "read-only", "-resume-from", "task")
+	args := []string{os.Getenv("XDG_STATE_HOME"), "run", "new"}
+	err := receiveTurn(append(slices.Clone(args), codexPayload(t, "foreign-private-id", "second", "old output", "new follow-up instruction")), strings.NewReader(""))
+	if err == nil || !strings.Contains(err.Error(), "different session") || strings.Contains(err.Error(), "foreign-private-id") ||
+		mustTask(t, "new").Attempts[1].Response != nil {
+		t.Fatalf("foreign session receipt = %v", err)
+	}
+	err = receiveTurn(append(args, codexPayload(t, privateSession, "second", "new output", "new follow-up instruction")), strings.NewReader(""))
+	if err != nil || mustTask(t, "new").Attempts[1].Response == nil {
+		t.Fatalf("matching resumed receipt = %v", err)
+	}
+}
+
+func TestTurnReviewIsolationAcrossObjectiveFamily(t *testing.T) {
+	f := sessionFixture(t, "read-only")
+	mustInvoke(t, f.terminal, "run", "create", "linked")
+	const descendantID = "private-descendant-native-id"
+	// Link through both replacement and session ancestry across runs. Keep
+	// distinct objective names and change settings so neither is a shortcut.
+	if _, err := runs.Update("linked", func(run *runs.Run) error {
+		run.Tasks["replacement"] = &runs.Task{ID: "replacement", State: "reported",
+			Objective: "linked/replacement", Replaces: "run/task", Config: json.RawMessage(`{"harness":"claude","sandbox":"default","native_profile":"different"}`)}
+		run.Tasks["descendant"] = &runs.Task{ID: "descendant", State: "retired",
+			Objective: "linked/descendant", Session: &runs.SessionAffinity{Predecessor: "linked/replacement"},
+			Attempts: map[int]runs.AttemptRecord{1: {PriorTurns: []runs.ResponseTurn{{Session: descendantID, Turn: "old"}}}}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := invoke(f.terminal, "worker", "start", "run", "reviewer", "-brief", f.brief,
+		"-sandbox", "read-only", "-reviews", "task", "-resume-from", "task", "-fallback-fresh"); code == 0 ||
+		!strings.Contains(stderr, "review_isolation") {
+		t.Fatalf("review resume = %d, %q", code, stderr)
+	}
+	mustInvoke(t, f.terminal, "worker", "start", "run", "reviewer", "-brief", f.brief, "-sandbox", "read-only", "-reviews", "task")
+	stateHome := os.Getenv("XDG_STATE_HOME")
+	for _, id := range []string{privateSession, descendantID} {
+		cmd := turnProcess(t, "turn", stateHome, "run", "reviewer",
+			codexPayload(t, id, "review", "foreign answer", "new follow-up instruction"))
+		cmd.Env = append(cmd.Env, "XDG_STATE_HOME="+t.TempDir())
+		output, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(output), "review_isolation") || strings.Contains(string(output), id) {
+			t.Fatalf("review family receipt = %q, %v", output, err)
+		}
+	}
+	err := receiveTurn([]string{stateHome, "run", "reviewer",
+		codexPayload(t, "independent-review-id", "review", "independent answer", "new follow-up instruction")}, strings.NewReader(""))
+	if err != nil || mustTask(t, "reviewer").Attempts[1].Response == nil {
+		t.Fatalf("independent receipt = %v", err)
+	}
+}
+
+func TestTurnReviewIsolationWithDelayedAndConcurrentReceipts(t *testing.T) {
+	for _, concurrent := range []bool{false, true} {
+		name := "review first"
+		if concurrent {
+			name = "concurrent"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := sessionFixture(t, "read-only")
+			mustInvoke(t, f.terminal, "run", "create", "linked")
+			mustInvoke(t, f.terminal, "worker", "start", "linked", "implementation", "-brief", f.brief,
+				"-sandbox", "read-only", "-replaces", "run/task")
+			mustInvoke(t, f.terminal, "worker", "start", "run", "reviewer", "-brief", f.brief,
+				"-sandbox", "read-only", "-reviews", "task")
+			stateHome := os.Getenv("XDG_STATE_HOME")
+			payload := codexPayload(t, "shared-receipt-session", "first", "completed", "new follow-up instruction")
+			review := []string{stateHome, "run", "reviewer", payload}
+			implementation := []string{stateHome, "linked", "implementation", payload}
+			var accepted, rejected error
+			if concurrent {
+				start := make(chan struct{})
+				results := make(chan error, 2)
+				for _, args := range [][]string{review, implementation} {
+					go func() {
+						<-start
+						results <- receiveTurn(args, strings.NewReader(""))
+					}()
+				}
+				close(start)
+				accepted, rejected = <-results, <-results
+				if rejected == nil {
+					accepted, rejected = rejected, accepted
+				}
+			} else {
+				accepted = receiveTurn(review, strings.NewReader(""))
+				rejected = receiveTurn(implementation, strings.NewReader(""))
+			}
+			impl, err := loadTask("linked", "implementation")
+			if err != nil {
+				t.Fatal(err)
+			}
+			reviewStored := mustTask(t, "reviewer").Attempts[1].Response != nil
+			implStored := impl.Attempts[1].Response != nil
+			if accepted != nil || !errors.Is(rejected, runs.SessionReviewIsolation) || reviewStored == implStored || (!concurrent && !reviewStored) {
+				t.Fatalf("review stored=%t, implementation stored=%t; receipts: %v, %v", reviewStored, implStored, accepted, rejected)
 			}
 		})
 	}

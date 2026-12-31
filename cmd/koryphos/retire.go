@@ -24,17 +24,19 @@ func (c cli) retire(runID, taskID, reason string, confirmStopped bool) (*runs.Ta
 	}
 	check, err := c.retirementEvidence(previous, confirmStopped)
 	if err != nil {
-		return nil, err
+		return nil, sessionDiagnostic(previous, err)
 	}
 	if check.confirmed {
 		reason += " (manager confirmed worker stopped)"
 	}
-	run, err := runs.Update(runID, func(run *runs.Run) error {
+	revision := runs.ProbeCheckpointRevision(runID, previous)
+	run, err := runs.UpdateWithStateLock(runID, func(run *runs.Run) error {
 		current := run.Tasks[taskID]
 		if current == nil || !sameObservationSnapshot(current, previous) {
 			return errors.New("worker changed while verifying retirement eligibility")
 		}
 		observeWorkerCompletion(current, check.record)
+		current.Checkpoint(revision)
 		return run.Retire(taskID, reason)
 	})
 	if err != nil {
@@ -60,11 +62,20 @@ func (c cli) retirementEvidence(task *runs.Task, confirmStopped bool) (retiremen
 		return retirementCheck{}, err
 	}
 	if record.Status == "exited" {
-		return retirementCheck{}, nil
+		c.verifyPendingSessionExit(task, &record)
+		if record.Status == "exited" {
+			return retirementCheck{}, nil
+		}
 	}
 	observed, inspectErr := c.observe(record)
 	if inspectErr == nil && observed.Status == "exited" {
-		return retirementCheck{}, nil
+		exit := record
+		exit.Terminal = observed
+		c.verifyPendingSessionExit(task, &exit)
+		if exit.Status == "exited" {
+			return retirementCheck{}, nil
+		}
+		return retirementCheck{}, errors.New("resumed worker exit is unverified")
 	}
 	next, accepted := observeSample(task, record, observed, inspectErr)
 

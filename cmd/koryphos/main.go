@@ -54,7 +54,7 @@ var helpTopics = []helpTopic{
 	{"command recover", "RUN TASK", "Release an unresolved reservation after confirming the command and its descendants stopped.", true},
 	{"result", "RUN TASK", "Export saved evidence for an attempt as versioned JSON.", true},
 	{"worker", "", "Use a worker subcommand to supervise a task.", false},
-	{"worker start", "RUN TASK", "Start a worker and submit its brief when ready.", true},
+	{"worker start", "RUN TASK", "Start a fresh worker, or use -resume-from [RUN/]TASK to resume an exact native session.", true},
 	{"worker send", "RUN TASK", "Send a pending brief or start a new attempt on an idle worker.", true},
 	{"worker wait", "RUN TASK", "Wait for a worker turn to finish or need attention.", true},
 	{"worker inspect", "RUN TASK", "Show the worker's terminal state and screen.", false},
@@ -216,11 +216,16 @@ func executeWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 	if errors.As(err, &result) {
 		value, code = result.value, result.code
 	}
+	var private map[string]bool
+	var lookupErr error
+	if runID := sessionOutputRun(args); positional(runID) {
+		private, lookupErr = runs.PrivateSessionIDs(runID)
+	}
 	if err == nil || result.value != nil {
-		err = errors.Join(err, json.NewEncoder(stdout).Encode(value))
+		err = errors.Join(err, json.NewEncoder(stdout).Encode(redactSessionOutput(value, private, lookupErr)))
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		fmt.Fprintln(stderr, sessionOutputRedactor(private, lookupErr)(err.Error()))
 		return code
 	}
 	return 0
